@@ -3,6 +3,7 @@ package oauth
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -38,9 +39,11 @@ type ClineDeviceCode struct {
 
 // ClinePollResult is the outcome of polling + registering.
 type ClinePollResult struct {
-	Status    string `json:"status"` // pending | approved | denied | expired
-	Token     string `json:"token,omitempty"`
-	UserEmail string `json:"userEmail,omitempty"`
+	Status       string `json:"status"` // pending | approved | denied | expired
+	Token        string `json:"token,omitempty"`
+	RefreshToken string `json:"refreshToken,omitempty"`
+	ExpiresAt    string `json:"expiresAt,omitempty"`
+	UserEmail    string `json:"userEmail,omitempty"`
 }
 
 func clineHeaders() http.Header {
@@ -158,8 +161,10 @@ func PollClineDeviceAuth(ctx context.Context, deviceCode string) (*ClinePollResu
 	var reg struct {
 		Success bool `json:"success"`
 		Data    struct {
-			AccessToken string `json:"accessToken"`
-			UserInfo    struct {
+			AccessToken  string `json:"accessToken"`
+			RefreshToken string `json:"refreshToken"`
+			ExpiresAt    string `json:"expiresAt"`
+			UserInfo     struct {
 				Email string `json:"email"`
 			} `json:"userInfo"`
 		} `json:"data"`
@@ -170,9 +175,99 @@ func PollClineDeviceAuth(ctx context.Context, deviceCode string) (*ClinePollResu
 	if !reg.Success || reg.Data.AccessToken == "" {
 		return nil, fmt.Errorf("cline registration did not return a token")
 	}
+	// Cline expects the bearer token prefixed with "workos:" (see pi-cline
+	// getClineApiKey). Without it the API returns 401 "latest version".
+	token := reg.Data.AccessToken
+	if !strings.HasPrefix(strings.ToLower(token), "workos:") {
+		token = "workos:" + token
+	}
 	return &ClinePollResult{
-		Status:    "approved",
-		Token:     reg.Data.AccessToken,
-		UserEmail: reg.Data.UserInfo.Email,
+		Status:       "approved",
+		Token:        token,
+		RefreshToken: reg.Data.RefreshToken,
+		ExpiresAt:    reg.Data.ExpiresAt,
+		UserEmail:    reg.Data.UserInfo.Email,
 	}, nil
+}
+
+// RefreshClineToken exchanges a Cline refresh token for a new access token.
+func RefreshClineToken(ctx context.Context, refreshToken string) (accessToken, newRefreshToken, expiresAt string, err error) {
+	client := &http.Client{Timeout: 15 * time.Second}
+	body, _ := json.Marshal(map[string]string{
+		"refreshToken": refreshToken,
+		"grantType":    "refresh_token",
+	})
+	req, e := http.NewRequestWithContext(ctx, http.MethodPost, ClineRegisterURL[:len(ClineRegisterURL)-len("/register")]+"/refresh", bytes.NewReader(body))
+	if e != nil {
+		return "", "", "", e
+	}
+	req.Header = clineHeaders()
+	resp, e := client.Do(req)
+	if e != nil {
+		return "", "", "", e
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", "", "", fmt.Errorf("cline refresh returned status %d", resp.StatusCode)
+	}
+	var out struct {
+		Success bool `json:"success"`
+		Data    struct {
+			AccessToken  string `json:"accessToken"`
+			RefreshToken string `json:"refreshToken"`
+			ExpiresAt    string `json:"expiresAt"`
+		} `json:"data"`
+	}
+	if e := json.NewDecoder(resp.Body).Decode(&out); e != nil {
+		return "", "", "", e
+	}
+	if !out.Success || out.Data.AccessToken == "" {
+		return "", "", "", fmt.Errorf("cline refresh did not return a token")
+	}
+	tok := out.Data.AccessToken
+	if !strings.HasPrefix(strings.ToLower(tok), "workos:") {
+		tok = "workos:" + tok
+	}
+	newRefresh := out.Data.RefreshToken
+	if newRefresh == "" {
+		newRefresh = refreshToken
+	}
+	return tok, newRefresh, out.Data.ExpiresAt, nil
+}
+
+// ClineTokenExpired reports whether the (optionally workos:-prefixed) Cline JWT
+// is expired or expiring within 5 minutes.
+func ClineTokenExpired(token string) bool {
+	tok := token
+	if i := strings.Index(strings.ToLower(tok), "workos:"); i == 0 {
+		tok = tok[len("workos:"):]
+	}
+	parts := strings.Split(tok, ".")
+	if len(parts) < 2 {
+		return true
+	}
+	p := parts[1]
+	if r := len(p) % 4; r != 0 {
+		p += strings.Repeat("=", 4-r)
+	}
+	raw, err := base64.URLEncoding.DecodeString(p)
+	if err != nil {
+		return true
+	}
+	var payload struct {
+		Exp int64 `json:"exp"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil || payload.Exp == 0 {
+		return true
+	}
+	return payload.Exp < time.Now().Add(5*time.Minute).Unix()
+}
+
+// ClineProviderHeaders returns the client-identity headers Cline requires.
+func ClineProviderHeaders() map[string]string {
+	return map[string]string{
+		"X-CLIENT-TYPE": "extension",
+		"User-Agent":    "goroute-cline-provider",
+		"Accept":        "application/json",
+	}
 }

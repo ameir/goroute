@@ -4119,37 +4119,36 @@ wire_api = "responses"`;
               <h3 className="mb-4 text-sm font-semibold tracking-tight">Interactive Prompt Studio</h3>
               <div className="mb-4">
                 <label className="text-xs font-medium text-slate-500 dark:text-slate-400">Target Model / Cascade Combo:</label>
-                <select
+                <input
+                  type="text"
+                  list="playground-model-list"
                   value={playgroundModel}
                   onChange={e => setPlaygroundModel(e.target.value)}
+                  placeholder="type to filter models or combos…"
+                  autoComplete="off"
                   className="mt-1.5 w-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white p-3 font-mono text-xs outline-none dark:border-slate-800 dark:bg-slate-800"
-                >
-                  <optgroup label="Combos">
-                    {combos.length > 0 ? (
-                      combos.map((c: any) => (
-                        <option key={c.name} value={c.name}>
-                          {c.name}{c.strategy ? ` (${c.strategy})` : ''}
-                        </option>
-                      ))
-                    ) : (
-                      <>
-                        <option value="claude">claude (Antigravity → Kiro)</option>
-                        <option value="claude-models">claude-models (Universal)</option>
-                        <option value="deepseek">deepseek (Kiro → Apinex)</option>
-                        <option value="claude-opus">claude-opus (Thinking)</option>
-                        <option value="auto">auto (Fast Cascade)</option>
-                      </>
-                    )}
-                  </optgroup>
-                  <optgroup label="Direct Models">
-                    <option value="deepseek-r1">deepseek-r1 (Reasoning)</option>
-                    <option value="claude-3-7-sonnet">claude-3-7-sonnet</option>
-                    <option value="claude-3-5-sonnet">claude-3-5-sonnet</option>
-                    <option value="gpt-4o">gpt-4o</option>
-                    <option value="gemini-2.5-flash">gemini-2.5-flash</option>
-                    <option value="deepseek-chat">deepseek-chat</option>
-                  </optgroup>
-                </select>
+                />
+                <datalist id="playground-model-list">
+                  {combos.map((c: any) => (
+                    <option key={`combo/${c.name}`} value={c.name}>{c.name}{c.strategy ? ` (${c.strategy})` : ''}</option>
+                  ))}
+                  {catalog.length > 0 ? (
+                    providers
+                      .filter((p: any) => providerModels(p.id).length > 0)
+                      .flatMap((p: any) => providerModels(p.id).map(m => (
+                        <option key={`${p.id}/${m}`} value={`${p.id}/${m}`}>{p.id}/{m}</option>
+                      )))
+                  ) : (
+                    <>
+                      <option value="deepseek-r1">deepseek-r1</option>
+                      <option value="claude-3-7-sonnet">claude-3-7-sonnet</option>
+                      <option value="claude-3-5-sonnet">claude-3-5-sonnet</option>
+                      <option value="gpt-4o">gpt-4o</option>
+                      <option value="gemini-2.5-flash">gemini-2.5-flash</option>
+                      <option value="deepseek-chat">deepseek-chat</option>
+                    </>
+                  )}
+                </datalist>
               </div>
 
               <div>

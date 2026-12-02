@@ -95,6 +95,8 @@ func NewServer(r *router.Router, limiter *quota.Limiter, enableDashboard bool) *
 	}
 	s.dashboardActive.Store(enableDashboard)
 
+	s.startClineRefresher()
+
 	if ts, err := mitm.NewTunnelServer("127.0.0.1:8128"); err == nil {
 		s.tunnelServer = ts
 	}
@@ -4210,7 +4212,37 @@ func (s *Server) Reload() error {
 			if pCfg.Type == "mistral" {
 				prov = mistral.NewProviderWithKeys(pCfg.ID, baseURL, keys, pCfg.Headers)
 			} else {
-				prov = openai.NewProviderWithKeys(pCfg.ID, baseURL, keys, pCfg.Headers)
+				// Cline requires the "workos:" bearer prefix and client headers.
+				if pCfg.ID == "cline" {
+					for i, k := range keys {
+						if !strings.HasPrefix(strings.ToLower(k), "workos:") {
+							keys[i] = "workos:" + k
+						}
+					}
+					headers := map[string]string{}
+					for k, v := range pCfg.Headers {
+						headers[k] = v
+					}
+					for k, v := range oauth.ClineProviderHeaders() {
+						if _, ok := headers[k]; !ok {
+							headers[k] = v
+						}
+					}
+					prov = openai.NewProviderWithKeys(pCfg.ID, baseURL, keys, headers)
+				} else if pCfg.ID == "commandcode" {
+					headers := map[string]string{}
+					for k, v := range pCfg.Headers {
+						headers[k] = v
+					}
+					for k, v := range oauth.CommandCodeProviderHeaders() {
+						if _, ok := headers[k]; !ok {
+							headers[k] = v
+						}
+					}
+					prov = openai.NewProviderWithKeys(pCfg.ID, baseURL, keys, headers)
+				} else {
+					prov = openai.NewProviderWithKeys(pCfg.ID, baseURL, keys, pCfg.Headers)
+				}
 			}
 			for _, a := range pCfg.Accounts {
 				if a.APIKey != "" {

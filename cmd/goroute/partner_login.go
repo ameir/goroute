@@ -12,7 +12,7 @@ import (
 	"github.com/ziuus/goroute/pkg/oauth"
 )
 
-func savePartnerProvider(cfgPath, id, baseURL, apiKey, label string, headers map[string]string) error {
+func savePartnerProvider(cfgPath, id, baseURL, apiKey, label, refreshToken string, headers map[string]string) error {
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
 		cfg = config.DefaultConfig()
@@ -21,7 +21,7 @@ func savePartnerProvider(cfgPath, id, baseURL, apiKey, label string, headers map
 		label = "oauth"
 	}
 	accID := id + "-oauth"
-	newAcc := config.AccountConfig{ID: accID, Pool: "pool1", Email: label, APIKey: apiKey, Weight: 1.0, Status: "active"}
+	newAcc := config.AccountConfig{ID: accID, Pool: "pool1", Email: label, APIKey: apiKey, RefreshToken: refreshToken, Weight: 1.0, Status: "active"}
 	newProv := config.ProviderConfig{ID: id, Type: "openai", BaseURL: baseURL, Headers: headers, Accounts: []config.AccountConfig{newAcc}}
 	found := false
 	for i, p := range cfg.Providers {
@@ -71,7 +71,7 @@ func runKiloLogin(cfgPath string) error {
 			if res.Token == "" {
 				return fmt.Errorf("approved but no token received")
 			}
-			if err := savePartnerProvider(cfgPath, "kilocode", oauth.KiloGatewayBase, res.Token, res.UserEmail, oauth.KiloProviderHeaders("")); err != nil {
+			if err := savePartnerProvider(cfgPath, "kilocode", oauth.KiloGatewayBase, res.Token, res.UserEmail, "", oauth.KiloProviderHeaders("")); err != nil {
 				return err
 			}
 			fmt.Printf("✅ Kilo Code connected (%s)\n", res.UserEmail)
@@ -110,7 +110,7 @@ func runClineLogin(cfgPath string) error {
 			if res.Token == "" {
 				return fmt.Errorf("approved but no token received")
 			}
-			if err := savePartnerProvider(cfgPath, "cline", oauth.ClineProviderBase, res.Token, res.UserEmail, nil); err != nil {
+			if err := savePartnerProvider(cfgPath, "cline", oauth.ClineProviderBase, res.Token, res.UserEmail, res.RefreshToken, oauth.ClineProviderHeaders()); err != nil {
 				return err
 			}
 			fmt.Printf("✅ Cline connected (%s)\n", res.UserEmail)
@@ -144,7 +144,7 @@ func runCommandCodeLogin(cfgPath string) error {
 			return err
 		}
 	}
-	if err := savePartnerProvider(cfgPath, "commandcode", oauth.CommandCodeProviderBase, cb.APIKey, cb.UserName, nil); err != nil {
+	if err := savePartnerProvider(cfgPath, "commandcode", oauth.CommandCodeProviderBase, cb.APIKey, cb.UserName, "", oauth.CommandCodeProviderHeaders()); err != nil {
 		return err
 	}
 	label := cb.UserName

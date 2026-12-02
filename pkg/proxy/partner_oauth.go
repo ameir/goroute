@@ -1,20 +1,72 @@
 package proxy
 
 import (
+	"context"
 	"encoding/json"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/ziuus/goroute/pkg/config"
 	"github.com/ziuus/goroute/pkg/oauth"
 )
 
+// startClineRefresher periodically refreshes expired Cline access tokens using
+// the stored refresh token, so the provider keeps working without re-auth.
+func (s *Server) startClineRefresher() {
+	go func() {
+		t := time.NewTicker(5 * time.Minute)
+		defer t.Stop()
+		for range t.C {
+			s.refreshClineTokens()
+		}
+	}()
+}
+
+func (s *Server) refreshClineTokens() {
+	cfgPath := s.cfgPath
+	if cfgPath == "" {
+		home, _ := os.UserHomeDir()
+		cfgPath = filepath.Join(home, ".goroute", "config.yaml")
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		return
+	}
+	changed := false
+	for i, p := range cfg.Providers {
+		if p.ID != "cline" {
+			continue
+		}
+		for j, a := range p.Accounts {
+			if a.RefreshToken == "" || !oauth.ClineTokenExpired(a.APIKey) {
+				continue
+			}
+			tok, rt, _, rErr := oauth.RefreshClineToken(context.Background(), a.RefreshToken)
+			if rErr != nil {
+				log.Printf("[GoRoute] Cline token refresh failed for %s: %v", a.ID, rErr)
+				continue
+			}
+			cfg.Providers[i].Accounts[j].APIKey = tok
+			cfg.Providers[i].Accounts[j].RefreshToken = rt
+			changed = true
+			log.Printf("[GoRoute] Refreshed Cline access token for %s", a.ID)
+		}
+	}
+	if changed {
+		if err := cfg.Save(cfgPath); err == nil {
+			_ = s.Reload()
+		}
+	}
+}
+
 // saveOpenAICompatibleProvider upserts an openai-type provider whose credential
 // is stored as an AccountConfig (so it appears in the accounts list and works
 // with test/toggle/delete). Used by the Kilo Code and Command Code OAuth flows.
-func (s *Server) saveOpenAICompatibleProvider(id, baseURL, apiKey, label string, headers map[string]string) error {
+func (s *Server) saveOpenAICompatibleProvider(id, baseURL, apiKey, label, refreshToken string, headers map[string]string) error {
 	home, _ := os.UserHomeDir()
 	cfgPath := s.cfgPath
 	if cfgPath == "" {
@@ -33,12 +85,13 @@ func (s *Server) saveOpenAICompatibleProvider(id, baseURL, apiKey, label string,
 	}
 	accID := id + "-oauth"
 	newAcc := config.AccountConfig{
-		ID:      accID,
-		Pool:    "pool1",
-		Email:   label,
-		APIKey:  apiKey,
-		Weight:  1.0,
-		Status:  "active",
+		ID:           accID,
+		Pool:         "pool1",
+		Email:        label,
+		APIKey:       apiKey,
+		RefreshToken: refreshToken,
+		Weight:       1.0,
+		Status:       "active",
 	}
 	newProv := config.ProviderConfig{
 		ID:       id,
@@ -126,7 +179,7 @@ func (s *Server) handleKiloDevicePoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.saveOpenAICompatibleProvider("kilocode", oauth.KiloGatewayBase, res.Token, res.UserEmail, oauth.KiloProviderHeaders("")); err != nil {
+	if err := s.saveOpenAICompatibleProvider("kilocode", oauth.KiloGatewayBase, res.Token, res.UserEmail, "", oauth.KiloProviderHeaders("")); err != nil {
 		json.NewEncoder(w).Encode(map[string]interface{}{"status": "error", "error": "save failed: " + err.Error()})
 		return
 	}
@@ -181,7 +234,7 @@ func (s *Server) handleClineDevicePoll(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]interface{}{"status": res.Status, "approved": false})
 		return
 	}
-	if err := s.saveOpenAICompatibleProvider("cline", oauth.ClineProviderBase, res.Token, res.UserEmail, nil); err != nil {
+	if err := s.saveOpenAICompatibleProvider("cline", oauth.ClineProviderBase, res.Token, res.UserEmail, res.RefreshToken, oauth.ClineProviderHeaders()); err != nil {
 		json.NewEncoder(w).Encode(map[string]interface{}{"status": "error", "error": "save failed: " + err.Error()})
 		return
 	}
@@ -229,7 +282,7 @@ func (s *Server) handleCommandCodePoll(w http.ResponseWriter, r *http.Request) {
 	switch flow.StateName() {
 	case "success":
 		cb, _ := flow.Result()
-		if err := s.saveOpenAICompatibleProvider("commandcode", oauth.CommandCodeProviderBase, cb.APIKey, cb.UserName, nil); err != nil {
+		if err := s.saveOpenAICompatibleProvider("commandcode", oauth.CommandCodeProviderBase, cb.APIKey, cb.UserName, "", oauth.CommandCodeProviderHeaders()); err != nil {
 			json.NewEncoder(w).Encode(map[string]interface{}{"status": "error", "error": "save failed: " + err.Error()})
 			return
 		}
@@ -268,7 +321,7 @@ func (s *Server) handleCommandCodeManual(w http.ResponseWriter, r *http.Request)
 	if flow, ok := oauth.GetCommandCodeFlow(cb.State); ok {
 		flow.Deliver(cb)
 	}
-	if err := s.saveOpenAICompatibleProvider("commandcode", oauth.CommandCodeProviderBase, cb.APIKey, cb.UserName, nil); err != nil {
+	if err := s.saveOpenAICompatibleProvider("commandcode", oauth.CommandCodeProviderBase, cb.APIKey, cb.UserName, "", oauth.CommandCodeProviderHeaders()); err != nil {
 		json.NewEncoder(w).Encode(map[string]interface{}{"status": "error", "error": "save failed: " + err.Error()})
 		return
 	}

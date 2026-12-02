@@ -28,6 +28,16 @@ const (
 // CommandCodeOAuthTimeout is the exported browser-flow timeout (for CLI callers).
 const CommandCodeOAuthTimeout = commandCodeOAuthTimeout
 
+// CommandCodeProviderHeaders returns the client-identity headers the official
+// Command Code CLI sends on every upstream request.
+func CommandCodeProviderHeaders() map[string]string {
+	return map[string]string{
+		"x-command-code-version": "1.54.2",
+		"x-cli-environment":      "production",
+		"User-Agent":             "cli",
+	}
+}
+
 // CommandCodeCallback is the payload Command Code delivers to the callback.
 type CommandCodeCallback struct {
 	APIKey   string `json:"apiKey"`
