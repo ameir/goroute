@@ -2339,11 +2339,22 @@ func (s *Server) handleAddProvider(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_ = s.Reload()
+
+	// Automatically sync the upstream model catalog for the newly added or
+	// updated provider. Best-effort: a sync failure must not fail the add.
+	syncedCount, removed, syncErr := s.syncProviderModels(req.ID, 12*time.Second)
+
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"status": "ok",
-		"id":     req.ID,
-	})
+	resp := map[string]interface{}{
+		"status":      "ok",
+		"id":          req.ID,
+		"synced_count": syncedCount,
+		"pruned_count": len(removed),
+	}
+	if syncErr != nil {
+		resp["sync_error"] = syncErr.Error()
+	}
+	json.NewEncoder(w).Encode(resp)
 }
 
 func (s *Server) handleKiroDeviceAuthorize(w http.ResponseWriter, r *http.Request) {
@@ -3060,19 +3071,11 @@ func (s *Server) handleAddAccount(w http.ResponseWriter, r *http.Request) {
 	_ = s.Reload()
 
 	syncedCount := 0
+	prunedCount := 0
 	if req.SyncModels {
-		if p, ok := s.router.GetProvider(id); ok {
-			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-			if models, mErr := p.Models(ctx); mErr == nil && len(models) > 0 {
-				var names []string
-				for _, m := range models {
-					if m.ID != "" {
-						names = append(names, m.ID)
-					}
-				}
-				syncedCount, _ = storage.GetRadarStore().InsertOrUpdateModels(id, names)
-			}
-			cancel()
+		if saved, removed, mErr := s.syncProviderModels(id, 12*time.Second); mErr == nil {
+			syncedCount = saved
+			prunedCount = len(removed)
 		}
 	}
 
@@ -3083,6 +3086,7 @@ func (s *Server) handleAddAccount(w http.ResponseWriter, r *http.Request) {
 		"account_id":   accID,
 		"pool":         req.Pool,
 		"synced_count": syncedCount,
+		"pruned_count": prunedCount,
 		"message":      fmt.Sprintf("Account %s added to pool %s successfully", accID, req.Pool),
 	})
 }
@@ -3641,6 +3645,37 @@ func (s *Server) handleProviderModels(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "models": models})
 }
 
+// syncProviderModels fetches the authoritative model list for a provider from
+// its upstream endpoint, upserts it into the radar catalog, and prunes any
+// locally-stored models the endpoint no longer reports. It is shared by the
+// manual "Sync Models" button, new-provider auto-sync, and add-account sync.
+func (s *Server) syncProviderModels(id string, timeout time.Duration) (saved int, removed []string, err error) {
+	p, ok := s.router.GetProvider(id)
+	if !ok {
+		return 0, nil, fmt.Errorf("provider %q not found in active router", id)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	models, err := p.Models(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
+
+	var names []string
+	for _, m := range models {
+		if m.ID != "" {
+			names = append(names, m.ID)
+		}
+	}
+
+	radarStore := storage.GetRadarStore()
+	saved, _ = radarStore.InsertOrUpdateModels(id, names)
+	removed, _ = radarStore.PruneModels(id, names)
+	return saved, removed, nil
+}
+
 func (s *Server) handleSyncModels(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	if id == "" {
@@ -3648,21 +3683,7 @@ func (s *Server) handleSyncModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	p, ok := s.router.GetProvider(id)
-	if !ok {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusNotFound)
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"status": "error",
-			"error":  fmt.Sprintf("provider %q not found in active router", id),
-		})
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
-
-	models, err := p.Models(ctx)
+	savedCount, removed, err := s.syncProviderModels(id, 15*time.Second)
 	if err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{
@@ -3672,25 +3693,15 @@ func (s *Server) handleSyncModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var modelNames []string
-	for _, m := range models {
-		if m.ID != "" {
-			modelNames = append(modelNames, m.ID)
-		}
-	}
-
-	radarStore := storage.GetRadarStore()
-	savedCount, _ := radarStore.InsertOrUpdateModels(id, modelNames)
-
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"status":      "ok",
-		"provider":    id,
-		"count":       len(models),
-		"saved_count": savedCount,
-		"models":      modelNames,
-		"synced_at":   time.Now().UTC().Format(time.RFC3339),
-		"message":     fmt.Sprintf("Successfully synced %d models for %s", len(models), id),
+		"status":       "ok",
+		"provider":     id,
+		"saved_count":  savedCount,
+		"pruned_count": len(removed),
+		"removed":      removed,
+		"synced_at":    time.Now().UTC().Format(time.RFC3339),
+		"message":      fmt.Sprintf("Synced %d models for %s (%d removed)", savedCount, id, len(removed)),
 	})
 }
 
@@ -4109,9 +4120,10 @@ func (s *Server) Reload() error {
 		return fmt.Errorf("failed to reload config from %s: %w", s.cfgPath, err)
 	}
 
-	if cfg.Server.DisableDashboard {
-		s.dashboardActive.Store(false)
-	} else if s.enableDashboard {
+	// Never force the dashboard OFF on reload: an explicit --dashboard flag or a
+	// runtime /api/web/enable must survive a config reload (SIGHUP). Only ever
+	// turn it ON here, and only when it was requested via flag or config.
+	if s.enableDashboard || (cfg.Server.EnableDashboard && !cfg.Server.DisableDashboard) {
 		s.dashboardActive.Store(true)
 	}
 

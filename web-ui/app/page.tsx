@@ -206,6 +206,7 @@ export default function GoRouteDashboard() {
   const [studioSearch, setStudioSearch] = useState('');
   const [accountLatencies, setAccountLatencies] = useState<Record<string, number | null>>({});
   const [testingAllAccounts, setTestingAllAccounts] = useState(false);
+  const [syncingModels, setSyncingModels] = useState(false);
   const [privacyMasks, setPrivacyMasks] = useState<Record<string, boolean>>({});
   const [selectedAccounts, setSelectedAccounts] = useState<Record<string, boolean>>({});
   const [reorderMode, setReorderMode] = useState(false);
@@ -339,6 +340,19 @@ export default function GoRouteDashboard() {
       if (!list.includes(d)) list.push(d);
     });
     return list;
+  };
+
+  // Loaded (synced) models for a provider, from the Radar catalog.
+  const providerModels = (providerId: string): string[] => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of catalog) {
+      if (item?.provider === providerId && item?.model && !seen.has(item.model)) {
+        seen.add(item.model);
+        out.push(item.model);
+      }
+    }
+    return out;
   };
 
   const openAgentConfigModal = (agent: any) => {
@@ -728,6 +742,30 @@ wire_api = "responses"`;
       showToast(`Test all failed: ${e.message}`);
     } finally {
       setTestingAllAccounts(false);
+    }
+  };
+
+  const handleSyncProviderModels = async (providerId: string) => {
+    setSyncingModels(true);
+    showToast(`Syncing models for ${providerId}...`);
+    try {
+      const res = await fetch(`/api/providers/${providerId}/sync-models`, {
+        method: 'POST',
+      }).then(r => r.json());
+      if (res.status === 'ok') {
+        const pruned = res.pruned_count ?? 0;
+        showToast(
+          `Synced ${res.saved_count ?? 0} models for ${providerId}` +
+            (pruned > 0 ? ` · removed ${pruned} stale` : '')
+        );
+        fetchAllData();
+      } else {
+        showToast(`Sync error: ${res.error || 'Failed'}`);
+      }
+    } catch (e: any) {
+      showToast(`Sync error: ${e.message}`);
+    } finally {
+      setSyncingModels(false);
     }
   };
 
@@ -2556,6 +2594,17 @@ wire_api = "responses"`;
 
                         <button
                           type="button"
+                          disabled={syncingModels}
+                          onClick={() => handleSyncProviderModels(studioProv.id)}
+                          className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 shadow-2xs hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 disabled:opacity-50"
+                          title="Fetch the latest models from the provider endpoint (removes models no longer reported)"
+                        >
+                          <RefreshCw className={`h-3.5 w-3.5 ${syncingModels ? 'animate-spin text-rose-500' : 'text-slate-400'}`} />
+                          <span>Sync Models</span>
+                        </button>
+
+                        <button
+                          type="button"
                           disabled={testingAllAccounts}
                           onClick={() => handleTestAllAccounts(studioProv.id)}
                           className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 shadow-2xs hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 disabled:opacity-50"
@@ -2749,10 +2798,16 @@ wire_api = "responses"`;
                                   <span>Quota</span>
                                 </button>
 
-                                <span className="flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
-                                  <RefreshCw className="h-2.5 w-2.5" />
+                                <button
+                                  type="button"
+                                  disabled={syncingModels}
+                                  onClick={() => handleSyncProviderModels(studioProv.id)}
+                                  title="Sync models from provider endpoint"
+                                  className="flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-slate-500 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400 dark:hover:bg-slate-800"
+                                >
+                                  <RefreshCw className={`h-2.5 w-2.5 ${syncingModels ? 'animate-spin' : ''}`} />
                                   <span>Sync</span>
-                                </span>
+                                </button>
 
                                 <span className="flex h-5 w-5 items-center justify-center rounded border border-emerald-500/20 bg-emerald-500/10 text-emerald-500" title="Proxy mapped">
                                   <Globe className="h-3 w-3" />
@@ -3747,11 +3802,21 @@ wire_api = "responses"`;
                   className="mt-1.5 w-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white p-3 font-mono text-xs outline-none dark:border-slate-800 dark:bg-slate-800"
                 >
                   <optgroup label="Combos">
-                    <option value="claude">claude (Antigravity → Kiro)</option>
-                    <option value="claude-models">claude-models (Universal)</option>
-                    <option value="deepseek">deepseek (Kiro → Apinex)</option>
-                    <option value="claude-opus">claude-opus (Thinking)</option>
-                    <option value="auto">auto (Fast Cascade)</option>
+                    {combos.length > 0 ? (
+                      combos.map((c: any) => (
+                        <option key={c.name} value={c.name}>
+                          {c.name}{c.strategy ? ` (${c.strategy})` : ''}
+                        </option>
+                      ))
+                    ) : (
+                      <>
+                        <option value="claude">claude (Antigravity → Kiro)</option>
+                        <option value="claude-models">claude-models (Universal)</option>
+                        <option value="deepseek">deepseek (Kiro → Apinex)</option>
+                        <option value="claude-opus">claude-opus (Thinking)</option>
+                        <option value="auto">auto (Fast Cascade)</option>
+                      </>
+                    )}
                   </optgroup>
                   <optgroup label="Direct Models">
                     <option value="deepseek-r1">deepseek-r1 (Reasoning)</option>
@@ -4175,7 +4240,7 @@ wire_api = "responses"`;
                 <div className="flex items-center justify-between">
                   <label className="text-xs text-slate-500 dark:text-slate-400">Waterfall Sequence Steps:</label>
                   <button
-                    onClick={() => setComboSteps([...comboSteps, { provider: 'antigravity', model: 'claude-sonnet-4-6' }])}
+                    onClick={() => setComboSteps([...comboSteps, { provider: 'antigravity', model: providerModels('antigravity')[0] || '' }])}
                     className="flex items-center gap-1 text-[11px] font-semibold text-rose-600 dark:text-rose-400 hover:underline"
                   >
                     <Plus className="h-3 w-3" /> Add Step
@@ -4197,6 +4262,11 @@ wire_api = "responses"`;
                           if (newProv === 'combo' && combos.length > 0) {
                             const candidate = combos.find(c => c.name !== newComboName);
                             if (candidate) updated[idx].model = candidate.name;
+                          } else if (newProv !== 'combo') {
+                            const opts = providerModels(newProv);
+                            updated[idx].model = opts.includes(updated[idx].model)
+                              ? updated[idx].model
+                              : (opts[0] || '');
                           }
                           setComboSteps(updated);
                         }}
@@ -4229,23 +4299,34 @@ wire_api = "responses"`;
                             ))}
                           </select>
                         </div>
-                      ) : (
-                        <input
-                          type="text"
-                          placeholder={step.provider === 'combo' ? 'target combo name' : 'model identifier'}
-                          value={step.model}
-                          onChange={e => {
-                            const updated = [...comboSteps];
-                            updated[idx].model = e.target.value;
-                            setComboSteps(updated);
-                          }}
-                          className={`flex-1 rounded-xl border p-2 font-mono text-xs outline-none ${
-                            step.provider === 'combo'
-                              ? 'border-purple-500/40 bg-purple-500/5 dark:bg-purple-950/20 text-purple-700 dark:text-purple-300'
-                              : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-800'
-                          }`}
-                        />
-                      )}
+                      ) : (() => {
+                        const opts = providerModels(step.provider);
+                        const value = opts.includes(step.model) ? step.model : (opts[0] || '');
+                        return opts.length > 0 ? (
+                          <select
+                            value={value}
+                            onChange={e => {
+                              const updated = [...comboSteps];
+                              updated[idx].model = e.target.value;
+                              setComboSteps(updated);
+                            }}
+                            className="flex-1 rounded-xl border border-slate-200 dark:border-slate-800 bg-white p-2 font-mono text-xs outline-none dark:border-slate-800 dark:bg-slate-800"
+                          >
+                            {opts.map(m => (
+                              <option key={m} value={m}>{m}</option>
+                            ))}
+                          </select>
+                        ) : (
+                          <select
+                            value=""
+                            disabled
+                            title="No models loaded for this provider — click Sync Models first"
+                            className="flex-1 rounded-xl border border-dashed border-amber-500/40 bg-amber-500/5 p-2 font-mono text-xs text-amber-600 dark:text-amber-400 outline-none"
+                          >
+                            <option value="">no models loaded — sync provider first</option>
+                          </select>
+                        );
+                      })()}
                       {comboSteps.length > 1 && (
                         <button
                           onClick={() => setComboSteps(comboSteps.filter((_, i) => i !== idx))}
@@ -4269,6 +4350,10 @@ wire_api = "responses"`;
               </button>
               <button
                 onClick={async () => {
+                  if (comboSteps.some(s => s.provider !== 'combo' && !s.model)) {
+                    showToast('Select a model for every step (sync the provider first if none are loaded)');
+                    return;
+                  }
                   try {
                     const res = await fetch('/api/combos', {
                       method: 'POST',
@@ -4276,7 +4361,12 @@ wire_api = "responses"`;
                       body: JSON.stringify({
                         name: newComboName,
                         strategy: newComboStrategy,
-                        targets: comboSteps.map(s => ({ provider_id: s.provider, model: s.model }))
+                        targets: comboSteps.map(s => {
+                          if (s.provider === 'combo') return { provider_id: s.provider, model: s.model };
+                          const opts = providerModels(s.provider);
+                          const model = opts.includes(s.model) ? s.model : (opts[0] || s.model);
+                          return { provider_id: s.provider, model };
+                        })
                       })
                     });
                     if (res.ok) {

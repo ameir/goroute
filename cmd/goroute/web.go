@@ -4,11 +4,28 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"os/exec"
 	"time"
 
 	"github.com/spf13/cobra"
 )
+
+// startDaemon launches `serve` using the CURRENT executable (not a `goroute`
+// found on PATH, which may be a stale global install) so the freshly built
+// binary and its embedded dashboard are what actually run.
+func startDaemon(port int) error {
+	exe, err := os.Executable()
+	if err != nil {
+		exe = "goroute"
+	}
+	cmd := exec.Command(exe, "serve", "-p", fmt.Sprintf("%d", port))
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("failed to start daemon: %w", err)
+	}
+	time.Sleep(1 * time.Second)
+	return nil
+}
 
 func NewUiCmd() *cobra.Command {
 	return NewWebCmd()
@@ -42,11 +59,9 @@ func NewWebCmd() *cobra.Command {
 				fmt.Printf("⚡ GoRoute daemon is not responding on port %d.\n", port)
 				fmt.Println("   Starting background gateway daemon...")
 
-				startCmd := exec.Command("goroute", "serve", "-p", fmt.Sprintf("%d", port))
-				if err := startCmd.Start(); err != nil {
-					return fmt.Errorf("failed to start daemon: %w", err)
+				if err := startDaemon(port); err != nil {
+					return err
 				}
-				time.Sleep(1 * time.Second)
 			} else {
 				resp.Body.Close()
 			}
@@ -98,7 +113,19 @@ func toggleWebDashboard(port int, enable bool) error {
 	url := fmt.Sprintf("http://127.0.0.1:%d/api/web/%s", port, action)
 	resp, err := client.Post(url, "application/json", nil)
 	if err != nil {
-		return fmt.Errorf("failed to contact running GoRoute gateway on port %d: %w", port, err)
+		// No daemon listening. If we're enabling, start the current binary's
+		// daemon and retry once so `web on` works standalone.
+		if !enable {
+			return fmt.Errorf("failed to contact running GoRoute gateway on port %d: %w", port, err)
+		}
+		fmt.Printf("⚡ No daemon on port %d; starting gateway daemon...\n", port)
+		if startErr := startDaemon(port); startErr != nil {
+			return startErr
+		}
+		resp, err = client.Post(url, "application/json", nil)
+		if err != nil {
+			return fmt.Errorf("failed to contact running GoRoute gateway on port %d: %w", port, err)
+		}
 	}
 	defer resp.Body.Close()
 

@@ -238,18 +238,18 @@ func NewServeCmd() *cobra.Command {
 
 			addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
 
-			// Web dashboard is OFF by default.
-			// It is only activated if explicitly enabled via --dashboard / --web flag,
-			// GOROUTE_ENABLE_DASHBOARD=1 environment variable, or enable_dashboard: true in config.
-			dashboardActive := false
-			if enableDashboard {
-				dashboardActive = true
-			} else if os.Getenv("GOROUTE_ENABLE_DASHBOARD") == "1" || os.Getenv("GOROUTE_ENABLE_DASHBOARD") == "true" {
-				dashboardActive = true
-			} else if cfg.Server.EnableDashboard && !cfg.Server.DisableDashboard {
+			// Web dashboard is OFF by default (config default disable_dashboard: true).
+			// Activation precedence (lowest → highest):
+			//   config enable/disable → GOROUTE_ENABLE_DASHBOARD env → --dashboard flag
+			//   → --no-dashboard / GOROUTE_NO_DASHBOARD (hard off).
+			dashboardActive := cfg.Server.EnableDashboard && !cfg.Server.DisableDashboard
+			if os.Getenv("GOROUTE_ENABLE_DASHBOARD") == "1" || os.Getenv("GOROUTE_ENABLE_DASHBOARD") == "true" {
 				dashboardActive = true
 			}
-			if noDashboard || cfg.Server.DisableDashboard || os.Getenv("GOROUTE_NO_DASHBOARD") == "1" || os.Getenv("GOROUTE_NO_DASHBOARD") == "true" {
+			if enableDashboard {
+				dashboardActive = true
+			}
+			if noDashboard || os.Getenv("GOROUTE_NO_DASHBOARD") == "1" || os.Getenv("GOROUTE_NO_DASHBOARD") == "true" {
 				dashboardActive = false
 			}
 

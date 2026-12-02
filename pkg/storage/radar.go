@@ -180,3 +180,64 @@ func (s *RadarStore) InsertOrUpdateModels(provider string, models []string) (int
 	return count, nil
 }
 
+// PruneModels reconciles the local radar_catalog against the authoritative
+// upstream model list for a provider. Any model currently stored for the
+// provider that is NOT present in keep is deleted. An empty keep slice means
+// the upstream endpoint reported zero models, so every stored model for the
+// provider is removed. Returns the list of removed model names.
+func (s *RadarStore) PruneModels(provider string, keep []string) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.db == nil || s.db.db == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+
+	keepSet := make(map[string]bool, len(keep))
+	for _, m := range keep {
+		m = strings.TrimSpace(m)
+		if m != "" {
+			keepSet[m] = true
+		}
+	}
+
+	rows, err := s.db.db.Query(`SELECT model FROM radar_catalog WHERE provider = ?`, provider)
+	if err != nil {
+		return nil, err
+	}
+	var toDelete []string
+	for rows.Next() {
+		var m string
+		if err := rows.Scan(&m); err == nil && !keepSet[m] {
+			toDelete = append(toDelete, m)
+		}
+	}
+	rows.Close()
+
+	if len(toDelete) == 0 {
+		return nil, nil
+	}
+
+	tx, err := s.db.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	stmt, err := tx.Prepare(`DELETE FROM radar_catalog WHERE provider = ? AND model = ?`)
+	if err != nil {
+		_ = tx.Rollback()
+		return nil, err
+	}
+	for _, m := range toDelete {
+		if _, err := stmt.Exec(provider, m); err != nil {
+			_ = tx.Rollback()
+			_ = stmt.Close()
+			return nil, err
+		}
+	}
+	_ = stmt.Close()
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return toDelete, nil
+}
+

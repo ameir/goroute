@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +20,72 @@ import (
 	"github.com/ziuus/goroute/pkg/resilience"
 	"github.com/ziuus/goroute/pkg/translator"
 )
+
+// Combo cascade tuning. Defaults mirror OmniRoute's combo dispatcher
+// (roundRobinCombo.ts): one in-place retry for transient failures before
+// failing over to the next target, a short backoff, and a hard cap on the
+// total number of upstream attempts per request to prevent runaway cascades.
+// All three can be overridden via environment variables for operators.
+const (
+	defaultComboMaxRetries = 1
+	defaultComboRetryDelay = 250 * time.Millisecond
+	maxComboAttempts       = 64
+)
+
+func comboMaxRetries() int {
+	if v := os.Getenv("GOROUTE_COMBO_MAX_RETRIES"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			return n
+		}
+	}
+	return defaultComboMaxRetries
+}
+
+func comboRetryDelay() time.Duration {
+	if v := os.Getenv("GOROUTE_COMBO_RETRY_DELAY_MS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			return time.Duration(n) * time.Millisecond
+		}
+	}
+	return defaultComboRetryDelay
+}
+
+// cascadeState carries per-request bookkeeping across the whole cascade,
+// including nested combos, so a single Execute shares one attempt budget and
+// one set of quota-exhausted providers (OmniRoute parity: exhaustedProviders).
+type cascadeState struct {
+	attempts           int
+	exhaustedProviders map[string]bool
+}
+
+func newCascadeState() *cascadeState {
+	return &cascadeState{exhaustedProviders: make(map[string]bool)}
+}
+
+// isTransientStatus reports whether an HTTP status is worth an in-place retry.
+func isTransientStatus(code int) bool {
+	switch code {
+	case 408, 429, 500, 502, 503, 504:
+		return true
+	}
+	return false
+}
+
+// sleepCtx waits for d or until the context is cancelled. Returns false if the
+// context was cancelled during the wait.
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
 
 type Target struct {
 	ProviderID   string  `json:"provider_id"`
@@ -590,10 +657,10 @@ func (r *Router) Execute(ctx context.Context, req *providers.ChatRequest) (io.Re
 }
 
 func (r *Router) executeCombo(ctx context.Context, combo *Combo, req *providers.ChatRequest) (io.ReadCloser, bool, int, error) {
-	return r.executeComboRecursive(ctx, combo, req, make(map[string]bool), 0)
+	return r.executeComboRecursive(ctx, combo, req, make(map[string]bool), 0, newCascadeState())
 }
 
-func (r *Router) executeComboRecursive(ctx context.Context, combo *Combo, req *providers.ChatRequest, visited map[string]bool, depth int) (io.ReadCloser, bool, int, error) {
+func (r *Router) executeComboRecursive(ctx context.Context, combo *Combo, req *providers.ChatRequest, visited map[string]bool, depth int, state *cascadeState) (io.ReadCloser, bool, int, error) {
 	if depth > 8 || visited[combo.Name] {
 		return nil, false, http.StatusLoopDetected, fmt.Errorf("combo recursion depth exceeded or cycle detected for combo %q", combo.Name)
 	}
@@ -601,6 +668,9 @@ func (r *Router) executeComboRecursive(ctx context.Context, combo *Combo, req *p
 	defer delete(visited, combo.Name)
 
 	targets := r.orderTargets(combo)
+
+	maxRetries := comboMaxRetries()
+	retryDelay := comboRetryDelay()
 
 	var lastErr error
 	var lastStatus int
@@ -626,7 +696,7 @@ func (r *Router) executeComboRecursive(ctx context.Context, combo *Combo, req *p
 
 		if subCombo != nil {
 			log.Printf("[GoRoute] Cascading into nested combo %q (depth %d)", subCombo.Name, depth+1)
-			body, isStream, statusCode, err := r.executeComboRecursive(ctx, subCombo, req, visited, depth+1)
+			body, isStream, statusCode, err := r.executeComboRecursive(ctx, subCombo, req, visited, depth+1, state)
 			if ctx.Err() != nil || errors.Is(err, context.Canceled) || statusCode == 499 {
 				if body != nil {
 					body.Close()
@@ -653,6 +723,13 @@ func (r *Router) executeComboRecursive(ctx context.Context, combo *Combo, req *p
 			continue
 		}
 
+		// Skip providers already known quota-exhausted earlier in this request so
+		// we don't cascade through every remaining target of the same provider.
+		if state.exhaustedProviders[target.ProviderID] {
+			log.Printf("[GoRoute] Skipping %s/%s (provider quota exhausted earlier this request)", target.ProviderID, target.Model)
+			continue
+		}
+
 		if resilience.GlobalCooldown.IsCooling(target.ProviderID, target.Model) {
 			log.Printf("[GoRoute] Skipping %s/%s (currently cooling down)", target.ProviderID, target.Model)
 			continue
@@ -673,64 +750,94 @@ func (r *Router) executeComboRecursive(ctx context.Context, combo *Combo, req *p
 			continue
 		}
 
-		// Clone request with target model and sanitize parameters for provider/model
-		targetReq := *req
-		targetReq.Model = target.Model
-		translator.SanitizeChatRequest(prov.ID(), prov.Type(), &targetReq)
+		// Attempt this target with a bounded in-place retry for transient
+		// failures before failing over to the next target.
+		for attempt := 0; ; attempt++ {
+			state.attempts++
+			if state.attempts > maxComboAttempts {
+				return nil, false, http.StatusServiceUnavailable, fmt.Errorf("combo %s exceeded maximum attempts (%d)", combo.Name, maxComboAttempts)
+			}
 
-		start := time.Now()
-		body, isStream, statusCode, err := prov.ChatCompletion(ctx, &targetReq)
-		elapsedMs := time.Since(start).Milliseconds()
+			// Clone request with target model and sanitize parameters for provider/model
+			targetReq := *req
+			targetReq.Model = target.Model
+			translator.SanitizeChatRequest(prov.ID(), prov.Type(), &targetReq)
 
-		if ctx.Err() != nil || errors.Is(err, context.Canceled) || statusCode == 499 {
+			start := time.Now()
+			body, isStream, statusCode, err := prov.ChatCompletion(ctx, &targetReq)
+			elapsedMs := time.Since(start).Milliseconds()
+
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) || statusCode == 499 {
+				if body != nil {
+					body.Close()
+				}
+				return nil, false, 499, ctx.Err()
+			}
+
+			if err != nil {
+				pf := resilience.ClassifyFailure(target.ProviderID, statusCode, err.Error(), 0)
+				log.Printf("[GoRoute] Failover: target %s/%s failed [%s]: %v (status %d), cooling down for %v...", target.ProviderID, target.Model, pf.Type, err, statusCode, pf.LockoutDelay)
+				resilience.GlobalCooldown.MarkCooldown(target.ProviderID, target.Model, statusCode, err.Error(), pf.LockoutDelay)
+				cb.RecordFailure()
+				lastErr = err
+				if statusCode != 0 {
+					lastStatus = statusCode
+				}
+				if pf.Type == resilience.FailureQuotaExhausted {
+					state.exhaustedProviders[target.ProviderID] = true
+				}
+				// Retry transient/network errors in place (status 0 == transport error).
+				if (pf.Retryable || statusCode == 0) && attempt < maxRetries && !state.exhaustedProviders[target.ProviderID] {
+					if !sleepCtx(ctx, retryDelay) {
+						return nil, false, 499, ctx.Err()
+					}
+					continue
+				}
+				break
+			}
+
+			cb.RecordSuccess()
+
+			// If success (2xx or 3xx), record latency telemetry and return immediately
+			if statusCode >= 200 && statusCode < 400 {
+				r.RecordTargetLatency(target.ProviderID, target.Model, elapsedMs)
+				return body, isStream, statusCode, nil
+			}
+
+			// Upstream target failed (4xx or 5xx): close body, mark cooldown, and cascade!
+			var errReason string
 			if body != nil {
+				errBytes, _ := io.ReadAll(io.LimitReader(body, 2048))
+				errReason = string(errBytes)
 				body.Close()
 			}
-			return nil, false, 499, ctx.Err()
-		}
-
-		if err != nil {
-			pf := resilience.ClassifyFailure(target.ProviderID, statusCode, err.Error(), 0)
-			log.Printf("[GoRoute] Failover: target %s/%s failed [%s]: %v (status %d), cooling down for %v...", target.ProviderID, target.Model, pf.Type, err, statusCode, pf.LockoutDelay)
-			resilience.GlobalCooldown.MarkCooldown(target.ProviderID, target.Model, statusCode, err.Error(), pf.LockoutDelay)
-			cb.RecordFailure()
-			lastErr = err
-			if statusCode != 0 {
-				lastStatus = statusCode
+			if errReason == "" {
+				errReason = fmt.Sprintf("HTTP %d", statusCode)
 			}
-			continue
-		}
+			log.Printf("[GoRoute] Failover: target %s/%s returned HTTP %d (%s), trying next target...", target.ProviderID, target.Model, statusCode, errReason)
 
-		cb.RecordSuccess()
+			// Cooldown policy: classify failure using resilience engine. Transient rate limits (60s)
+			// and 5xx outages (20s) use short cooloffs; daily quota exhaustion gets 1h; 400/422 are skipped.
+			if statusCode != 400 && statusCode != 422 {
+				pf := resilience.ClassifyFailure(target.ProviderID, statusCode, errReason, 0)
+				resilience.GlobalCooldown.MarkCooldown(target.ProviderID, target.Model, statusCode, errReason, pf.LockoutDelay)
+				if pf.Type == resilience.FailureQuotaExhausted {
+					state.exhaustedProviders[target.ProviderID] = true
+				}
+			}
+			lastStatus = statusCode
+			lastErr = fmt.Errorf("target %s/%s returned HTTP %d: %s", target.ProviderID, target.Model, statusCode, errReason)
 
-		// If success (2xx or 3xx), record latency telemetry and return immediately
-		if statusCode >= 200 && statusCode < 400 {
-			r.RecordTargetLatency(target.ProviderID, target.Model, elapsedMs)
-			return body, isStream, statusCode, nil
+			// In-place retry for transient upstream failures before moving on.
+			if isTransientStatus(statusCode) && attempt < maxRetries && !state.exhaustedProviders[target.ProviderID] {
+				if !sleepCtx(ctx, retryDelay) {
+					return nil, false, 499, ctx.Err()
+				}
+				continue
+			}
+			// Continue cascade loop to next target!
+			break
 		}
-
-		// Upstream target failed (4xx or 5xx): close body, mark cooldown, and cascade!
-		var errReason string
-		if body != nil {
-			errBytes, _ := io.ReadAll(io.LimitReader(body, 2048))
-			errReason = string(errBytes)
-			body.Close()
-		}
-		if errReason == "" {
-			errReason = fmt.Sprintf("HTTP %d", statusCode)
-		}
-		log.Printf("[GoRoute] Failover: target %s/%s returned HTTP %d (%s), trying next target...", target.ProviderID, target.Model, statusCode, errReason)
-
-		// Cooldown policy: classify failure using resilience engine. Transient rate limits (60s)
-		// and 5xx outages (20s) use short cooloffs; daily quota exhaustion gets 1h; 400/422 are skipped.
-		if statusCode != 400 && statusCode != 422 {
-			pf := resilience.ClassifyFailure(target.ProviderID, statusCode, errReason, 0)
-			resilience.GlobalCooldown.MarkCooldown(target.ProviderID, target.Model, statusCode, errReason, pf.LockoutDelay)
-		}
-		lastStatus = statusCode
-		lastErr = fmt.Errorf("target %s/%s returned HTTP %d: %s", target.ProviderID, target.Model, statusCode, errReason)
-		// Continue cascade loop to next target!
-		continue
 	}
 
 	if lastErr != nil {
@@ -840,10 +947,16 @@ func (r *Router) executeDirect(ctx context.Context, req *providers.ChatRequest) 
 	// Deterministic model-affinity failover across healthy, non-cooling providers
 	var lastErr error
 	var lastStatus int
+	state := newCascadeState()
+	maxRetries := comboMaxRetries()
+	retryDelay := comboRetryDelay()
 	candidates := r.rankProvidersForModel(req.Model)
 	for _, p := range candidates {
 		if ctx.Err() != nil {
 			return nil, false, 499, ctx.Err()
+		}
+		if state.exhaustedProviders[p.ID()] {
+			continue
 		}
 		if resilience.GlobalCooldown.IsCooling(p.ID(), req.Model) {
 			continue
@@ -852,33 +965,60 @@ func (r *Router) executeDirect(ctx context.Context, req *providers.ChatRequest) 
 		if !cb.AllowRequest() {
 			continue
 		}
-		targetReq := *req
-		translator.SanitizeChatRequest(p.ID(), p.Type(), &targetReq)
-		start := time.Now()
-		body, isStream, statusCode, err := p.ChatCompletion(ctx, &targetReq)
-		if ctx.Err() != nil || errors.Is(err, context.Canceled) || statusCode == 499 {
+		for attempt := 0; ; attempt++ {
+			state.attempts++
+			if state.attempts > maxComboAttempts {
+				return nil, false, http.StatusServiceUnavailable, fmt.Errorf("exceeded maximum attempts (%d) routing model %s", maxComboAttempts, req.Model)
+			}
+			targetReq := *req
+			translator.SanitizeChatRequest(p.ID(), p.Type(), &targetReq)
+			start := time.Now()
+			body, isStream, statusCode, err := p.ChatCompletion(ctx, &targetReq)
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) || statusCode == 499 {
+				if body != nil {
+					body.Close()
+				}
+				return nil, false, 499, ctx.Err()
+			}
+			if err == nil && statusCode >= 200 && statusCode < 400 {
+				r.RecordTargetLatency(p.ID(), req.Model, time.Since(start).Milliseconds())
+				cb.RecordSuccess()
+				return body, isStream, statusCode, nil
+			}
+			errMsg := "executeDirect failover"
+			if err != nil {
+				errMsg = err.Error()
+			} else if body != nil {
+				errBytes, _ := io.ReadAll(io.LimitReader(body, 2048))
+				errMsg = string(errBytes)
+				body.Close()
+			}
+			if errMsg == "" {
+				errMsg = fmt.Sprintf("HTTP %d", statusCode)
+			}
+			pf := resilience.ClassifyFailure(p.ID(), statusCode, errMsg, 0)
+			log.Printf("[GoRoute] executeDirect: provider %s failed [%s] (status %d, err: %v), cooling down for %v...", p.ID(), pf.Type, statusCode, err, pf.LockoutDelay)
+			resilience.GlobalCooldown.MarkCooldown(p.ID(), req.Model, statusCode, errMsg, pf.LockoutDelay)
+			cb.RecordFailure()
+			if pf.Type == resilience.FailureQuotaExhausted {
+				state.exhaustedProviders[p.ID()] = true
+			}
+			lastErr = err
+			if err == nil {
+				lastErr = fmt.Errorf("provider %s returned HTTP %d: %s", p.ID(), statusCode, errMsg)
+			}
+			lastStatus = statusCode
 			if body != nil {
 				body.Close()
 			}
-			return nil, false, 499, ctx.Err()
-		}
-		if err == nil && statusCode >= 200 && statusCode < 400 {
-			r.RecordTargetLatency(p.ID(), req.Model, time.Since(start).Milliseconds())
-			cb.RecordSuccess()
-			return body, isStream, statusCode, nil
-		}
-		errMsg := "executeDirect failover"
-		if err != nil {
-			errMsg = err.Error()
-		}
-		pf := resilience.ClassifyFailure(p.ID(), statusCode, errMsg, 0)
-		log.Printf("[GoRoute] executeDirect: provider %s failed [%s] (status %d, err: %v), cooling down for %v...", p.ID(), pf.Type, statusCode, err, pf.LockoutDelay)
-		resilience.GlobalCooldown.MarkCooldown(p.ID(), req.Model, statusCode, errMsg, pf.LockoutDelay)
-		cb.RecordFailure()
-		lastErr = err
-		lastStatus = statusCode
-		if body != nil {
-			body.Close()
+			// In-place retry for transient failures before failing over.
+			if (pf.Retryable || statusCode == 0) && attempt < maxRetries && !state.exhaustedProviders[p.ID()] {
+				if !sleepCtx(ctx, retryDelay) {
+					return nil, false, 499, ctx.Err()
+				}
+				continue
+			}
+			break
 		}
 	}
 
