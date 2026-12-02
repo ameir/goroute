@@ -85,6 +85,45 @@ func runKiloLogin(cfgPath string) error {
 	return fmt.Errorf("authorization timed out")
 }
 
+func runClineLogin(cfgPath string) error {
+	fmt.Println("🔐 Cline device authorization")
+	ctx := context.Background()
+	dc, err := oauth.StartClineDeviceAuth(ctx)
+	if err != nil {
+		return err
+	}
+	url := dc.VerificationURIComplete
+	if url == "" {
+		url = dc.VerificationURI
+	}
+	fmt.Printf("\nOpen this URL in your browser:\n  %s\n\nEnter code: %s\n\n", url, dc.UserCode)
+
+	deadline := time.Now().Add(time.Duration(dc.ExpiresIn) * time.Second)
+	for time.Now().Before(deadline) {
+		time.Sleep(time.Duration(dc.Interval) * time.Second)
+		res, err := oauth.PollClineDeviceAuth(ctx, dc.DeviceCode)
+		if err != nil {
+			continue
+		}
+		switch res.Status {
+		case "approved":
+			if res.Token == "" {
+				return fmt.Errorf("approved but no token received")
+			}
+			if err := savePartnerProvider(cfgPath, "cline", oauth.ClineProviderBase, res.Token, res.UserEmail, nil); err != nil {
+				return err
+			}
+			fmt.Printf("✅ Cline connected (%s)\n", res.UserEmail)
+			return nil
+		case "denied":
+			return fmt.Errorf("authorization denied")
+		case "expired":
+			return fmt.Errorf("authorization code expired")
+		}
+	}
+	return fmt.Errorf("authorization timed out")
+}
+
 func runCommandCodeLogin(cfgPath string) error {
 	fmt.Println("🔐 Command Code browser authorization")
 	flow, err := oauth.StartCommandCodeOAuth(context.Background())

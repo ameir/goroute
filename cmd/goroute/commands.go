@@ -309,12 +309,14 @@ func NewAuthCmd() *cobra.Command {
 			switch providerName {
 			case "kilocode", "kilo":
 				return runKiloLogin(defaultCfg)
+			case "cline":
+				return runClineLogin(defaultCfg)
 			case "commandcode", "command-code", "cmd":
 				return runCommandCodeLogin(defaultCfg)
 			}
 
 			if providerName != "antigravity" && providerName != "google" {
-				return fmt.Errorf("currently supported OAuth providers: antigravity, kilocode, commandcode")
+				return fmt.Errorf("currently supported OAuth providers: antigravity, kilocode, cline, commandcode")
 			}
 
 			st, err := store.NewStore(defaultStore, "goroute-default-key")

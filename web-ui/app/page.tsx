@@ -134,6 +134,7 @@ const PROVIDER_TEMPLATES = [
   { id: 'copilot', name: 'GitHub Copilot', baseUrl: 'https://api.githubcopilot.com', type: 'copilot', category: 'oauth', hint: 'GitHub Copilot CLI token integration' },
   { id: 'cursor', name: 'Cursor', baseUrl: 'https://api2.cursor.sh', type: 'cursor', category: 'oauth', hint: 'Cursor editor auth token integration' },
   { id: 'kilocode', name: 'Kilo Code (Kilo Gateway)', baseUrl: 'https://api.kilo.ai/api/openrouter/v1', type: 'kilocode', category: 'oauth', hint: 'Sign in with Kilo Code via browser device authorization' },
+  { id: 'cline', name: 'Cline', baseUrl: 'https://api.cline.bot/api/v1', type: 'cline', category: 'oauth', hint: 'Sign in with Cline via WorkOS device authorization (browser)' },
   { id: 'commandcode', name: 'Command Code', baseUrl: 'https://api.commandcode.ai/provider/v1', type: 'commandcode', category: 'oauth', hint: 'Sign in with Command Code via browser OAuth (local callback)' },
   { id: 'custom-openai', name: 'Custom OpenAI-Compatible', baseUrl: '', type: 'openai', category: 'custom', hint: 'Any custom upstream LLM API endpoint' },
 ];
@@ -818,6 +819,36 @@ wire_api = "responses"`;
     }
   };
 
+  const pollClineOAuth = (code: string) => {
+    fetch('/api/oauth/cline/device-poll', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code }),
+    })
+      .then(r => r.json())
+      .then(res => {
+        if (res.approved && res.status === 'ok') return finishPartnerOAuth('cline', res.userEmail);
+        if (res.status === 'denied' || res.status === 'expired' || res.status === 'error') {
+          return setPartnerOAuth({ provider: 'cline', status: 'error', error: res.error || res.status });
+        }
+        partnerPollRef.current = setTimeout(() => pollClineOAuth(code), 3000);
+      })
+      .catch(e => setPartnerOAuth({ provider: 'cline', status: 'error', error: e.message }));
+  };
+
+  const startClineOAuth = async () => {
+    clearPartnerPoll();
+    setPartnerOAuth({ provider: 'cline', status: 'starting' });
+    try {
+      const res = await fetch('/api/oauth/cline/device-authorize').then(r => r.json());
+      if (res.status !== 'ok') return setPartnerOAuth({ provider: 'cline', status: 'error', error: res.error });
+      setPartnerOAuth({ provider: 'cline', status: 'pending', code: res.code, userCode: res.userCode, verificationUrl: res.verificationUrl });
+      pollClineOAuth(res.code);
+    } catch (e: any) {
+      setPartnerOAuth({ provider: 'cline', status: 'error', error: e.message });
+    }
+  };
+
   const pollCommandCodeOAuth = (state: string) => {
     fetch('/api/oauth/commandcode/poll', {
       method: 'POST',
@@ -882,39 +913,41 @@ wire_api = "responses"`;
 
   const renderPartnerOAuthBlock = () => {
     const t = selectedTemplate.type;
-    if (t !== 'kilocode' && t !== 'commandcode') return null;
+    if (t !== 'kilocode' && t !== 'cline' && t !== 'commandcode') return null;
     const o = partnerOAuth && partnerOAuth.provider === t ? partnerOAuth : null;
     const status = o?.status;
-    const isKilo = t === 'kilocode';
+    const isDevice = t === 'kilocode' || t === 'cline';
+    const label = t === 'kilocode' ? 'Kilo Code' : t === 'cline' ? 'Cline' : 'Command Code';
+    const start = t === 'kilocode' ? startKiloOAuth : t === 'cline' ? startClineOAuth : startCommandCodeOAuth;
     return (
       <div className="space-y-4 pt-2">
-        <div className={`rounded-xl border p-4 ${isKilo ? 'border-emerald-300 bg-emerald-50/50 dark:border-emerald-900/50 dark:bg-emerald-950/20' : 'border-sky-300 bg-sky-50/50 dark:border-sky-900/50 dark:bg-sky-950/20'}`}>
+        <div className={`rounded-xl border p-4 ${isDevice ? 'border-emerald-300 bg-emerald-50/50 dark:border-emerald-900/50 dark:bg-emerald-950/20' : 'border-sky-300 bg-sky-50/50 dark:border-sky-900/50 dark:bg-sky-950/20'}`}>
           <div className="flex items-center justify-between gap-3">
             <div>
               <h4 className="text-xs font-bold text-slate-900 dark:text-white">
-                {isKilo ? 'Kilo Code Device Authorization' : 'Command Code Browser Authorization'}
+                {label} {isDevice ? 'Device Authorization' : 'Browser Authorization'}
               </h4>
               <p className="mt-1 text-[11px] leading-relaxed text-slate-600 dark:text-slate-400">
-                {isKilo
-                  ? 'Opens the Kilo device login page. Approve in your browser and GoRoute stores the gateway token automatically.'
+                {isDevice
+                  ? `Opens the ${label} device login page. Approve in your browser and GoRoute stores the token automatically.`
                   : 'Opens the Command Code sign-in page. GoRoute captures the API key via a local 127.0.0.1 callback; if your browser is remote, paste the final callback link below.'}
               </p>
             </div>
             {(status === 'idle' || !status) && (
               <button
                 type="button"
-                onClick={isKilo ? startKiloOAuth : startCommandCodeOAuth}
-                className={`flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs transition ${isKilo ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-sky-600 hover:bg-sky-700'}`}
+                onClick={start}
+                className={`flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs transition ${isDevice ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-sky-600 hover:bg-sky-700'}`}
               >
                 <Zap className="h-3.5 w-3.5" />
-                <span>{isKilo ? 'Sign in with Kilo Code' : 'Sign in with Command Code'}</span>
+                <span>Sign in with {label}</span>
               </button>
             )}
           </div>
 
           {(status === 'starting' || status === 'pending') && (
             <div className="mt-3 space-y-2">
-              {isKilo && o?.verificationUrl && (
+              {isDevice && o?.verificationUrl && (
                 <>
                   <a href={o.verificationUrl} target="_blank" rel="noreferrer" className="block truncate rounded-lg border border-emerald-300 bg-white px-3 py-2 font-mono text-[11px] text-emerald-700 underline dark:border-emerald-800 dark:bg-slate-900 dark:text-emerald-300">
                     {o.verificationUrl}
@@ -926,15 +959,15 @@ wire_api = "responses"`;
                   )}
                 </>
               )}
-              {!isKilo && o?.authUrl && (
+              {!isDevice && o?.authUrl && (
                 <a href={o.authUrl} target="_blank" rel="noreferrer" className="block truncate rounded-lg border border-sky-300 bg-white px-3 py-2 font-mono text-[11px] text-sky-700 underline dark:border-sky-800 dark:bg-slate-900 dark:text-sky-300">
                   {o.authUrl}
                 </a>
               )}
-              {!isKilo && o?.callbackUrl && (
+              {!isDevice && o?.callbackUrl && (
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">Callback: <span className="font-mono">{o.callbackUrl}</span></p>
               )}
-              {!isKilo && (
+              {!isDevice && (
                 <div className="flex items-center gap-2">
                   <input
                     type="text"
@@ -963,13 +996,13 @@ wire_api = "responses"`;
           {status === 'error' && (
             <div className="mt-3 flex items-center justify-between gap-3">
               <p className="text-[11px] font-semibold text-red-600 dark:text-red-400">Error: {o?.error}</p>
-              <button type="button" onClick={isKilo ? startKiloOAuth : startCommandCodeOAuth} className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-[11px] font-semibold dark:border-slate-700 dark:bg-slate-800">
+              <button type="button" onClick={start} className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-[11px] font-semibold dark:border-slate-700 dark:bg-slate-800">
                 Retry
               </button>
             </div>
           )}
 
-          {!isKilo && status !== 'success' && (
+          {!isDevice && status !== 'success' && (
             <div className="mt-3 border-t border-slate-200 pt-3 dark:border-slate-700">
               <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
                 Or add a Command Code API key manually (use this if the flow errors but Command Code already gave you a key)
@@ -2391,7 +2424,7 @@ wire_api = "responses"`;
                   </div>
 
                   {/* Standard API Key & BaseURL */}
-                  {selectedTemplate.type !== 'kiro' && selectedTemplate.type !== 'antigravity' && selectedTemplate.type !== 'codex' && selectedTemplate.type !== 'cursor' && selectedTemplate.type !== 'copilot' && selectedTemplate.type !== 'kilocode' && selectedTemplate.type !== 'commandcode' && (
+                  {selectedTemplate.type !== 'kiro' && selectedTemplate.type !== 'antigravity' && selectedTemplate.type !== 'codex' && selectedTemplate.type !== 'cursor' && selectedTemplate.type !== 'copilot' && selectedTemplate.type !== 'kilocode' && selectedTemplate.type !== 'cline' && selectedTemplate.type !== 'commandcode' && (
                     <>
                       <div>
                         <label className="block text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">
@@ -2514,7 +2547,7 @@ wire_api = "responses"`;
                     >
                       Back
                     </button>
-                    {(selectedTemplate.type !== 'kilocode' && selectedTemplate.type !== 'commandcode') && (
+                    {(selectedTemplate.type !== 'kilocode' && selectedTemplate.type !== 'cline' && selectedTemplate.type !== 'commandcode') && (
                     <div className="flex items-center gap-2.5">
                       <button
                         type="button"
@@ -3553,13 +3586,48 @@ wire_api = "responses"`;
                     </div>
 
                     <div className="mt-4">
-                      <div className="flex justify-between text-xs text-slate-500 dark:text-slate-400">
-                        <span>5h Rolling Session</span>
-                        <span className="font-semibold text-slate-800 dark:text-slate-200">{remPct}% left</span>
-                      </div>
-                      <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700 dark:bg-slate-800">
-                        <div className="h-full rounded-full bg-emerald-500 transition-all" style={{ width: `${remPct}%` }} />
-                      </div>
+                      {(() => {
+                        const wins = qp.quota?.windows || {};
+                        const segs = [
+                          { key: 'fiveHour', label: '5h', color: 'bg-sky-500' },
+                          { key: 'weekly', label: 'Weekly', color: 'bg-violet-500' },
+                          { key: 'monthly', label: 'Monthly', color: 'bg-amber-500' },
+                        ].filter(s => wins[s.key]);
+                        if (segs.length === 0) {
+                          return (
+                            <>
+                              <div className="flex justify-between text-xs text-slate-500 dark:text-slate-400">
+                                <span>5h Rolling Session</span>
+                                <span className="font-semibold text-slate-800 dark:text-slate-200">{remPct}% left</span>
+                              </div>
+                              <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700 dark:bg-slate-800">
+                                <div className="h-full rounded-full bg-emerald-500 transition-all" style={{ width: `${remPct}%` }} />
+                              </div>
+                            </>
+                          );
+                        }
+                        return (
+                          <div className="flex gap-2">
+                            {segs.map(s => {
+                              const w = wins[s.key];
+                              const pct = Math.round(w.remainingPercentage ?? 0);
+                              const detail = w.totalValue ? `${w.usedValue ?? 0}/${w.totalValue}` : `${w.usedValue ?? 0}`;
+                              return (
+                                <div key={s.key} className="min-w-0 flex-1">
+                                  <div className="flex justify-between text-[10px] text-slate-500 dark:text-slate-400">
+                                    <span className="truncate">{s.label}</span>
+                                    <span className="font-mono">{pct}%</span>
+                                  </div>
+                                  <div className="mt-1 h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700">
+                                    <div className={`h-full rounded-full ${s.color} transition-all`} style={{ width: `${pct}%` }} />
+                                  </div>
+                                  <div className="mt-0.5 truncate font-mono text-[9px] text-slate-400 dark:text-slate-500" title={detail}>{detail}</div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        );
+                      })()}
                       <div className="mt-2 flex justify-between text-[11px] text-slate-400 dark:text-slate-500">
                         <span>Countdown to Reset:</span>
                         <span className="font-mono font-medium">{cd}</span>
@@ -4228,7 +4296,7 @@ wire_api = "responses"`;
                 />
               </div>
 
-              {selectedTemplate.type !== 'kiro' && selectedTemplate.type !== 'antigravity' && selectedTemplate.type !== 'codex' && selectedTemplate.type !== 'cursor' && selectedTemplate.type !== 'copilot' && selectedTemplate.type !== 'kilocode' && selectedTemplate.type !== 'commandcode' && (
+              {selectedTemplate.type !== 'kiro' && selectedTemplate.type !== 'antigravity' && selectedTemplate.type !== 'codex' && selectedTemplate.type !== 'cursor' && selectedTemplate.type !== 'copilot' && selectedTemplate.type !== 'kilocode' && selectedTemplate.type !== 'cline' && selectedTemplate.type !== 'commandcode' && (
                 <>
                   <div>
                     <label className="text-xs text-slate-500 dark:text-slate-400">Base URL</label>
@@ -4425,7 +4493,7 @@ wire_api = "responses"`;
               >
                 Cancel
               </button>
-              {(selectedTemplate.type !== 'kilocode' && selectedTemplate.type !== 'commandcode') && (
+              {(selectedTemplate.type !== 'kilocode' && selectedTemplate.type !== 'cline' && selectedTemplate.type !== 'commandcode') && (
               <button
                 onClick={async () => {
                   try {
@@ -4562,21 +4630,27 @@ wire_api = "responses"`;
                         </div>
                       ) : (() => {
                         const opts = providerModels(step.provider);
-                        const value = opts.includes(step.model) ? step.model : (opts[0] || '');
                         return opts.length > 0 ? (
-                          <select
-                            value={value}
-                            onChange={e => {
-                              const updated = [...comboSteps];
-                              updated[idx].model = e.target.value;
-                              setComboSteps(updated);
-                            }}
-                            className="flex-1 min-w-0 rounded-xl border border-slate-200 dark:border-slate-800 bg-white p-2 font-mono text-xs outline-none dark:border-slate-800 dark:bg-slate-800"
-                          >
-                            {opts.map(m => (
-                              <option key={m} value={m}>{m}</option>
-                            ))}
-                          </select>
+                          <>
+                            <input
+                              type="text"
+                              list={`combo-model-list-${idx}`}
+                              value={step.model}
+                              onChange={e => {
+                                const updated = [...comboSteps];
+                                updated[idx].model = e.target.value;
+                                setComboSteps(updated);
+                              }}
+                              placeholder="type to filter models…"
+                              autoComplete="off"
+                              className="flex-1 min-w-0 rounded-xl border border-slate-200 dark:border-slate-800 bg-white p-2 font-mono text-xs outline-none dark:border-slate-800 dark:bg-slate-800"
+                            />
+                            <datalist id={`combo-model-list-${idx}`}>
+                              {opts.map(m => (
+                                <option key={m} value={m} />
+                              ))}
+                            </datalist>
+                          </>
                         ) : (
                           <select
                             value=""
@@ -4662,7 +4736,7 @@ wire_api = "responses"`;
                         targets: comboSteps.map(s => {
                           if (s.provider === 'combo') return { provider_id: s.provider, model: s.model };
                           const opts = providerModels(s.provider);
-                          const model = opts.includes(s.model) ? s.model : (opts[0] || s.model);
+                          const model = s.model || opts[0] || '';
                           return { provider_id: s.provider, model };
                         })
                       })

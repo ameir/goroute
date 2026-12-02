@@ -35,6 +35,15 @@ var Registry = []CatalogEntry{
 		AuthType:    "oauth",
 		Description: "Sign in with your Command Code account via the browser OAuth flow (local 127.0.0.1 callback). GoRoute captures the API key at the end; paste the callback link if the browser is remote.",
 	},
+	{
+		ID:          "cline",
+		Name:        "Cline",
+		Type:        "openai",
+		Category:    "oauth",
+		BaseURL:     "https://api.cline.bot/api/v1",
+		AuthType:    "oauth",
+		Description: "Sign in with your Cline account via WorkOS device authorization (browser). GoRoute polls for approval, registers the token with Cline, and stores the API key automatically.",
+	},
 	// ─── Frontier Labs ────────────────────────────────────────────────────────
 	{
 		ID:          "openai",

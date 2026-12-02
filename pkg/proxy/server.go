@@ -31,6 +31,7 @@ import (
 	"github.com/ziuus/goroute/pkg/fast"
 	"github.com/ziuus/goroute/pkg/keys"
 	"github.com/ziuus/goroute/pkg/mcp"
+	"github.com/ziuus/goroute/pkg/quota"
 	"github.com/ziuus/goroute/pkg/mitm"
 	"github.com/ziuus/goroute/pkg/oauth"
 	"github.com/ziuus/goroute/pkg/pool"
@@ -42,7 +43,6 @@ import (
 	"github.com/ziuus/goroute/pkg/providers/kiro"
 	"github.com/ziuus/goroute/pkg/providers/mistral"
 	"github.com/ziuus/goroute/pkg/providers/openai"
-	"github.com/ziuus/goroute/pkg/quota"
 	"github.com/ziuus/goroute/pkg/resilience"
 	"github.com/ziuus/goroute/pkg/router"
 	"github.com/ziuus/goroute/pkg/rtk"
@@ -150,6 +150,8 @@ func (s *Server) setupRoutes() {
 	// Kilo Code (device auth) & Command Code (browser OAuth) partner providers
 	s.mux.Get("/api/oauth/kilocode/device-authorize", s.handleKiloDeviceAuthorize)
 	s.mux.Post("/api/oauth/kilocode/device-poll", s.handleKiloDevicePoll)
+	s.mux.Get("/api/oauth/cline/device-authorize", s.handleClineDeviceAuthorize)
+	s.mux.Post("/api/oauth/cline/device-poll", s.handleClineDevicePoll)
 	s.mux.Post("/api/oauth/commandcode/authorize", s.handleCommandCodeAuthorize)
 	s.mux.Post("/api/oauth/commandcode/poll", s.handleCommandCodePoll)
 	s.mux.Post("/api/oauth/commandcode/manual", s.handleCommandCodeManual)
@@ -4484,6 +4486,9 @@ func (s *Server) handleUsageQuota(w http.ResponseWriter, r *http.Request) {
 		ResetAt             string  `json:"resetAt,omitempty"`
 		ResetCountdown      string  `json:"resetCountdown,omitempty"`
 		Unlimited           bool    `json:"unlimited,omitempty"`
+		Source              string  `json:"source,omitempty"`
+		UsedValue           float64 `json:"usedValue,omitempty"`
+		TotalValue          float64 `json:"totalValue,omitempty"`
 	}
 
 	type QuotaDetails struct {
@@ -4511,9 +4516,12 @@ func (s *Server) handleUsageQuota(w http.ResponseWriter, r *http.Request) {
 	var results []QuotaProviderEntry
 	caches := make(map[string]interface{})
 
-	buildQuotaData := func(pID, accID, displayName string, disabled bool, cooling bool) (QuotaDetails, map[string]QuotaItem, int64) {
-		isOAuth := pID == "antigravity" || pID == "kiro" || pID == "codex" || pID == "copilot" || pID == "cursor"
-		unlimited := !isOAuth
+	buildQuotaData := func(pID, accID, displayName, apiKey string, disabled bool, cooling bool) (QuotaDetails, map[string]QuotaItem, int64) {
+		// Only treat a provider as truly unlimited when it has no request/token cap
+		// AND no recorded activity. Previously every openai-type provider was pinned
+		// to "unlimited"/100%, which hid real exhaustion (e.g. Command Code out of
+		// credits). Now the gauge reflects recorded volume for all providers.
+		unlimited := false
 
 		sessionTotal := 100
 		weeklyTotal := 1000
@@ -4547,6 +4555,16 @@ func (s *Server) handleUsageQuota(w http.ResponseWriter, r *http.Request) {
 		}
 		weeklyRemaining := weeklyTotal - weeklyUsed
 		weeklyPct := math.Round((float64(weeklyRemaining) / float64(weeklyTotal)) * 100)
+
+		// Reflect upstream credit / rate-limit exhaustion: if the most recent call
+		// for this account/provider was a quota/credit error, report 0% remaining
+		// until a later success clears it (GoRoute has no upstream quota API).
+		if db != nil {
+			if code, emsg, ok := db.LastCallOutcome(pID, accID); ok && isQuotaExhaustion(code, emsg) {
+				sessionPct, sessionRemaining, sessionUsed = 0, 0, sessionTotal
+				weeklyPct, weeklyRemaining, weeklyUsed = 0, 0, weeklyTotal
+			}
+		}
 
 		now := time.Now()
 		var sessionResetStr string
@@ -4608,6 +4626,31 @@ func (s *Server) handleUsageQuota(w http.ResponseWriter, r *http.Request) {
 				ResetCountdown:      weeklyCountdown,
 				Unlimited:           unlimited,
 			},
+		}
+
+		// Real upstream quota where the provider exposes it (Command Code /alpha).
+		if pID == "commandcode" && apiKey != "" {
+			if snap, qErr := quota.FetchCommandCode(context.Background(), apiKey); qErr == nil && snap != nil {
+				unlimited = false
+				if w := snap.FiveHour; w != nil && w.HasCap && w.Cap > 0 {
+					pct := math.Round((1 - w.Used/w.Cap) * 100)
+					windows["fiveHour"] = QuotaItem{Name: "fiveHour", DisplayName: "5h Rolling", Used: int(w.Used), Total: int(w.Cap), Remaining: int(w.Cap - w.Used), RemainingPercentage: pct, Source: "real", UsedValue: w.Used, TotalValue: w.Cap}
+					sessionPct, sessionUsed, sessionTotal, sessionRemaining = pct, int(w.Used), int(w.Cap), int(w.Cap-w.Used)
+				}
+				if w := snap.Weekly; w != nil && w.HasCap && w.Cap > 0 {
+					pct := math.Round((1 - w.Used/w.Cap) * 100)
+					windows["weekly"] = QuotaItem{Name: "weekly", DisplayName: "Weekly (7d)", Used: int(w.Used), Total: int(w.Cap), Remaining: int(w.Cap - w.Used), RemainingPercentage: pct, Source: "real", UsedValue: w.Used, TotalValue: w.Cap}
+					weeklyPct, weeklyUsed, weeklyTotal, weeklyRemaining = pct, int(w.Used), int(w.Cap), int(w.Cap-w.Used)
+				}
+				if m := snap.Monthly; m != nil {
+					if m.HasCap && m.Cap > 0 {
+						pct := math.Round((1 - m.Used/m.Cap) * 100)
+						windows["monthly"] = QuotaItem{Name: "monthly", DisplayName: "Monthly", Used: int(m.Used), Total: int(m.Cap), Remaining: int(m.Cap - m.Used), RemainingPercentage: pct, Source: "real", UsedValue: m.Used, TotalValue: m.Cap}
+					} else {
+						windows["monthly"] = QuotaItem{Name: "monthly", DisplayName: "Monthly balance", RemainingPercentage: 100, Source: "real", UsedValue: m.Used}
+					}
+				}
+			}
 		}
 
 		modelCaps := make(map[string]float64)
@@ -4698,7 +4741,7 @@ func (s *Server) handleUsageQuota(w http.ResponseWriter, r *http.Request) {
 					status = "cooling"
 				}
 
-				details, allQuotas, latMs := buildQuotaData(p.ID, a.ID, name, a.Disabled, status == "cooling")
+				details, allQuotas, latMs := buildQuotaData(p.ID, a.ID, name, a.APIKey, a.Disabled, status == "cooling")
 				cacheKey := fmt.Sprintf("%s:%s", p.ID, a.ID)
 
 				results = append(results, QuotaProviderEntry{
@@ -4729,7 +4772,7 @@ func (s *Server) handleUsageQuota(w http.ResponseWriter, r *http.Request) {
 			if connectionIdFilter != "" && p.ID != connectionIdFilter {
 				continue
 			}
-			details, allQuotas, latMs := buildQuotaData(p.ID, p.ID, p.ID, false, false)
+			details, allQuotas, latMs := buildQuotaData(p.ID, p.ID, p.ID, p.APIKey, false, false)
 			cacheKey := fmt.Sprintf("%s:%s", p.ID, p.ID)
 
 			results = append(results, QuotaProviderEntry{
@@ -5468,6 +5511,19 @@ func (s *Server) handleRestoreCliAgentBackup(w http.ResponseWriter, r *http.Requ
 		"message": fmt.Sprintf("Restored backup %s", backupId),
 		"config":  detail,
 	})
+}
+
+func isQuotaExhaustion(statusCode int, errMsg string) bool {
+	if statusCode == http.StatusTooManyRequests {
+		return true
+	}
+	if statusCode == http.StatusForbidden {
+		m := strings.ToLower(errMsg)
+		return strings.Contains(m, "quota") || strings.Contains(m, "credit") ||
+			strings.Contains(m, "upgrade") || strings.Contains(m, "limit") ||
+			strings.Contains(m, "exhaust")
+	}
+	return false
 }
 
 func maskAPIKey(k string) string {

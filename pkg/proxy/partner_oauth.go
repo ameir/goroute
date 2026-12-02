@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/ziuus/goroute/pkg/config"
 	"github.com/ziuus/goroute/pkg/oauth"
@@ -24,6 +25,9 @@ func (s *Server) saveOpenAICompatibleProvider(id, baseURL, apiKey, label string,
 		cfg = config.DefaultConfig()
 	}
 
+	if strings.TrimSpace(apiKey) == "" {
+		return nil
+	}
 	if label == "" {
 		label = "oauth"
 	}
@@ -130,6 +134,61 @@ func (s *Server) handleKiloDevicePoll(w http.ResponseWriter, r *http.Request) {
 		"status":    "ok",
 		"approved":  true,
 		"provider":  "kilocode",
+		"userEmail": res.UserEmail,
+	})
+}
+
+// GET /api/oauth/cline/device-authorize
+func (s *Server) handleClineDeviceAuthorize(w http.ResponseWriter, r *http.Request) {
+	resp, err := oauth.StartClineDeviceAuth(r.Context())
+	w.Header().Set("Content-Type", "application/json")
+	if err != nil {
+		w.WriteHeader(http.StatusBadGateway)
+		json.NewEncoder(w).Encode(map[string]interface{}{"status": "error", "error": err.Error()})
+		return
+	}
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"status":          "ok",
+		"code":            resp.DeviceCode,
+		"userCode":        resp.UserCode,
+		"verificationUrl": resp.VerificationURIComplete,
+		"expiresIn":       resp.ExpiresIn,
+		"interval":        resp.Interval,
+	})
+}
+
+// POST /api/oauth/cline/device-poll  { code }
+func (s *Server) handleClineDevicePoll(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if req.Code == "" {
+		http.Error(w, "code required", http.StatusBadRequest)
+		return
+	}
+	res, err := oauth.PollClineDeviceAuth(r.Context(), req.Code)
+	w.Header().Set("Content-Type", "application/json")
+	if err != nil {
+		w.WriteHeader(http.StatusBadGateway)
+		json.NewEncoder(w).Encode(map[string]interface{}{"status": "error", "error": err.Error()})
+		return
+	}
+	if res.Status != "approved" {
+		json.NewEncoder(w).Encode(map[string]interface{}{"status": res.Status, "approved": false})
+		return
+	}
+	if err := s.saveOpenAICompatibleProvider("cline", oauth.ClineProviderBase, res.Token, res.UserEmail, nil); err != nil {
+		json.NewEncoder(w).Encode(map[string]interface{}{"status": "error", "error": "save failed: " + err.Error()})
+		return
+	}
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"status":    "ok",
+		"approved":  true,
+		"provider":  "cline",
 		"userEmail": res.UserEmail,
 	})
 }

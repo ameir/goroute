@@ -399,6 +399,40 @@ func (s *DBStore) GetAccountWindowUsage(provider, accountID string, window time.
 	return u, nil
 }
 
+// LastCallOutcome returns the status code and error message of the most recent
+// call log for an account (or provider, when accountID is empty). ok is false
+// when there are no rows.
+func (s *DBStore) LastCallOutcome(provider, accountID string) (statusCode int, errMsg string, ok bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return 0, "", false
+	}
+	var query string
+	var args []interface{}
+	if accountID != "" {
+		query = `SELECT status_code, COALESCE(error_message, '') FROM call_logs
+			WHERE (account_id = ? OR (account_id = '' AND (provider = ? OR ? = '')))
+			ORDER BY timestamp DESC LIMIT 1`
+		args = []interface{}{accountID, provider, provider}
+	} else if provider != "" {
+		query = `SELECT status_code, COALESCE(error_message, '') FROM call_logs
+			WHERE (provider = ? OR provider = '') ORDER BY timestamp DESC LIMIT 1`
+		args = []interface{}{provider}
+	} else {
+		return 0, "", false
+	}
+	var emsg sql.NullString
+	err := s.db.QueryRow(query, args...).Scan(&statusCode, &emsg)
+	if err != nil {
+		return 0, "", false
+	}
+	if emsg.Valid {
+		errMsg = emsg.String
+	}
+	return statusCode, errMsg, true
+}
+
 // CliToolState records configuration state for a developer CLI tool.
 type CliToolState struct {
 	ToolID           string `json:"tool_id"`
