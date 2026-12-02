@@ -16,6 +16,25 @@ type CatalogEntry struct {
 }
 
 var Registry = []CatalogEntry{
+	// ─── Partner OAuth (device / browser login) ───────────────────────────────
+	{
+		ID:          "kilocode",
+		Name:        "Kilo Code (Kilo Gateway)",
+		Type:        "openai",
+		Category:    "oauth",
+		BaseURL:     "https://api.kilo.ai/api/openrouter/v1",
+		AuthType:    "oauth",
+		Description: "Sign in with your Kilo Code account via device authorization (browser). GoRoute polls for approval and stores the gateway token automatically.",
+	},
+	{
+		ID:          "commandcode",
+		Name:        "Command Code",
+		Type:        "openai",
+		Category:    "oauth",
+		BaseURL:     "https://api.commandcode.ai/provider/v1",
+		AuthType:    "oauth",
+		Description: "Sign in with your Command Code account via the browser OAuth flow (local 127.0.0.1 callback). GoRoute captures the API key at the end; paste the callback link if the browser is remote.",
+	},
 	// ─── Frontier Labs ────────────────────────────────────────────────────────
 	{
 		ID:          "openai",

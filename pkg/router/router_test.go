@@ -86,8 +86,8 @@ func TestRouterFailoverCascade(t *testing.T) {
 		t.Errorf("expected response from backup provider, got: %s", string(resp))
 	}
 
-	if primary.callCount != 2 || backup.callCount != 1 {
-		t.Errorf("expected primary retried once (2 calls) then backup, primary=%d, backup=%d", primary.callCount, backup.callCount)
+	if primary.callCount != 1 || backup.callCount != 1 {
+		t.Errorf("expected both providers called once (4xx not retried), primary=%d, backup=%d", primary.callCount, backup.callCount)
 	}
 }
 
@@ -485,8 +485,8 @@ func TestRouterFailoverSchemaPreservation(t *testing.T) {
 	}
 
 	// Verify failover happened
-	if primary.callCount != 2 || backup.callCount != 1 {
-		t.Errorf("expected primary retried once (2 calls) then backup, primary=%d, backup=%d", primary.callCount, backup.callCount)
+	if primary.callCount != 1 || backup.callCount != 1 {
+		t.Errorf("expected both providers called once (4xx not retried), primary=%d, backup=%d", primary.callCount, backup.callCount)
 	}
 
 	// Verify schema was preserved

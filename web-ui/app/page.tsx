@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Activity,
   Globe,
@@ -133,6 +133,8 @@ const PROVIDER_TEMPLATES = [
   { id: 'codex', name: 'OpenAI Codex CLI', baseUrl: '', type: 'codex', category: 'oauth', hint: 'OpenAI Codex CLI OAuth session credentials' },
   { id: 'copilot', name: 'GitHub Copilot', baseUrl: 'https://api.githubcopilot.com', type: 'copilot', category: 'oauth', hint: 'GitHub Copilot CLI token integration' },
   { id: 'cursor', name: 'Cursor', baseUrl: 'https://api2.cursor.sh', type: 'cursor', category: 'oauth', hint: 'Cursor editor auth token integration' },
+  { id: 'kilocode', name: 'Kilo Code (Kilo Gateway)', baseUrl: 'https://api.kilo.ai/api/openrouter/v1', type: 'kilocode', category: 'oauth', hint: 'Sign in with Kilo Code via browser device authorization' },
+  { id: 'commandcode', name: 'Command Code', baseUrl: 'https://api.commandcode.ai/provider/v1', type: 'commandcode', category: 'oauth', hint: 'Sign in with Command Code via browser OAuth (local callback)' },
   { id: 'custom-openai', name: 'Custom OpenAI-Compatible', baseUrl: '', type: 'openai', category: 'custom', hint: 'Any custom upstream LLM API endpoint' },
 ];
 
@@ -186,6 +188,9 @@ export default function GoRouteDashboard() {
   const [showNewComboModal, setShowNewComboModal] = useState(false);
   const [newComboName, setNewComboName] = useState('');
   const [newComboStrategy, setNewComboStrategy] = useState('failover');
+  const [editingComboName, setEditingComboName] = useState('');
+  const [partnerOAuth, setPartnerOAuth] = useState<any>(null);
+  const partnerPollRef = useRef<any>(null);
   const [comboSteps, setComboSteps] = useState<{ provider: string; model: string }[]>([
     { provider: 'antigravity', model: 'claude-sonnet-4-6' },
     { provider: 'kiro', model: 'claude-sonnet-4.5' }
@@ -767,6 +772,225 @@ wire_api = "responses"`;
     } finally {
       setSyncingModels(false);
     }
+  };
+
+  const clearPartnerPoll = () => {
+    if (partnerPollRef.current) {
+      clearTimeout(partnerPollRef.current);
+      partnerPollRef.current = null;
+    }
+  };
+
+  const finishPartnerOAuth = (provider: string, label?: string) => {
+    clearPartnerPoll();
+    setPartnerOAuth({ provider, status: 'success', label });
+    showToast(`${provider} connected${label ? ` (${label})` : ''}`);
+    fetchAllData();
+  };
+
+  const pollKiloOAuth = (code: string) => {
+    fetch('/api/oauth/kilocode/device-poll', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code }),
+    })
+      .then(r => r.json())
+      .then(res => {
+        if (res.approved && res.status === 'ok') return finishPartnerOAuth('kilocode', res.userEmail);
+        if (res.status === 'denied' || res.status === 'expired' || res.status === 'error') {
+          return setPartnerOAuth({ provider: 'kilocode', status: 'error', error: res.error || res.status });
+        }
+        partnerPollRef.current = setTimeout(() => pollKiloOAuth(code), 3000);
+      })
+      .catch(e => setPartnerOAuth({ provider: 'kilocode', status: 'error', error: e.message }));
+  };
+
+  const startKiloOAuth = async () => {
+    clearPartnerPoll();
+    setPartnerOAuth({ provider: 'kilocode', status: 'starting' });
+    try {
+      const res = await fetch('/api/oauth/kilocode/device-authorize').then(r => r.json());
+      if (res.status !== 'ok') return setPartnerOAuth({ provider: 'kilocode', status: 'error', error: res.error });
+      setPartnerOAuth({ provider: 'kilocode', status: 'pending', code: res.code, verificationUrl: res.verificationUrl });
+      pollKiloOAuth(res.code);
+    } catch (e: any) {
+      setPartnerOAuth({ provider: 'kilocode', status: 'error', error: e.message });
+    }
+  };
+
+  const pollCommandCodeOAuth = (state: string) => {
+    fetch('/api/oauth/commandcode/poll', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ state }),
+    })
+      .then(r => r.json())
+      .then(res => {
+        if (res.approved && res.status === 'ok') return finishPartnerOAuth('commandcode', res.userName || res.keyName);
+        if (res.status === 'failed' || res.status === 'expired' || res.status === 'error') {
+          return setPartnerOAuth({ provider: 'commandcode', status: 'error', error: res.error || res.status });
+        }
+        partnerPollRef.current = setTimeout(() => pollCommandCodeOAuth(state), 2000);
+      })
+      .catch(e => setPartnerOAuth({ provider: 'commandcode', status: 'error', error: e.message }));
+  };
+
+  const startCommandCodeOAuth = async () => {
+    clearPartnerPoll();
+    setPartnerOAuth({ provider: 'commandcode', status: 'starting' });
+    try {
+      const res = await fetch('/api/oauth/commandcode/authorize', { method: 'POST' }).then(r => r.json());
+      if (res.status !== 'ok') return setPartnerOAuth({ provider: 'commandcode', status: 'error', error: res.error });
+      setPartnerOAuth({ provider: 'commandcode', status: 'pending', authUrl: res.authUrl, callbackUrl: res.callbackUrl, state: res.state, manualUrl: '' });
+      pollCommandCodeOAuth(res.state);
+    } catch (e: any) {
+      setPartnerOAuth({ provider: 'commandcode', status: 'error', error: e.message });
+    }
+  };
+
+  const submitCommandCodeManual = async () => {
+    const url = (partnerOAuth?.manualUrl || '').trim();
+    if (!url) return showToast('Paste the callback link first');
+    try {
+      const res = await fetch('/api/oauth/commandcode/manual', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url }),
+      }).then(r => r.json());
+      if (res.status === 'ok' && res.approved) finishPartnerOAuth('commandcode', res.userName || res.keyName);
+      else setPartnerOAuth({ provider: 'commandcode', status: 'error', error: res.error });
+    } catch (e: any) {
+      setPartnerOAuth({ provider: 'commandcode', status: 'error', error: e.message });
+    }
+  };
+
+  const saveCommandCodeApiKey = async () => {
+    const key = (partnerOAuth?.manualKey || '').trim();
+    if (!key) return showToast('Enter a Command Code API key');
+    try {
+      const res = await fetch('/api/providers/add', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: 'commandcode', type: 'openai', base_url: 'https://api.commandcode.ai/provider/v1', api_key: key }),
+      });
+      if (res.ok) finishPartnerOAuth('commandcode', 'manual key');
+      else showToast('Save failed');
+    } catch (e: any) {
+      showToast('Error: ' + e.message);
+    }
+  };
+
+  const renderPartnerOAuthBlock = () => {
+    const t = selectedTemplate.type;
+    if (t !== 'kilocode' && t !== 'commandcode') return null;
+    const o = partnerOAuth && partnerOAuth.provider === t ? partnerOAuth : null;
+    const status = o?.status;
+    const isKilo = t === 'kilocode';
+    return (
+      <div className="space-y-4 pt-2">
+        <div className={`rounded-xl border p-4 ${isKilo ? 'border-emerald-300 bg-emerald-50/50 dark:border-emerald-900/50 dark:bg-emerald-950/20' : 'border-sky-300 bg-sky-50/50 dark:border-sky-900/50 dark:bg-sky-950/20'}`}>
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <h4 className="text-xs font-bold text-slate-900 dark:text-white">
+                {isKilo ? 'Kilo Code Device Authorization' : 'Command Code Browser Authorization'}
+              </h4>
+              <p className="mt-1 text-[11px] leading-relaxed text-slate-600 dark:text-slate-400">
+                {isKilo
+                  ? 'Opens the Kilo device login page. Approve in your browser and GoRoute stores the gateway token automatically.'
+                  : 'Opens the Command Code sign-in page. GoRoute captures the API key via a local 127.0.0.1 callback; if your browser is remote, paste the final callback link below.'}
+              </p>
+            </div>
+            {(status === 'idle' || !status) && (
+              <button
+                type="button"
+                onClick={isKilo ? startKiloOAuth : startCommandCodeOAuth}
+                className={`flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs transition ${isKilo ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-sky-600 hover:bg-sky-700'}`}
+              >
+                <Zap className="h-3.5 w-3.5" />
+                <span>{isKilo ? 'Sign in with Kilo Code' : 'Sign in with Command Code'}</span>
+              </button>
+            )}
+          </div>
+
+          {(status === 'starting' || status === 'pending') && (
+            <div className="mt-3 space-y-2">
+              {isKilo && o?.verificationUrl && (
+                <>
+                  <a href={o.verificationUrl} target="_blank" rel="noreferrer" className="block truncate rounded-lg border border-emerald-300 bg-white px-3 py-2 font-mono text-[11px] text-emerald-700 underline dark:border-emerald-800 dark:bg-slate-900 dark:text-emerald-300">
+                    {o.verificationUrl}
+                  </a>
+                  {o.code && (
+                    <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                      Enter code: <span className="rounded bg-slate-200 px-1.5 py-0.5 font-mono font-bold dark:bg-slate-700">{o.code}</span>
+                    </p>
+                  )}
+                </>
+              )}
+              {!isKilo && o?.authUrl && (
+                <a href={o.authUrl} target="_blank" rel="noreferrer" className="block truncate rounded-lg border border-sky-300 bg-white px-3 py-2 font-mono text-[11px] text-sky-700 underline dark:border-sky-800 dark:bg-slate-900 dark:text-sky-300">
+                  {o.authUrl}
+                </a>
+              )}
+              {!isKilo && o?.callbackUrl && (
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">Callback: <span className="font-mono">{o.callbackUrl}</span></p>
+              )}
+              {!isKilo && (
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    placeholder="Paste callback link (remote browser)…"
+                    value={o?.manualUrl || ''}
+                    onChange={e => setPartnerOAuth({ ...o, manualUrl: e.target.value })}
+                    className="flex-1 rounded-lg border border-slate-200 bg-white p-2 font-mono text-[11px] outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+                  />
+                  <button type="button" onClick={submitCommandCodeManual} className="rounded-lg bg-sky-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-sky-700">
+                    Submit
+                  </button>
+                </div>
+              )}
+              <p className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                <RefreshCw className="h-3 w-3 animate-spin" /> Waiting for browser authorization…
+              </p>
+            </div>
+          )}
+
+          {status === 'success' && (
+            <p className="mt-3 flex items-center gap-1.5 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
+              <CheckCircle2 className="h-3.5 w-3.5" /> Connected{o?.label ? ` as ${o.label}` : ''}.
+            </p>
+          )}
+
+          {status === 'error' && (
+            <div className="mt-3 flex items-center justify-between gap-3">
+              <p className="text-[11px] font-semibold text-red-600 dark:text-red-400">Error: {o?.error}</p>
+              <button type="button" onClick={isKilo ? startKiloOAuth : startCommandCodeOAuth} className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-[11px] font-semibold dark:border-slate-700 dark:bg-slate-800">
+                Retry
+              </button>
+            </div>
+          )}
+
+          {!isKilo && status !== 'success' && (
+            <div className="mt-3 border-t border-slate-200 pt-3 dark:border-slate-700">
+              <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+                Or add a Command Code API key manually (use this if the flow errors but Command Code already gave you a key)
+              </label>
+              <div className="mt-1.5 flex items-center gap-2">
+                <input
+                  type="password"
+                  placeholder="Command Code API key…"
+                  value={partnerOAuth?.manualKey || ''}
+                  onChange={e => setPartnerOAuth({ ...(partnerOAuth || {}), provider: t, manualKey: e.target.value })}
+                  className="flex-1 rounded-lg border border-slate-200 bg-white p-2 font-mono text-[11px] outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+                />
+                <button type="button" onClick={saveCommandCodeApiKey} className="rounded-lg bg-sky-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-sky-700">
+                  Save Key
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
   };
 
   const handleMoveAccount = async (providerId: string, accountId: string, direction: 'up' | 'down') => {
@@ -2078,6 +2302,8 @@ wire_api = "responses"`;
                             setSelectedTemplate(t);
                             setAddProvId(t.id);
                             setAddBaseUrl(t.baseUrl);
+                            setPartnerOAuth(null);
+                            clearPartnerPoll();
                             setWizardStep(2);
                           }}
                           className={
@@ -2165,7 +2391,7 @@ wire_api = "responses"`;
                   </div>
 
                   {/* Standard API Key & BaseURL */}
-                  {selectedTemplate.type !== 'kiro' && selectedTemplate.type !== 'antigravity' && selectedTemplate.type !== 'codex' && selectedTemplate.type !== 'cursor' && selectedTemplate.type !== 'copilot' && (
+                  {selectedTemplate.type !== 'kiro' && selectedTemplate.type !== 'antigravity' && selectedTemplate.type !== 'codex' && selectedTemplate.type !== 'cursor' && selectedTemplate.type !== 'copilot' && selectedTemplate.type !== 'kilocode' && selectedTemplate.type !== 'commandcode' && (
                     <>
                       <div>
                         <label className="block text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">
@@ -2277,6 +2503,8 @@ wire_api = "responses"`;
                     </div>
                   )}
 
+                  {renderPartnerOAuthBlock()}
+
                   {/* Action buttons */}
                   <div className="flex items-center justify-between border-t border-slate-200 pt-5 dark:border-slate-800">
                     <button
@@ -2286,6 +2514,7 @@ wire_api = "responses"`;
                     >
                       Back
                     </button>
+                    {(selectedTemplate.type !== 'kilocode' && selectedTemplate.type !== 'commandcode') && (
                     <div className="flex items-center gap-2.5">
                       <button
                         type="button"
@@ -2351,6 +2580,7 @@ wire_api = "responses"`;
                         <ChevronRight className="h-3.5 w-3.5" />
                       </button>
                     </div>
+                    )}
                   </div>
                 </div>
               </div>
@@ -3083,7 +3313,16 @@ wire_api = "responses"`;
                 <p className="text-xs text-slate-500 dark:text-slate-400">Autonomous waterfall failover chains across multiple upstream AI accounts</p>
               </div>
               <button
-                onClick={() => setShowNewComboModal(true)}
+                onClick={() => {
+                  setEditingComboName('');
+                  setNewComboName('');
+                  setNewComboStrategy('failover');
+                  setComboSteps([
+                    { provider: 'antigravity', model: providerModels('antigravity')[0] || '' },
+                    { provider: 'kiro', model: providerModels('kiro')[0] || '' },
+                  ]);
+                  setShowNewComboModal(true);
+                }}
                 className="flex items-center gap-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 px-3.5 py-2 text-xs font-semibold text-white shadow-md shadow-blue-500/20 "
               >
                 <Plus className="h-3.5 w-3.5" />
@@ -3125,6 +3364,19 @@ wire_api = "responses"`;
                         <span className="rounded-full bg-purple-50 px-2 py-0.5 font-mono text-[11px] font-medium text-purple-600 dark:bg-purple-950/40 dark:text-purple-400">
                           {targets.length} targets
                         </span>
+                        <button
+                          onClick={() => {
+                            setEditingComboName(c.name);
+                            setNewComboName(c.name);
+                            setNewComboStrategy(strategy);
+                            setComboSteps(targets.map((t: any) => ({ provider: t.provider_id, model: t.model })));
+                            setShowNewComboModal(true);
+                          }}
+                          className="rounded-lg p-1 text-slate-400 dark:text-slate-500 hover:text-rose-600"
+                          title="Edit Combo"
+                        >
+                          <Edit3 className="h-3.5 w-3.5" />
+                        </button>
                         <button
                           onClick={() => handleDeleteCombo(c.name)}
                           className="rounded-lg p-1 text-slate-400 dark:text-slate-500 hover:text-red-600"
@@ -3222,7 +3474,7 @@ wire_api = "responses"`;
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-black/[0.04] dark:divide-white/[0.04]">
-                    {filteredCatalog.slice(0, 30).map((item, idx) => (
+                    {filteredCatalog.map((item, idx) => (
                       <tr key={idx} className="hover:bg-black/[0.02] dark:hover:bg-white/[0.02]">
                         <td className="p-3.5 font-mono font-semibold text-slate-900 dark:text-white">
                           {item.model}
@@ -3946,6 +4198,8 @@ wire_api = "responses"`;
                       setSelectedTemplate(t);
                       setAddProvId(t.id);
                       setAddBaseUrl(t.baseUrl);
+                      setPartnerOAuth(null);
+                      clearPartnerPoll();
                     }}
                     className={`flex items-center gap-2 rounded-lg border p-2.5 text-left text-xs transition ${
                       selectedTemplate.id === t.id
@@ -3971,7 +4225,7 @@ wire_api = "responses"`;
                 />
               </div>
 
-              {selectedTemplate.type !== 'kiro' && selectedTemplate.type !== 'antigravity' && selectedTemplate.type !== 'codex' && selectedTemplate.type !== 'cursor' && selectedTemplate.type !== 'copilot' && (
+              {selectedTemplate.type !== 'kiro' && selectedTemplate.type !== 'antigravity' && selectedTemplate.type !== 'codex' && selectedTemplate.type !== 'cursor' && selectedTemplate.type !== 'copilot' && selectedTemplate.type !== 'kilocode' && selectedTemplate.type !== 'commandcode' && (
                 <>
                   <div>
                     <label className="text-xs text-slate-500 dark:text-slate-400">Base URL</label>
@@ -4157,6 +4411,8 @@ wire_api = "responses"`;
                   </div>
                 </div>
               )}
+
+              {renderPartnerOAuthBlock()}
             </div>
 
             <div className="mt-6 flex items-center justify-end gap-2 border-t border-slate-200 dark:border-slate-800 pt-4 dark:border-slate-800">
@@ -4166,6 +4422,7 @@ wire_api = "responses"`;
               >
                 Cancel
               </button>
+              {(selectedTemplate.type !== 'kilocode' && selectedTemplate.type !== 'commandcode') && (
               <button
                 onClick={async () => {
                   try {
@@ -4195,6 +4452,7 @@ wire_api = "responses"`;
               >
                 Save Connection
               </button>
+              )}
             </div>
           </div>
         </div>
@@ -4203,9 +4461,9 @@ wire_api = "responses"`;
       {/* COMBOS VISUAL BUILDER MODAL */}
       {showNewComboModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-sm">
-          <div className="liquid-card w-full max-w-lg p-6 shadow-2xl">
+          <div className="liquid-card w-full max-w-3xl p-6 shadow-2xl max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3 dark:border-slate-800">
-              <h3 className="text-base font-semibold tracking-tight">Visual Combos Waterfall Builder</h3>
+              <h3 className="text-base font-semibold tracking-tight">{editingComboName ? 'Edit Combo' : 'Visual Combos Waterfall Builder'}</h3>
               <button onClick={() => setShowNewComboModal(false)} className="rounded-lg p-1 text-slate-400 dark:text-slate-500 hover:text-slate-600 dark:text-slate-400">
                 <X className="h-5 w-5" />
               </button>
@@ -4249,7 +4507,7 @@ wire_api = "responses"`;
 
                 <div className="mt-2 space-y-2">
                   {comboSteps.map((step, idx) => (
-                    <div key={idx} className="flex items-center gap-2">
+                    <div key={idx} className="flex items-center gap-2 min-w-0">
                       <span className="flex h-5 w-5 items-center justify-center rounded-full bg-slate-200 dark:bg-slate-700 text-[10px] font-bold dark:bg-slate-700">
                         {idx + 1}
                       </span>
@@ -4270,7 +4528,7 @@ wire_api = "responses"`;
                           }
                           setComboSteps(updated);
                         }}
-                        className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white p-2 font-mono text-xs outline-none dark:border-slate-800 dark:bg-slate-800"
+                        className="max-w-[180px] shrink-0 rounded-xl border border-slate-200 dark:border-slate-800 bg-white p-2 font-mono text-xs outline-none dark:border-slate-800 dark:bg-slate-800"
                       >
                         <optgroup label="Composite Combos">
                           <option value="combo">combo (nested)</option>
@@ -4282,7 +4540,7 @@ wire_api = "responses"`;
                         </optgroup>
                       </select>
                       {step.provider === 'combo' && combos.length > 0 ? (
-                        <div className="flex-1 flex items-center gap-1">
+                        <div className="flex-1 flex items-center gap-1 min-w-0">
                           <select
                             value={step.model}
                             onChange={e => {
@@ -4290,7 +4548,7 @@ wire_api = "responses"`;
                               updated[idx].model = e.target.value;
                               setComboSteps(updated);
                             }}
-                            className="w-full rounded-xl border border-purple-500/40 bg-purple-500/5 dark:bg-purple-950/20 p-2 font-mono text-xs font-semibold text-purple-700 dark:text-purple-300 outline-none"
+                            className="w-full min-w-0 rounded-xl border border-purple-500/40 bg-purple-500/5 dark:bg-purple-950/20 p-2 font-mono text-xs font-semibold text-purple-700 dark:text-purple-300 outline-none"
                           >
                             {combos.filter(c => c.name !== newComboName).map(c => (
                               <option key={c.name} value={c.name}>
@@ -4310,7 +4568,7 @@ wire_api = "responses"`;
                               updated[idx].model = e.target.value;
                               setComboSteps(updated);
                             }}
-                            className="flex-1 rounded-xl border border-slate-200 dark:border-slate-800 bg-white p-2 font-mono text-xs outline-none dark:border-slate-800 dark:bg-slate-800"
+                            className="flex-1 min-w-0 rounded-xl border border-slate-200 dark:border-slate-800 bg-white p-2 font-mono text-xs outline-none dark:border-slate-800 dark:bg-slate-800"
                           >
                             {opts.map(m => (
                               <option key={m} value={m}>{m}</option>
@@ -4321,20 +4579,49 @@ wire_api = "responses"`;
                             value=""
                             disabled
                             title="No models loaded for this provider — click Sync Models first"
-                            className="flex-1 rounded-xl border border-dashed border-amber-500/40 bg-amber-500/5 p-2 font-mono text-xs text-amber-600 dark:text-amber-400 outline-none"
+                            className="flex-1 min-w-0 rounded-xl border border-dashed border-amber-500/40 bg-amber-500/5 p-2 font-mono text-xs text-amber-600 dark:text-amber-400 outline-none"
                           >
                             <option value="">no models loaded — sync provider first</option>
                           </select>
                         );
                       })()}
-                      {comboSteps.length > 1 && (
+                      <div className="flex items-center gap-0.5 shrink-0">
                         <button
-                          onClick={() => setComboSteps(comboSteps.filter((_, i) => i !== idx))}
-                          className="rounded-lg p-1 text-slate-400 dark:text-slate-500 hover:text-red-600"
+                          type="button"
+                          disabled={idx === 0}
+                          onClick={() => {
+                            const u = [...comboSteps];
+                            [u[idx - 1], u[idx]] = [u[idx], u[idx - 1]];
+                            setComboSteps(u);
+                          }}
+                          className="rounded-lg p-1 text-slate-400 dark:text-slate-500 hover:text-rose-600 disabled:opacity-30 disabled:hover:text-slate-400"
+                          title="Move Up"
                         >
-                          <Trash2 className="h-3.5 w-3.5" />
+                          <ChevronUp className="h-3.5 w-3.5" />
                         </button>
-                      )}
+                        <button
+                          type="button"
+                          disabled={idx === comboSteps.length - 1}
+                          onClick={() => {
+                            const u = [...comboSteps];
+                            [u[idx + 1], u[idx]] = [u[idx], u[idx + 1]];
+                            setComboSteps(u);
+                          }}
+                          className="rounded-lg p-1 text-slate-400 dark:text-slate-500 hover:text-rose-600 disabled:opacity-30 disabled:hover:text-slate-400"
+                          title="Move Down"
+                        >
+                          <ChevronDown className="h-3.5 w-3.5" />
+                        </button>
+                        {comboSteps.length > 1 && (
+                          <button
+                            onClick={() => setComboSteps(comboSteps.filter((_, i) => i !== idx))}
+                            className="rounded-lg p-1 text-slate-400 dark:text-slate-500 hover:text-red-600"
+                            title="Remove Step"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -4354,7 +4641,15 @@ wire_api = "responses"`;
                     showToast('Select a model for every step (sync the provider first if none are loaded)');
                     return;
                   }
+                  if (!newComboName.trim()) {
+                    showToast('Combo name is required');
+                    return;
+                  }
                   try {
+                    // Renaming an existing combo: remove the old one first (backend upserts by name).
+                    if (editingComboName && editingComboName !== newComboName) {
+                      await fetch(`/api/combos/${encodeURIComponent(editingComboName)}`, { method: 'DELETE' });
+                    }
                     const res = await fetch('/api/combos', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
@@ -4370,8 +4665,9 @@ wire_api = "responses"`;
                       })
                     });
                     if (res.ok) {
-                      showToast(`Combo ${newComboName} created!`);
+                      showToast(`Combo ${newComboName} ${editingComboName ? 'updated' : 'created'}!`);
                       setShowNewComboModal(false);
+                      setEditingComboName('');
                       fetchAllData();
                     }
                   } catch (e: any) {
@@ -4380,7 +4676,7 @@ wire_api = "responses"`;
                 }}
                 className="rounded-lg bg-[#C93D2A] px-4 py-2 text-xs font-semibold text-white shadow-2xs hover:bg-[#B33423] transition"
               >
-                Create Waterfall Combo
+                {editingComboName ? 'Save Changes' : 'Create Waterfall Combo'}
               </button>
             </div>
           </div>

@@ -147,6 +147,12 @@ func (s *Server) setupRoutes() {
 	s.mux.Post("/api/oauth/kiro/device-poll", s.handleKiroDevicePoll)
 	s.mux.Get("/api/oauth/codex/device-authorize", s.handleCodexDeviceAuthorize)
 	s.mux.Post("/api/oauth/codex/device-poll", s.handleCodexDevicePoll)
+	// Kilo Code (device auth) & Command Code (browser OAuth) partner providers
+	s.mux.Get("/api/oauth/kilocode/device-authorize", s.handleKiloDeviceAuthorize)
+	s.mux.Post("/api/oauth/kilocode/device-poll", s.handleKiloDevicePoll)
+	s.mux.Post("/api/oauth/commandcode/authorize", s.handleCommandCodeAuthorize)
+	s.mux.Post("/api/oauth/commandcode/poll", s.handleCommandCodePoll)
+	s.mux.Post("/api/oauth/commandcode/manual", s.handleCommandCodeManual)
 	s.mux.Post("/api/providers/import-antigravity", s.handleImportAntigravity)
 	s.mux.Post("/api/providers/import-kiro", s.handleImportKiro)
 	s.mux.Post("/api/providers/import-codex", s.handleImportCodex)
@@ -5440,6 +5446,13 @@ func (s *Server) handleRestoreCliAgentBackup(w http.ResponseWriter, r *http.Requ
 	})
 }
 
+func maskAPIKey(k string) string {
+	if len(k) <= 12 {
+		return strings.Repeat("*", len(k))
+	}
+	return k[:6] + strings.Repeat("*", 8) + k[len(k)-4:]
+}
+
 func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 	home, _ := os.UserHomeDir()
 	cfgPath := s.cfgPath
@@ -5504,6 +5517,20 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 				"project_id": a.ProjectID,
 				"weight":     a.Weight,
 				"has_token":  a.RefreshToken != "" || a.APIKey != "",
+			})
+		}
+		// Providers that carry a single provider-level API key (e.g. Kilo Code,
+		// Command Code added via OAuth) have no AccountConfig rows, so surface a
+		// synthetic masked account to make the credential visible in the UI.
+		if len(accList) == 0 && p.APIKey != "" {
+			accList = append(accList, map[string]interface{}{
+				"id":          p.ID + "-key",
+				"pool":        "default",
+				"email":       "api-key",
+				"weight":      1.0,
+				"has_token":   true,
+				"is_key":      true,
+				"key_preview": maskAPIKey(p.APIKey),
 			})
 		}
 		nodes = append(nodes, Node{

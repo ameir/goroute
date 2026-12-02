@@ -303,11 +303,20 @@ func NewAuthCmd() *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			providerName := args[0]
-			if providerName != "antigravity" && providerName != "google" {
-				return fmt.Errorf("currently supported OAuth providers: antigravity")
-			}
 
 			defaultCfg, defaultStore := defaultPaths()
+
+			switch providerName {
+			case "kilocode", "kilo":
+				return runKiloLogin(defaultCfg)
+			case "commandcode", "command-code", "cmd":
+				return runCommandCodeLogin(defaultCfg)
+			}
+
+			if providerName != "antigravity" && providerName != "google" {
+				return fmt.Errorf("currently supported OAuth providers: antigravity, kilocode, commandcode")
+			}
+
 			st, err := store.NewStore(defaultStore, "goroute-default-key")
 			if err != nil {
 				return err

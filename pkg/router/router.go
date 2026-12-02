@@ -63,9 +63,11 @@ func newCascadeState() *cascadeState {
 }
 
 // isTransientStatus reports whether an HTTP status is worth an in-place retry.
+// Only 5xx server errors are transient: all 4xx (including 408/429) are treated
+// as non-retryable client/permission errors and fail over immediately.
 func isTransientStatus(code int) bool {
 	switch code {
-	case 408, 429, 500, 502, 503, 504:
+	case 500, 502, 503, 504:
 		return true
 	}
 	return false
@@ -786,8 +788,8 @@ func (r *Router) executeComboRecursive(ctx context.Context, combo *Combo, req *p
 				if pf.Type == resilience.FailureQuotaExhausted {
 					state.exhaustedProviders[target.ProviderID] = true
 				}
-				// Retry transient/network errors in place (status 0 == transport error).
-				if (pf.Retryable || statusCode == 0) && attempt < maxRetries && !state.exhaustedProviders[target.ProviderID] {
+				// Retry only transport errors (status 0) and 5xx in place; never 4xx.
+				if (statusCode == 0 || isTransientStatus(statusCode)) && attempt < maxRetries && !state.exhaustedProviders[target.ProviderID] {
 					if !sleepCtx(ctx, retryDelay) {
 						return nil, false, 499, ctx.Err()
 					}
@@ -1011,8 +1013,8 @@ func (r *Router) executeDirect(ctx context.Context, req *providers.ChatRequest) 
 			if body != nil {
 				body.Close()
 			}
-			// In-place retry for transient failures before failing over.
-			if (pf.Retryable || statusCode == 0) && attempt < maxRetries && !state.exhaustedProviders[p.ID()] {
+			// In-place retry for 5xx / transport failures before failing over; never 4xx.
+			if (statusCode == 0 || isTransientStatus(statusCode)) && attempt < maxRetries && !state.exhaustedProviders[p.ID()] {
 				if !sleepCtx(ctx, retryDelay) {
 					return nil, false, 499, ctx.Err()
 				}
