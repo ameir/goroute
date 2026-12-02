@@ -80,7 +80,7 @@ func (s *DBStore) QueryFilteredLogs(f CallLogFilter) ([]CallLog, error) {
 	}
 
 	query := fmt.Sprintf(`
-		SELECT id, timestamp, model, provider, account_id, input_tokens, output_tokens, cost_usd, latency_ms, status_code, error_message, COALESCE(endpoint, '/v1/chat/completions'), COALESCE(prompt_preview, ''), COALESCE(response_preview, '')
+		SELECT id, timestamp, model, provider, account_id, input_tokens, output_tokens, cost_usd, latency_ms, status_code, error_message, COALESCE(endpoint, '/v1/chat/completions'), COALESCE(prompt_preview, ''), COALESCE(response_preview, ''), COALESCE(actual_model, '')
 		FROM call_logs
 		%s
 		ORDER BY timestamp DESC
@@ -117,6 +117,7 @@ func (s *DBStore) QueryFilteredLogs(f CallLogFilter) ([]CallLog, error) {
 			&l.Endpoint,
 			&l.PromptPreview,
 			&l.ResponsePreview,
+			&l.ActualModel,
 		); err != nil {
 			return nil, err
 		}

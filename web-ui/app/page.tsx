@@ -3609,8 +3609,11 @@ wire_api = "responses"`;
                           onClick={() => setInspectingLog(log)}
                           className="cursor-pointer hover:bg-black/[0.02] dark:hover:bg-white/[0.02]"
                         >
-                          <td className="p-3.5 font-mono font-semibold text-slate-800 dark:text-slate-200">{log.model || 'unknown'}</td>
-                          <td className="p-3.5 font-mono text-slate-500 dark:text-slate-400">{(log.tokens || log.prompt_tokens || log.total_tokens || 0)} tok</td>
+                          <td className="p-3.5 font-mono font-semibold text-slate-800 dark:text-slate-200">
+                            <span title={log.provider ? `${log.provider} · requested ${log.model || 'unknown'}` : undefined}>{log.actual_model || log.model || 'unknown'}</span>
+                            {log.provider && <span className="ml-1.5 rounded bg-slate-100 px-1 py-0.5 text-[10px] font-medium text-slate-500 dark:bg-slate-800 dark:text-slate-400">{log.provider}</span>}
+                          </td>
+                          <td className="p-3.5 font-mono text-slate-500 dark:text-slate-400">{(log.tokens || ((log.input_tokens || 0) + (log.output_tokens || 0)) || log.total_tokens || 0)} tok</td>
                           <td className="p-3.5 font-mono text-slate-500 dark:text-slate-400">{(log.latency_ms || log.duration_ms || 0)}ms</td>
                           <td className="p-3.5">
                             {(() => {

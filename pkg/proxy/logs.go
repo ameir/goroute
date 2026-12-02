@@ -19,6 +19,7 @@ type RequestLog struct {
 	Timestamp       time.Time `json:"timestamp"`
 	Endpoint        string    `json:"endpoint"`
 	Model           string    `json:"model"`
+	ActualModel     string    `json:"actual_model,omitempty"`
 	Provider        string    `json:"provider,omitempty"`
 	AccountID       string    `json:"account_id,omitempty"`
 	StatusCode      int       `json:"status_code"`
@@ -77,6 +78,7 @@ func RecordRequest(entry RequestLog) {
 				Timestamp:       logEntry.Timestamp,
 				Endpoint:        logEntry.Endpoint,
 				Model:           logEntry.Model,
+				ActualModel:     logEntry.ActualModel,
 				Provider:        logEntry.Provider,
 				AccountID:       logEntry.AccountID,
 				InputTokens:     logEntry.InputTokens,
@@ -114,6 +116,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 					Timestamp:       cl.Timestamp,
 					Endpoint:        cl.Endpoint,
 					Model:           cl.Model,
+					ActualModel:     cl.ActualModel,
 					Provider:        cl.Provider,
 					AccountID:       cl.AccountID,
 					StatusCode:      cl.StatusCode,
@@ -129,6 +132,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"total": len(logs),

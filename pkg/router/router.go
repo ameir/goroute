@@ -56,6 +56,15 @@ func comboRetryDelay() time.Duration {
 type cascadeState struct {
 	attempts           int
 	exhaustedProviders map[string]bool
+	providerID         string
+	model              string
+}
+
+func (s *cascadeState) meta() *RouteMeta {
+	if s.providerID == "" && s.model == "" {
+		return nil
+	}
+	return &RouteMeta{ProviderID: s.providerID, Model: s.model}
 }
 
 func newCascadeState() *cascadeState {
@@ -541,7 +550,27 @@ func (r *Router) orderTargets(combo *Combo) []Target {
 }
 
 // Execute routes the request, executing automatic failover or load balancing
+// RouteMeta describes the upstream target that actually served a request.
+type RouteMeta struct {
+	ProviderID string
+	Model      string
+}
+
 func (r *Router) Execute(ctx context.Context, req *providers.ChatRequest) (io.ReadCloser, bool, int, error) {
+	body, isStream, status, _, err := r.ExecuteEx(ctx, req)
+	return body, isStream, status, err
+}
+
+// ExecuteEx is Execute plus the resolved upstream target metadata (provider +
+// actual model), so callers can log what really served the request rather than
+// the requested combo/alias name.
+func (r *Router) ExecuteEx(ctx context.Context, req *providers.ChatRequest) (io.ReadCloser, bool, int, *RouteMeta, error) {
+	state := newCascadeState()
+	body, isStream, status, err := r.execute(ctx, req, state)
+	return body, isStream, status, state.meta(), err
+}
+
+func (r *Router) execute(ctx context.Context, req *providers.ChatRequest, state *cascadeState) (io.ReadCloser, bool, int, error) {
 	model := req.Model
 	if strings.HasPrefix(model, "gr/") {
 		model = strings.TrimPrefix(model, "gr/")
@@ -651,11 +680,11 @@ func (r *Router) Execute(ctx context.Context, req *providers.ChatRequest) (io.Re
 	}
 
 	if isCombo && len(combo.Targets) > 0 {
-		return r.executeCombo(ctx, combo, &normReq)
+		return r.executeComboRecursive(ctx, combo, &normReq, make(map[string]bool), 0, state)
 	}
 
 	// Direct model or provider/model lookup
-	return r.executeDirect(ctx, &normReq)
+	return r.executeDirect(ctx, &normReq, state)
 }
 
 func (r *Router) executeCombo(ctx context.Context, combo *Combo, req *providers.ChatRequest) (io.ReadCloser, bool, int, error) {
@@ -803,6 +832,7 @@ func (r *Router) executeComboRecursive(ctx context.Context, combo *Combo, req *p
 			// If success (2xx or 3xx), record latency telemetry and return immediately
 			if statusCode >= 200 && statusCode < 400 {
 				r.RecordTargetLatency(target.ProviderID, target.Model, elapsedMs)
+				state.providerID, state.model = target.ProviderID, target.Model
 				return body, isStream, statusCode, nil
 			}
 
@@ -924,7 +954,7 @@ func (r *Router) rankProvidersForModel(model string) []providers.Provider {
 	return list
 }
 
-func (r *Router) executeDirect(ctx context.Context, req *providers.ChatRequest) (io.ReadCloser, bool, int, error) {
+func (r *Router) executeDirect(ctx context.Context, req *providers.ChatRequest, state *cascadeState) (io.ReadCloser, bool, int, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
@@ -941,6 +971,7 @@ func (r *Router) executeDirect(ctx context.Context, req *providers.ChatRequest) 
 			body, isStream, statusCode, err := prov.ChatCompletion(ctx, &targetReq)
 			if err == nil && statusCode >= 200 && statusCode < 400 {
 				r.RecordTargetLatency(provID, modelName, time.Since(start).Milliseconds())
+				state.providerID, state.model = provID, modelName
 			}
 			return body, isStream, statusCode, err
 		}
@@ -949,7 +980,6 @@ func (r *Router) executeDirect(ctx context.Context, req *providers.ChatRequest) 
 	// Deterministic model-affinity failover across healthy, non-cooling providers
 	var lastErr error
 	var lastStatus int
-	state := newCascadeState()
 	maxRetries := comboMaxRetries()
 	retryDelay := comboRetryDelay()
 	candidates := r.rankProvidersForModel(req.Model)
@@ -985,6 +1015,7 @@ func (r *Router) executeDirect(ctx context.Context, req *providers.ChatRequest) 
 			if err == nil && statusCode >= 200 && statusCode < 400 {
 				r.RecordTargetLatency(p.ID(), req.Model, time.Since(start).Milliseconds())
 				cb.RecordSuccess()
+				state.providerID, state.model = p.ID(), req.Model
 				return body, isStream, statusCode, nil
 			}
 			errMsg := "executeDirect failover"

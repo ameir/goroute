@@ -43,15 +43,15 @@ import (
 	"github.com/ziuus/goroute/pkg/providers/mistral"
 	"github.com/ziuus/goroute/pkg/providers/openai"
 	"github.com/ziuus/goroute/pkg/quota"
-	"github.com/ziuus/goroute/pkg/tokens"
 	"github.com/ziuus/goroute/pkg/resilience"
 	"github.com/ziuus/goroute/pkg/router"
 	"github.com/ziuus/goroute/pkg/rtk"
 	"github.com/ziuus/goroute/pkg/storage"
-	"github.com/ziuus/goroute/pkg/webhooks"
 	"github.com/ziuus/goroute/pkg/store"
 	"github.com/ziuus/goroute/pkg/sync"
+	"github.com/ziuus/goroute/pkg/tokens"
 	"github.com/ziuus/goroute/pkg/tunnel"
+	"github.com/ziuus/goroute/pkg/webhooks"
 	"github.com/ziuus/goroute/web"
 )
 
@@ -1754,7 +1754,15 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		ctx = context.WithValue(ctx, "goroute-pool", poolHeader)
 	}
 
-	body, isStream, statusCode, err := s.router.Execute(ctx, &chatReq)
+	body, isStream, statusCode, routeMeta, err := s.router.ExecuteEx(ctx, &chatReq)
+	actualModel := chatReq.Model
+	providerID := ""
+	if routeMeta != nil {
+		if routeMeta.Model != "" {
+			actualModel = routeMeta.Model
+		}
+		providerID = routeMeta.ProviderID
+	}
 	if err != nil {
 		// Attempt dynamic fallback cascade if chain is configured
 		if chain := storage.ResolveFallbackChain(chatReq.Model); len(chain) > 0 {
@@ -1762,13 +1770,21 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			for _, fbModel := range chain {
 				reqCopy := chatReq
 				reqCopy.Model = fbModel
-				if fbBody, fbStream, fbCode, fbErr := s.router.Execute(ctx, &reqCopy); fbErr == nil && fbCode < 400 {
+				if fbBody, fbStream, fbCode, fbMeta, fbErr := s.router.ExecuteEx(ctx, &reqCopy); fbErr == nil && fbCode < 400 {
 					log.Printf("[GoRoute] Fallback cascade succeeded: %s -> %s", chatReq.Model, fbModel)
 					body = fbBody
 					isStream = fbStream
 					statusCode = fbCode
 					err = nil
 					chatReq.Model = fbModel
+					if fbMeta != nil {
+						if fbMeta.Model != "" {
+							actualModel = fbMeta.Model
+						}
+						providerID = fbMeta.ProviderID
+					} else {
+						actualModel = fbModel
+					}
 					break
 				}
 			}
@@ -1785,6 +1801,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			Timestamp:       start,
 			Endpoint:        "/v1/chat/completions",
 			Model:           chatReq.Model,
+			ActualModel:     actualModel,
+			Provider:        providerID,
 			StatusCode:      statusCode,
 			DurationMs:      time.Since(start).Milliseconds(),
 			Error:           err.Error(),
@@ -1795,7 +1813,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer body.Close()
-	log.Printf("[GoRoute] Upstream returned status %d isStream=%v", statusCode, isStream)
+	log.Printf("[GoRoute] Upstream (%s/%s) returned status %d isStream=%v", providerID, actualModel, statusCode, isStream)
 
 	if statusCode >= 400 {
 		errBytes, _ := io.ReadAll(body)
@@ -1805,6 +1823,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			Timestamp:       start,
 			Endpoint:        "/v1/chat/completions",
 			Model:           chatReq.Model,
+			ActualModel:     actualModel,
+			Provider:        providerID,
 			StatusCode:      statusCode,
 			DurationMs:      time.Since(start).Milliseconds(),
 			Error:           errMsg,
@@ -1836,6 +1856,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			Timestamp:       start,
 			Endpoint:        "/v1/chat/completions",
 			Model:           chatReq.Model,
+			ActualModel:     actualModel,
+			Provider:        providerID,
 			StatusCode:      statusCode,
 			DurationMs:      time.Since(start).Milliseconds(),
 			InputTokens:     inTok,
@@ -1884,6 +1906,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			Timestamp:       start,
 			Endpoint:        "/v1/chat/completions",
 			Model:           chatReq.Model,
+			ActualModel:     actualModel,
+			Provider:        providerID,
 			StatusCode:      statusCode,
 			DurationMs:      time.Since(start).Milliseconds(),
 			InputTokens:     inTok,
@@ -2352,8 +2376,8 @@ func (s *Server) handleAddProvider(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	resp := map[string]interface{}{
-		"status":      "ok",
-		"id":          req.ID,
+		"status":       "ok",
+		"id":           req.ID,
 		"synced_count": syncedCount,
 		"pruned_count": len(removed),
 	}
@@ -4789,7 +4813,7 @@ func (s *Server) handleUsageAnalytics(w http.ResponseWriter, r *http.Request) {
 	}
 
 	summary := map[string]interface{}{
-		"totalRequests":   totalReqs,
+		"totalRequests":    totalReqs,
 		"totalTokens":      totalTokens,
 		"promptTokens":     int(float64(totalTokens) * 0.7),
 		"completionTokens": int(float64(totalTokens) * 0.3),
@@ -5469,11 +5493,11 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 	memMB := fmt.Sprintf("%.1f MB", float64(m.Alloc)/(1024*1024))
 
 	type Node struct {
-		ID       string                 `json:"id"`
-		Label    string                 `json:"label"`
-		Type     string                 `json:"type"`   // "gateway", "provider", "combo"
-		Status   string                 `json:"status"` // "active", "cooldown", "warning"
-		Details  map[string]interface{} `json:"details,omitempty"`
+		ID      string                 `json:"id"`
+		Label   string                 `json:"label"`
+		Type    string                 `json:"type"`   // "gateway", "provider", "combo"
+		Status  string                 `json:"status"` // "active", "cooldown", "warning"
+		Details map[string]interface{} `json:"details,omitempty"`
 	}
 	type Link struct {
 		Source string `json:"source"`
@@ -6497,12 +6521,3 @@ func (s *Server) handleRunChaos(w http.ResponseWriter, r *http.Request) {
 		},
 	})
 }
-
-
-
-
-
-
-
-
-

@@ -19,6 +19,7 @@ type CallLog struct {
 	Timestamp       time.Time `json:"timestamp"`
 	Endpoint        string    `json:"endpoint"`
 	Model           string    `json:"model"`
+	ActualModel     string    `json:"actual_model,omitempty"`
 	Provider        string    `json:"provider"`
 	AccountID       string    `json:"account_id"`
 	InputTokens     int       `json:"input_tokens"`
@@ -90,7 +91,8 @@ func InitDB(dbPath string) (*DBStore, error) {
 		error_message TEXT,
 		endpoint TEXT DEFAULT '/v1/chat/completions',
 		prompt_preview TEXT DEFAULT '',
-		response_preview TEXT DEFAULT ''
+		response_preview TEXT DEFAULT '',
+		actual_model TEXT
 	);
 
 	CREATE INDEX IF NOT EXISTS idx_call_logs_timestamp ON call_logs(timestamp DESC);
@@ -159,6 +161,7 @@ func InitDB(dbPath string) (*DBStore, error) {
 	_, _ = db.Exec(`ALTER TABLE call_logs ADD COLUMN endpoint TEXT DEFAULT '/v1/chat/completions';`)
 	_, _ = db.Exec(`ALTER TABLE call_logs ADD COLUMN prompt_preview TEXT DEFAULT '';`)
 	_, _ = db.Exec(`ALTER TABLE call_logs ADD COLUMN response_preview TEXT DEFAULT '';`)
+	_, _ = db.Exec(`ALTER TABLE call_logs ADD COLUMN actual_model TEXT;`)
 
 	store := &DBStore{db: db}
 	globalDB.Store(store)
@@ -242,8 +245,8 @@ func (s *DBStore) RecordCall(log CallLog) error {
 	}
 
 	query := `
-	INSERT INTO call_logs (id, timestamp, model, provider, account_id, input_tokens, output_tokens, cost_usd, latency_ms, status_code, error_message, endpoint, prompt_preview, response_preview)
-	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	INSERT INTO call_logs (id, timestamp, model, provider, account_id, input_tokens, output_tokens, cost_usd, latency_ms, status_code, error_message, endpoint, prompt_preview, response_preview, actual_model)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`
 	_, err := s.db.Exec(query,
 		log.ID,
@@ -260,6 +263,7 @@ func (s *DBStore) RecordCall(log CallLog) error {
 		endpoint,
 		log.PromptPreview,
 		log.ResponsePreview,
+		log.ActualModel,
 	)
 	return err
 }
@@ -273,7 +277,7 @@ func (s *DBStore) QueryRecentLogs(limit, offset int) ([]CallLog, error) {
 		limit = 50
 	}
 	query := `
-	SELECT id, timestamp, model, provider, account_id, input_tokens, output_tokens, cost_usd, latency_ms, status_code, error_message, COALESCE(endpoint, '/v1/chat/completions'), COALESCE(prompt_preview, ''), COALESCE(response_preview, '')
+	SELECT id, timestamp, model, provider, account_id, input_tokens, output_tokens, cost_usd, latency_ms, status_code, error_message, COALESCE(endpoint, '/v1/chat/completions'), COALESCE(prompt_preview, ''), COALESCE(response_preview, ''), COALESCE(actual_model, '')
 	FROM call_logs
 	ORDER BY timestamp DESC
 	LIMIT ? OFFSET ?
@@ -306,6 +310,7 @@ func (s *DBStore) QueryRecentLogs(limit, offset int) ([]CallLog, error) {
 			&l.Endpoint,
 			&l.PromptPreview,
 			&l.ResponsePreview,
+			&l.ActualModel,
 		); err != nil {
 			return nil, err
 		}
