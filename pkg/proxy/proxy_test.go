@@ -6,13 +6,33 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/ziuus/goroute/pkg/providers"
 	"github.com/ziuus/goroute/pkg/quota"
 	"github.com/ziuus/goroute/pkg/router"
+	"github.com/ziuus/goroute/pkg/storage"
 )
+
+// TestMain isolates the package's SQLite writes to a temp DB so running tests
+// never pollutes the live ~/.goroute/goroute.db (e.g. dummy-model log rows).
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "goroute-proxy-test-")
+	if err != nil {
+		panic(err)
+	}
+	db, err := storage.InitDB(filepath.Join(dir, "test.db"))
+	if err != nil {
+		panic(err)
+	}
+	code := m.Run()
+	db.Close()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}
 
 type dummyProvider struct {
 	id string
