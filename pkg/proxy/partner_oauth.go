@@ -18,7 +18,8 @@ import (
 // the stored refresh token, so the provider keeps working without re-auth.
 func (s *Server) startClineRefresher() {
 	go func() {
-		t := time.NewTicker(5 * time.Minute)
+		s.refreshClineTokens()
+		t := time.NewTicker(1 * time.Minute)
 		defer t.Stop()
 		for range t.C {
 			s.refreshClineTokens()
