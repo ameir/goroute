@@ -24,6 +24,26 @@ type CooldownManager struct {
 
 var GlobalCooldown = NewCooldownManager(30 * time.Second)
 
+// maxCooldown caps exponential backoff so a flapping provider can't be locked
+// out indefinitely.
+const maxCooldown = 1 * time.Hour
+
+// expBackoff returns base * 2^attempts, capped at maxCooldown. attempts is the
+// number of prior consecutive failures (0 on the first failure).
+func expBackoff(base time.Duration, attempts int) time.Duration {
+	if base <= 0 {
+		base = 30 * time.Second
+	}
+	d := base
+	for i := 0; i < attempts && d < maxCooldown; i++ {
+		d *= 2
+	}
+	if d > maxCooldown {
+		d = maxCooldown
+	}
+	return d
+}
+
 func NewCooldownManager(defaultTTL time.Duration) *CooldownManager {
 	if defaultTTL <= 0 {
 		defaultTTL = 30 * time.Second
@@ -62,18 +82,27 @@ func (cm *CooldownManager) MarkCooldown(providerID, model string, statusCode int
 	defer cm.mu.Unlock()
 
 	target, exists := cm.cooldowns[key]
+	now := time.Now()
 	if !exists {
 		target = &CooldownTarget{
 			ProviderID: providerID,
 			Model:      model,
 		}
 		cm.cooldowns[key] = target
+	} else if now.After(target.CoolingUntil) {
+		// Previous cooldown elapsed: start a fresh failure streak.
+		target.Attempts = 0
 	}
 	target.Reason = reason
 	target.StatusCode = statusCode
-	target.CoolingUntil = time.Now().Add(ttl)
 	target.Attempts++
 	target.Exhausted = exhausted
+	if exhausted {
+		// Daily quota exhaustion: fixed 1h lockout (no exponential growth).
+		target.CoolingUntil = now.Add(1 * time.Hour)
+	} else {
+		target.CoolingUntil = now.Add(expBackoff(ttl, target.Attempts-1))
+	}
 }
 
 func (cm *CooldownManager) IsCooling(providerID, model string) bool {
