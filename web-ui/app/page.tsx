@@ -752,6 +752,22 @@ wire_api = "responses"`;
     }
   };
 
+  const handleRemoveProvider = async (providerId: string) => {
+    if (!window.confirm(`Remove provider "${providerId}" and all its connections? This cannot be undone.`)) return;
+    try {
+      const res = await fetch(`/api/providers/${encodeURIComponent(providerId)}`, { method: 'DELETE' });
+      if (res.ok) {
+        showToast(`Removed provider ${providerId}`);
+        setSelectedProviderStudio(null);
+        fetchAllData();
+      } else {
+        showToast('Failed to remove provider');
+      }
+    } catch (e: any) {
+      showToast(`Error: ${e.message}`);
+    }
+  };
+
   const handleSyncProviderModels = async (providerId: string) => {
     setSyncingModels(true);
     showToast(`Syncing models for ${providerId}...`);
@@ -2765,6 +2781,14 @@ wire_api = "responses"`;
                     </div>
 
                     <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveProvider(studioProv.id)}
+                        className="flex items-center gap-1.5 rounded-lg border border-red-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-red-600 shadow-2xs transition hover:bg-red-50 dark:border-red-900/50 dark:bg-slate-900 dark:text-red-400 dark:hover:bg-red-950/30"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        <span>Remove Provider</span>
+                      </button>
                       <button
                         type="button"
                         onClick={() => {
