@@ -43,6 +43,7 @@ import (
 	"github.com/ziuus/goroute/pkg/providers/kiro"
 	"github.com/ziuus/goroute/pkg/providers/mistral"
 	"github.com/ziuus/goroute/pkg/providers/openai"
+	"github.com/ziuus/goroute/pkg/providers/opencodecli"
 	"github.com/ziuus/goroute/pkg/resilience"
 	"github.com/ziuus/goroute/pkg/router"
 	"github.com/ziuus/goroute/pkg/rtk"
@@ -4291,6 +4292,28 @@ func (s *Server) Reload() error {
 				prov.SetStrategy(pCfg.Strategy)
 			}
 			s.router.RegisterProvider(prov)
+		case "opencode-cli", "opencode-local":
+			baseURL := pCfg.BaseURL
+			if baseURL == "" {
+				if u := detectOpenCodeURL(); u != "" {
+					baseURL = u
+				}
+			}
+			if baseURL == "" {
+				baseURL = "http://127.0.0.1:4096"
+			}
+			apiKey := pCfg.APIKey
+			if len(pCfg.Accounts) > 0 && pCfg.Accounts[0].APIKey != "" {
+				apiKey = pCfg.Accounts[0].APIKey
+			}
+			if apiKey == "" {
+				apiKey = readOpenCodePassword()
+			}
+			prov := opencodecli.New(pCfg.ID, baseURL, apiKey, pCfg.Headers)
+			if pCfg.Strategy != "" {
+				prov.SetStrategy(pCfg.Strategy)
+			}
+			s.router.RegisterProvider(prov)
 		case "kiro":
 			var accounts []*kiro.Account
 			for _, a := range pCfg.Accounts {
@@ -5556,6 +5579,44 @@ func isQuotaExhaustion(statusCode int, errMsg string) bool {
 			strings.Contains(m, "exhaust")
 	}
 	return false
+}
+
+// detectOpenCodeURL resolves the local OpenCode v2 background service URL via
+// `opencode service status` (matches opencode-chat.sh). Returns "" if unavailable.
+func detectOpenCodeURL() string {
+	out, err := exec.Command("opencode", "service", "status").Output()
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if i := strings.Index(line, "http"); i >= 0 {
+			fields := strings.Fields(line[i:])
+			if len(fields) > 0 {
+				return strings.TrimRight(fields[0], "/")
+			}
+		}
+	}
+	return ""
+}
+
+// readOpenCodePassword reads the v2 background service basic-auth password from
+// ~/.config/opencode/service.json (or $XDG_CONFIG_HOME), matching opencode-chat.sh.
+func readOpenCodePassword() string {
+	cfg := filepath.Join(os.Getenv("HOME"), ".config", "opencode", "service.json")
+	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
+		cfg = filepath.Join(xdg, "opencode", "service.json")
+	}
+	data, err := os.ReadFile(cfg)
+	if err != nil {
+		return ""
+	}
+	var m struct {
+		Password string `json:"password"`
+	}
+	if json.Unmarshal(data, &m) != nil {
+		return ""
+	}
+	return m.Password
 }
 
 func maskAPIKey(k string) string {

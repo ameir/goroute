@@ -1,0 +1,416 @@
+package opencodecli
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/ziuus/goroute/pkg/providers"
+)
+
+// Provider talks to a local OpenCode (v2) background service's session API and
+// translates OpenAI Chat Completions to/from it. It is intentionally separate
+// from any hosted "opencode go" provider.
+type Provider struct {
+	id       string
+	baseURL  string
+	apiKey   string // basic-auth password (username defaults to "opencode")
+	headers  map[string]string
+	client   *http.Client
+	healthy  bool
+}
+
+// New creates the provider. baseURL defaults to the standard opencode serve port.
+func New(id, baseURL, apiKey string, headers map[string]string) *Provider {
+	if strings.TrimSpace(baseURL) == "" {
+		baseURL = "http://127.0.0.1:4096"
+	}
+	baseURL = strings.TrimSuffix(baseURL, "/")
+	h := map[string]string{}
+	for k, v := range headers {
+		h[k] = v
+	}
+	return &Provider{
+		id:      id,
+		baseURL: baseURL,
+		apiKey:  apiKey,
+		headers: h,
+		client:  &http.Client{Timeout: 10 * time.Minute},
+		healthy: true,
+	}
+}
+
+func (p *Provider) ID() string   { return p.id }
+func (p *Provider) Type() string { return "opencode-cli" }
+func (p *Provider) IsHealthy() bool { return p.healthy }
+
+// SetStrategy is a no-op (single local endpoint); present for interface parity.
+func (p *Provider) SetStrategy(string) {}
+
+func (p *Provider) auth(req *http.Request) {
+	if p.apiKey == "" {
+		return
+	}
+	user, pass := "opencode", p.apiKey
+	if i := strings.Index(p.apiKey, ":"); i > 0 {
+		user, pass = p.apiKey[:i], p.apiKey[i+1:]
+	}
+	req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(user+":"+pass)))
+}
+
+func (p *Provider) do(ctx context.Context, method, path string, body interface{}, out interface{}) (int, error) {
+	var rdr io.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		rdr = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, p.baseURL+path, rdr)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range p.headers {
+		req.Header.Set(k, v)
+	}
+	p.auth(req)
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return resp.StatusCode, fmt.Errorf("opencode %s %s: status %d: %s", method, path, resp.StatusCode, string(data))
+	}
+	if out != nil && len(data) > 0 {
+		if err := json.Unmarshal(data, out); err != nil {
+			return resp.StatusCode, fmt.Errorf("decode opencode response: %w", err)
+		}
+	}
+	return resp.StatusCode, nil
+}
+
+// unwrap returns the inner "data" object if the response is wrapped as {location,data}.
+func unwrap(raw json.RawMessage) json.RawMessage {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(raw, &m) == nil {
+		if d, ok := m["data"]; ok && len(d) > 0 && d[0] == '{' {
+			return d
+		}
+	}
+	return raw
+}
+
+func (p *Provider) Models(ctx context.Context) ([]providers.ModelInfo, error) {
+	var resp struct {
+		Data []struct {
+			ProviderID string `json:"providerID"`
+			ModelID    string `json:"modelID"`
+		} `json:"data"`
+	}
+	if code, err := p.do(ctx, http.MethodGet, "/api/model", nil, &resp); err == nil && code == http.StatusOK {
+		var out []providers.ModelInfo
+		for _, m := range resp.Data {
+			id := m.ModelID
+			if m.ProviderID != "" {
+				id = m.ProviderID + "/" + m.ModelID
+			}
+			if id != "" {
+				out = append(out, providers.ModelInfo{ID: id, Object: "model", OwnedBy: m.ProviderID})
+			}
+		}
+		if len(out) > 0 {
+			return out, nil
+		}
+	}
+	return nil, fmt.Errorf("opencode: no models found")
+}
+
+func parseModels(raw json.RawMessage) []providers.ModelInfo {
+	raw = unwrap(raw)
+	var out []providers.ModelInfo
+	// Array of provider descriptors, each possibly with a "models" map/array.
+	var arr []map[string]interface{}
+	if json.Unmarshal(raw, &arr) == nil {
+		for _, item := range arr {
+			if id, ok := item["id"].(string); ok && id != "" {
+				out = append(out, providers.ModelInfo{ID: id, Object: "model"})
+			}
+			switch mm := item["models"].(type) {
+			case map[string]interface{}:
+				for mid := range mm {
+					out = append(out, providers.ModelInfo{ID: mid, Object: "model"})
+				}
+			case []interface{}:
+				for _, e := range mm {
+					if em, ok := e.(map[string]interface{}); ok {
+						if mid, ok := em["id"].(string); ok && mid != "" {
+							out = append(out, providers.ModelInfo{ID: mid, Object: "model"})
+						}
+					}
+				}
+			}
+		}
+		return dedupe(out)
+	}
+	// {providers:[...]} form.
+	var obj map[string]interface{}
+	if json.Unmarshal(raw, &obj) == nil {
+		if provs, ok := obj["providers"].([]interface{}); ok {
+			for _, e := range provs {
+				if em, ok := e.(map[string]interface{}); ok {
+					if mid, ok := em["modelID"].(string); ok && mid != "" {
+						out = append(out, providers.ModelInfo{ID: mid, Object: "model"})
+					}
+					if mm, ok := em["models"].(map[string]interface{}); ok {
+						for mid := range mm {
+							out = append(out, providers.ModelInfo{ID: mid, Object: "model"})
+						}
+					}
+				}
+			}
+		}
+	}
+	return dedupe(out)
+}
+
+func dedupe(in []providers.ModelInfo) []providers.ModelInfo {
+	seen := map[string]bool{}
+	var out []providers.ModelInfo
+	for _, m := range in {
+		if m.ID != "" && !seen[m.ID] {
+			seen[m.ID] = true
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func contentToString(c interface{}) string {
+	switch v := c.(type) {
+	case string:
+		return v
+	case []interface{}:
+		var b strings.Builder
+		for _, e := range v {
+			if em, ok := e.(map[string]interface{}); ok {
+				if t, ok := em["text"].(string); ok {
+					b.WriteString(t)
+				}
+			}
+		}
+		return b.String()
+	}
+	return ""
+}
+
+func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatRequest) (io.ReadCloser, bool, int, error) {
+	// 1. Create a session.
+	var sessRaw json.RawMessage
+	if code, err := p.do(ctx, http.MethodPost, "/api/session", map[string]interface{}{}, &sessRaw); err != nil || code >= 300 {
+		return nil, false, codeOr(code, http.StatusBadGateway), fmt.Errorf("opencode: create session failed: %v", err)
+	}
+	sessionID := jsonField(sessRaw, "id")
+	if sessionID == "" {
+		return nil, false, http.StatusBadGateway, fmt.Errorf("opencode: session id missing")
+	}
+
+	// 2. Select the model (providerID/id split on first slash).
+	providerID, modelID := splitModel(req.Model)
+	if providerID != "" && modelID != "" {
+		_, _ = p.do(ctx, http.MethodPost, "/api/session/"+sessionID+"/model",
+			map[string]interface{}{"model": map[string]interface{}{"providerID": providerID, "id": modelID}}, nil)
+	}
+
+	// 3. Build prompt text (system prepended).
+	var system string
+	var b strings.Builder
+	for _, m := range req.Messages {
+		text := contentToString(m.Content)
+		if m.Role == "system" || m.Role == "developer" {
+			if text != "" {
+				system = text
+			}
+			continue
+		}
+		if text != "" {
+			if b.Len() > 0 {
+				b.WriteString("\n\n")
+			}
+			b.WriteString(text)
+		}
+	}
+	prompt := b.String()
+	if system != "" {
+		if prompt != "" {
+			prompt = system + "\n\n" + prompt
+		} else {
+			prompt = system
+		}
+	}
+
+	// 4. Send prompt and wait for the agent loop to finish.
+	var promptRaw json.RawMessage
+	if code, err := p.do(ctx, http.MethodPost, "/api/session/"+sessionID+"/prompt", map[string]interface{}{"text": prompt}, &promptRaw); err != nil || code >= 300 {
+		return nil, false, codeOr(code, http.StatusBadGateway), fmt.Errorf("opencode: prompt failed: %v", err)
+	}
+	after := jsonTime(promptRaw)
+	_, _ = p.do(ctx, http.MethodPost, "/api/experimental/session/"+sessionID+"/wait", map[string]interface{}{}, nil)
+
+	// 5. Read messages and extract the assistant text.
+	var msgRaw json.RawMessage
+	_, _ = p.do(ctx, http.MethodGet, "/api/session/"+sessionID+"/message?order=asc&limit=200", nil, &msgRaw)
+	text := extractReply(msgRaw, after)
+
+	created0 := int(time.Now().Unix())
+	if req.Stream {
+		chunk := map[string]interface{}{
+			"id": fmt.Sprintf("chatcmpl-%d", created0), "object": "chat.completion.chunk", "created": created0, "model": req.Model,
+			"choices": []map[string]interface{}{{"index": 0, "delta": map[string]interface{}{"role": "assistant", "content": text}, "finish_reason": nil}},
+		}
+		final := map[string]interface{}{
+			"id": fmt.Sprintf("chatcmpl-%d", created0), "object": "chat.completion.chunk", "created": created0, "model": req.Model,
+			"choices": []map[string]interface{}{{"index": 0, "delta": map[string]interface{}{}, "finish_reason": "stop"}},
+		}
+		var buf bytes.Buffer
+		for _, c := range []map[string]interface{}{chunk, final} {
+			eb, _ := json.Marshal(c)
+			buf.WriteString("data: ")
+			buf.Write(eb)
+			buf.WriteString("\n\n")
+		}
+		buf.WriteString("data: [DONE]\n\n")
+		return io.NopCloser(&buf), true, http.StatusOK, nil
+	}
+
+	resp := map[string]interface{}{
+		"id": fmt.Sprintf("chatcmpl-%d", created0), "object": "chat.completion", "created": created0, "model": req.Model,
+		"choices": []map[string]interface{}{{"index": 0, "message": map[string]interface{}{"role": "assistant", "content": text}, "finish_reason": "stop"}},
+	}
+	eb, _ := json.Marshal(resp)
+	return io.NopCloser(bytes.NewReader(eb)), false, http.StatusOK, nil
+}
+
+// splitModel splits "provider/model" on the first slash.
+func splitModel(spec string) (string, string) {
+	if i := strings.Index(spec, "/"); i >= 0 {
+		return spec[:i], spec[i+1:]
+	}
+	return "", spec
+}
+
+// jsonField returns a top-level string field, also looking inside "data".
+func jsonField(raw json.RawMessage, field string) string {
+	raw = unwrap(raw)
+	var m map[string]interface{}
+	if json.Unmarshal(raw, &m) != nil {
+		return ""
+	}
+	if v, ok := m[field].(string); ok {
+		return v
+	}
+	return ""
+}
+
+// jsonTime returns data.time.created (float ms) as int64.
+func jsonTime(raw json.RawMessage) int64 {
+	raw = unwrap(raw)
+	var m map[string]interface{}
+	if json.Unmarshal(raw, &m) != nil {
+		return 0
+	}
+	t, _ := m["time"].(map[string]interface{})
+	if t == nil {
+		return 0
+	}
+	if f, ok := t["created"].(float64); ok {
+		return int64(f)
+	}
+	return 0
+}
+
+// extractReply joins assistant text parts created at/after `after`.
+func extractReply(raw json.RawMessage, after int64) string {
+	raw = unwrap(raw)
+	var m map[string]interface{}
+	if json.Unmarshal(raw, &m) != nil {
+		return ""
+	}
+	arr, _ := m["data"].([]interface{})
+	if arr == nil {
+		// already an array
+		if json.Unmarshal(raw, &arr) != nil {
+			return ""
+		}
+	}
+	var b strings.Builder
+	for _, e := range arr {
+		em, ok := e.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if t, _ := em["type"].(string); t != "assistant" {
+			continue
+		}
+		if tm, ok := em["time"].(map[string]interface{}); ok {
+			if f, ok := tm["created"].(float64); ok && int64(f) < after {
+				continue
+			}
+		}
+		content, _ := em["content"].([]interface{})
+		for _, c := range content {
+			cm, ok := c.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			if t, _ := cm["type"].(string); t == "text" {
+				if txt, ok := cm["text"].(string); ok {
+					b.WriteString(txt)
+				}
+			}
+		}
+	}
+	return b.String()
+}
+
+func codeOr(code, def int) int {
+	if code != 0 {
+		return code
+	}
+	return def
+}
+
+func extractText(raw json.RawMessage) string {
+	raw = unwrap(raw)
+	var m map[string]json.RawMessage
+	if json.Unmarshal(raw, &m) != nil {
+		return ""
+	}
+	partsRaw, ok := m["parts"]
+	if !ok {
+		return ""
+	}
+	var parts []map[string]interface{}
+	if json.Unmarshal(partsRaw, &parts) != nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, p := range parts {
+		if t, ok := p["type"].(string); ok && (t == "text" || t == "") {
+			if txt, ok := p["text"].(string); ok {
+				b.WriteString(txt)
+			}
+		}
+	}
+	return b.String()
+}
+
+func (p *Provider) Embeddings(ctx context.Context, req *providers.EmbeddingRequest) (*providers.EmbeddingResponse, error) {
+	return nil, fmt.Errorf("opencode-cli: embeddings not supported")
+}

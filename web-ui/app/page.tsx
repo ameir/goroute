@@ -135,6 +135,7 @@ const PROVIDER_TEMPLATES = [
   { id: 'cursor', name: 'Cursor', baseUrl: 'https://api2.cursor.sh', type: 'cursor', category: 'oauth', hint: 'Cursor editor auth token integration' },
   { id: 'kilocode', name: 'Kilo Code (Kilo Gateway)', baseUrl: 'https://api.kilo.ai/api/openrouter/v1', type: 'kilocode', category: 'oauth', hint: 'Sign in with Kilo Code via browser device authorization' },
   { id: 'cline', name: 'Cline', baseUrl: 'https://api.cline.bot/api/v1', type: 'cline', category: 'oauth', hint: 'Sign in with Cline via WorkOS device authorization (browser)' },
+  { id: 'opencode-cli', name: 'OpenCode Local', baseUrl: '', type: 'opencode-cli', category: 'local', hint: 'Auto-detects the local opencode service: Base URL from `opencode service status`, token/password from service.json. Leave Base URL and API key blank unless overriding.' },
   { id: 'commandcode', name: 'Command Code', baseUrl: 'https://api.commandcode.ai/provider/v1', type: 'commandcode', category: 'oauth', hint: 'Sign in with Command Code via browser OAuth (local callback)' },
   { id: 'custom-openai', name: 'Custom OpenAI-Compatible', baseUrl: '', type: 'openai', category: 'custom', hint: 'Any custom upstream LLM API endpoint' },
 ];
@@ -2435,7 +2436,7 @@ wire_api = "responses"`;
                           value={addBaseUrl}
                           onChange={e => setAddBaseUrl(e.target.value)}
                           className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white p-2.5 font-mono text-xs outline-none transition focus:border-rose-500 dark:border-slate-800 dark:bg-slate-800 dark:text-white"
-                          placeholder="https://api.openai.com/v1"
+                          placeholder={selectedTemplate.type === 'opencode-cli' ? 'auto-detected if left blank' : 'https://api.openai.com/v1'}
                         />
                       </div>
                       <div>
@@ -2447,7 +2448,7 @@ wire_api = "responses"`;
                           value={addApiKey}
                           onChange={e => setAddApiKey(e.target.value)}
                           className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white p-2.5 font-mono text-xs outline-none transition focus:border-rose-500 dark:border-slate-800 dark:bg-slate-800 dark:text-white"
-                          placeholder="sk-... or provider secret token"
+                          placeholder={selectedTemplate.type === 'opencode-cli' ? 'auto-loaded from service.json if left blank' : 'sk-... or provider secret token'}
                         />
                       </div>
                     </>
@@ -4303,6 +4304,7 @@ wire_api = "responses"`;
                       type="text"
                       value={addBaseUrl}
                       onChange={e => setAddBaseUrl(e.target.value)}
+                      placeholder={selectedTemplate.type === 'opencode-cli' ? 'auto-detected if left blank' : 'https://api.example.com/v1'}
                       className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white p-2.5 font-mono text-xs outline-none dark:border-slate-800 dark:bg-slate-800"
                     />
                   </div>
@@ -4310,7 +4312,7 @@ wire_api = "responses"`;
                     <label className="text-xs text-slate-500 dark:text-slate-400">API Key</label>
                     <input
                       type="password"
-                      placeholder="sk-..."
+                      placeholder={selectedTemplate.type === 'opencode-cli' ? 'auto-loaded from service.json if left blank' : 'sk-...'}
                       value={addApiKey}
                       onChange={e => setAddApiKey(e.target.value)}
                       className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white p-2.5 font-mono text-xs outline-none dark:border-slate-800 dark:bg-slate-800"

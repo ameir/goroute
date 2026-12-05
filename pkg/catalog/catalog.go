@@ -44,6 +44,15 @@ var Registry = []CatalogEntry{
 		AuthType:    "oauth",
 		Description: "Sign in with your Cline account via WorkOS device authorization (browser). GoRoute polls for approval, registers the token with Cline, and stores the API key automatically.",
 	},
+	{
+		ID:          "opencode-cli",
+		Name:        "OpenCode Local",
+		Type:        "opencode-cli",
+		Category:    "local",
+		BaseURL:     "http://127.0.0.1:4096",
+		AuthType:    "api_key",
+		Description: "Local OpenCode (opencode serve) session API. Translates OpenAI Chat Completions to /session/:id/message. Optional basic-auth password (OPENCODE_SERVER_PASSWORD). Not the hosted OpenCode Go provider.",
+	},
 	// ─── Frontier Labs ────────────────────────────────────────────────────────
 	{
 		ID:          "openai",
