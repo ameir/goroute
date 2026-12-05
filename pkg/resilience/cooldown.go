@@ -127,6 +127,22 @@ func (cm *CooldownManager) IsCooling(providerID, model string) bool {
 	return false
 }
 
+// CooldownRemaining returns how long the provider/model (or provider) has left
+// in its cooldown, or 0 if it is not cooling.
+func (cm *CooldownManager) CooldownRemaining(providerID, model string) time.Duration {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+	now := time.Now()
+	key := providerID + "/" + model
+	if t, ok := cm.cooldowns[key]; ok && now.Before(t.CoolingUntil) {
+		return t.CoolingUntil.Sub(now)
+	}
+	if t, ok := cm.cooldowns[providerID]; ok && now.Before(t.CoolingUntil) {
+		return t.CoolingUntil.Sub(now)
+	}
+	return 0
+}
+
 func (cm *CooldownManager) Reset(key string) {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()

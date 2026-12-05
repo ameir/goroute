@@ -762,7 +762,7 @@ func (r *Router) executeComboRecursive(ctx context.Context, combo *Combo, req *p
 		}
 
 		if resilience.GlobalCooldown.IsCooling(target.ProviderID, target.Model) {
-			log.Printf("[GoRoute] Skipping %s/%s (currently cooling down)", target.ProviderID, target.Model)
+			log.Printf("[GoRoute] Skipping %s/%s (currently cooling down, %s remaining)", target.ProviderID, target.Model, resilience.GlobalCooldown.CooldownRemaining(target.ProviderID, target.Model).Round(time.Second))
 			continue
 		}
 
