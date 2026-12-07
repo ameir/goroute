@@ -28,7 +28,7 @@ func (s *Server) startClineRefresher() {
 }
 
 func (s *Server) refreshClineTokens() {
-	cfgPath := s.cfgPath
+	cfgPath := s.configPath()
 	if cfgPath == "" {
 		home, _ := os.UserHomeDir()
 		cfgPath = filepath.Join(home, ".goroute", "config.yaml")
@@ -69,7 +69,7 @@ func (s *Server) refreshClineTokens() {
 // with test/toggle/delete). Used by the Kilo Code and Command Code OAuth flows.
 func (s *Server) saveOpenAICompatibleProvider(id, baseURL, apiKey, label, refreshToken string, headers map[string]string) error {
 	home, _ := os.UserHomeDir()
-	cfgPath := s.cfgPath
+	cfgPath := s.configPath()
 	if cfgPath == "" {
 		cfgPath = filepath.Join(home, ".goroute", "config.yaml")
 	}

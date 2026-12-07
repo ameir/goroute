@@ -26,11 +26,8 @@ func TestReloadRegistersMistralAndPreservesOpenAI(t *testing.T) {
 	}
 
 	r := router.NewRouter()
-	srv := &Server{
-		router:    r,
-		cfgPath:   configPath,
-		storePath: filepath.Join(tmpDir, "vault.json"),
-	}
+	srv := &Server{router: r}
+	srv.SetConfigPaths(configPath, filepath.Join(tmpDir, "vault.json"))
 	if err := srv.Reload(); err != nil {
 		t.Fatalf("Reload() error = %v", err)
 	}
