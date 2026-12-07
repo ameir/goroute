@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -248,6 +249,7 @@ func (s *Server) setupRoutes() {
 	s.mux.Delete("/api/model-capability-overrides", s.handleDeleteCapabilityOverride)
 	s.mux.Get("/api/keys", s.handleListKeys)
 	s.mux.Post("/api/keys", s.handleCreateKey)
+	s.mux.Patch("/api/keys/{id}", s.handleUpdateKey)
 	s.mux.Delete("/api/keys/{id}", s.handleRevokeKey)
 	s.mux.Post("/api/compression/compress", s.handleCompressPrompt)
 	s.mux.Get("/api/router/stats", s.handleRouterStats)
@@ -1634,7 +1636,7 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.keyMgr != nil && s.keyMgr.HasKeys() {
+	if s.keyMgr != nil && s.keyMgr.RequiresKey() {
 		ok, _, errMsg := s.keyMgr.ValidateRequest(r, req.Model)
 		if !ok {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -1702,8 +1704,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Validate virtual key if keys are registered
-	if s.keyMgr != nil && s.keyMgr.HasKeys() {
-		ok, _, errMsg := s.keyMgr.ValidateRequest(r, chatReq.Model)
+	var activeKey *config.VirtualKey
+	if s.keyMgr != nil && s.keyMgr.RequiresKey() {
+		ok, vk, errMsg := s.keyMgr.ValidateRequest(r, chatReq.Model)
 		if !ok {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
@@ -1715,6 +1718,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+		activeKey = vk
 	}
 
 	// Apply prompt token compression if requested
@@ -1887,6 +1891,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			ResponsePreview: ExtractResponsePreview(consolidated),
 		})
 		pool.GlobalPool.RecordUsage(poolHeader, "", int64(inTok+outTok))
+		s.recordKeyUsage(activeKey, inTok+outTok)
 		return
 	}
 
@@ -1937,6 +1942,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			ResponsePreview: ExtractSSEPreview(streamSnippet.String()),
 		})
 		pool.GlobalPool.RecordUsage(poolHeader, "", int64(inTok+outTok))
+		s.recordKeyUsage(activeKey, inTok+outTok)
 		return
 	}
 
@@ -1976,6 +1982,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		ResponsePreview: ExtractResponsePreview(respBytes),
 	})
 	pool.GlobalPool.RecordUsage(poolHeader, "", int64(pTok+cTok))
+	s.recordKeyUsage(activeKey, pTok+cTok)
 
 	// If client requested stream: true but upstream returned non-streaming JSON:
 	// Synthesize standard OpenAI SSE chunk stream so client parser doesn't crash
@@ -5104,6 +5111,7 @@ func (s *Server) handleListKeys(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"status": "ok",
 		"keys":   s.keyMgr.ListKeys(),
@@ -5119,6 +5127,8 @@ func (s *Server) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		Name          string   `json:"name"`
 		AllowedModels []string `json:"allowed_models"`
 		MaxRPM        int      `json:"max_rpm"`
+		Description   string   `json:"description"`
+		ExpiresInDays int      `json:"expires_in_days"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -5127,16 +5137,77 @@ func (s *Server) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 	if req.Name == "" {
 		req.Name = "Default Key"
 	}
-	key, err := s.keyMgr.CreateKey(req.Name, req.AllowedModels, req.MaxRPM)
+
+	opts := keys.CreateKeyOptions{
+		Name:          req.Name,
+		AllowedModels: req.AllowedModels,
+		MaxRPM:        req.MaxRPM,
+		Description:   req.Description,
+	}
+	if req.ExpiresInDays > 0 {
+		exp := time.Now().UTC().AddDate(0, 0, req.ExpiresInDays)
+		opts.ExpiresAt = &exp
+	}
+
+	key, err := s.keyMgr.CreateKeyWithOptions(opts)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"status": "ok",
 		"key":    key,
 	})
+}
+
+// handleUpdateKey patches a key's name, allowlist, rate limit, active state,
+// description, or expiry.
+func (s *Server) handleUpdateKey(w http.ResponseWriter, r *http.Request) {
+	if s.keyMgr == nil {
+		http.Error(w, "Key manager uninitialized", http.StatusInternalServerError)
+		return
+	}
+	id := chi.URLParam(r, "id")
+
+	var req struct {
+		Name          *string   `json:"name"`
+		AllowedModels *[]string `json:"allowed_models"`
+		MaxRPM        *int      `json:"max_rpm"`
+		IsActive      *bool     `json:"is_active"`
+		Description   *string   `json:"description"`
+		ExpiresInDays *int      `json:"expires_in_days"`
+		ClearExpiry   bool      `json:"clear_expiry"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	var allowed []string
+	if req.AllowedModels != nil {
+		allowed = *req.AllowedModels
+	}
+
+	var expiresAt *time.Time
+	if req.ExpiresInDays != nil && *req.ExpiresInDays > 0 {
+		exp := time.Now().UTC().AddDate(0, 0, *req.ExpiresInDays)
+		expiresAt = &exp
+	}
+
+	key, err := s.keyMgr.UpdateKey(id, req.Name, allowed, req.MaxRPM, req.IsActive, req.Description, expiresAt, req.ClearExpiry)
+	if err != nil {
+		if errors.Is(err, keys.ErrKeyNotFound) {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "key": key})
 }
 
 func (s *Server) handleRevokeKey(w http.ResponseWriter, r *http.Request) {

@@ -15,6 +15,14 @@ type ServerConfig struct {
 	StorageDir       string `yaml:"storage_dir" json:"storage_dir"`
 	DisableDashboard bool   `yaml:"disable_dashboard,omitempty" json:"disable_dashboard,omitempty"`
 	EnableDashboard  bool   `yaml:"enable_dashboard,omitempty" json:"enable_dashboard,omitempty"`
+
+	// RequireAPIKey locks the inference endpoints to registered virtual keys.
+	//
+	// Without it, revoking the last key would silently reopen the gateway to
+	// the world, which is the opposite of what an operator revoking a key
+	// intends. With it, "no keys" means "nobody gets in" rather than
+	// "everybody gets in".
+	RequireAPIKey bool `yaml:"require_api_key,omitempty" json:"require_api_key,omitempty"`
 }
 
 type AccountConfig struct {
@@ -66,6 +74,13 @@ type VirtualKey struct {
 	MaxRPM          int       `yaml:"max_rpm,omitempty" json:"max_rpm,omitempty"`
 	TotalTokensUsed int       `yaml:"total_tokens_used,omitempty" json:"total_tokens_used,omitempty"`
 	CreatedAt       time.Time `yaml:"created_at" json:"created_at"`
+
+	// ExpiresAt is when the key stops working. Zero means it never expires.
+	ExpiresAt *time.Time `yaml:"expires_at,omitempty" json:"expires_at,omitempty"`
+	// Description is a free-form note about who or what the key is for.
+	Description string `yaml:"description,omitempty" json:"description,omitempty"`
+	// LastUsedAt is stamped on the first successful use after a write.
+	LastUsedAt *time.Time `yaml:"last_used_at,omitempty" json:"last_used_at,omitempty"`
 }
 
 type Config struct {

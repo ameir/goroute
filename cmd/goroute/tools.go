@@ -523,29 +523,28 @@ func NewKeysCmd() *cobra.Command {
 		},
 	}
 
-	var budget float64
 	var rateLimit int
 	var modelsList string
+	var description string
+	var expiresInDays int
 
 	createCmd := &cobra.Command{
 		Use:   "create <name>",
 		Short: "Create a new virtual key",
-		Args:  cobra.ExactArgs(1),
+		Long: "Create a virtual key for a client. The secret is printed once and cannot\n" +
+			"be recovered afterwards; store it now.",
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := args[0]
-			var models []string
-			if modelsList != "" {
-				for _, m := range strings.Split(modelsList, ",") {
-					if trimmed := strings.TrimSpace(m); trimmed != "" {
-						models = append(models, trimmed)
-					}
-				}
-			}
+			// Field names must match the server's JSON contract
+			// (max_rpm / allowed_models); a mismatch here silently drops the
+			// flag, which is exactly the bug this replaced.
 			payload := map[string]interface{}{
-				"name":       name,
-				"budget_cap": budget,
-				"rate_limit": rateLimit,
-				"models":     models,
+				"name":            name,
+				"max_rpm":         rateLimit,
+				"allowed_models":  splitCSV(modelsList),
+				"description":     description,
+				"expires_in_days": expiresInDays,
 			}
 			b, _ := json.Marshal(payload)
 			resp, err := gatewayPostJSON("http://127.0.0.1:8128/api/keys", b)
@@ -553,10 +552,16 @@ func NewKeysCmd() *cobra.Command {
 				return err
 			}
 			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				body, _ := io.ReadAll(resp.Body)
+				return fmt.Errorf("create key failed (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			}
 			var res struct {
 				Key struct {
-					ID  string `json:"id"`
-					Key string `json:"key"`
+					ID          string `json:"id"`
+					Key         string `json:"key"`
+					MaxRPM      int    `json:"max_rpm"`
+					Description string `json:"description"`
 				} `json:"key"`
 			}
 			if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
@@ -565,13 +570,23 @@ func NewKeysCmd() *cobra.Command {
 			fmt.Println("✅ Virtual Key created successfully!")
 			fmt.Printf("   Name: %s\n", name)
 			fmt.Printf("   ID:   %s\n", res.Key.ID)
+			if res.Key.MaxRPM > 0 {
+				fmt.Printf("   RPM:  %d\n", res.Key.MaxRPM)
+			}
+			if expiresInDays > 0 {
+				fmt.Printf("   Expires in %d day(s)\n", expiresInDays)
+			}
+			fmt.Println()
 			fmt.Printf("   Key:  %s\n", res.Key.Key)
+			fmt.Println()
+			fmt.Println("   ⚠️  This is the only time the key is shown. Store it now.")
 			return nil
 		},
 	}
-	createCmd.Flags().Float64Var(&budget, "budget", 0, "Budget cap in USD")
-	createCmd.Flags().IntVar(&rateLimit, "rate-limit", 60, "RPM rate limit")
-	createCmd.Flags().StringVar(&modelsList, "models", "", "Comma-separated list of allowed models")
+	createCmd.Flags().IntVar(&rateLimit, "rate-limit", 0, "Requests per minute allowed (0 = unlimited)")
+	createCmd.Flags().StringVar(&modelsList, "models", "", "Comma-separated allowed models (supports globs, e.g. 'gpt-*,claude-*')")
+	createCmd.Flags().StringVar(&description, "description", "", "Note about who or what this key is for")
+	createCmd.Flags().IntVar(&expiresInDays, "expires-in", 0, "Days until the key expires (0 = never)")
 
 	revokeCmd := &cobra.Command{
 		Use:   "revoke <key-id>",

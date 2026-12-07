@@ -20,7 +20,7 @@ func (s *Server) proxyUniversal(w http.ResponseWriter, r *http.Request, defaultP
 	}
 
 	// 1. Virtual Key authentication
-	if s.keyMgr != nil && s.keyMgr.HasKeys() {
+	if s.keyMgr != nil && s.keyMgr.RequiresKey() {
 		ok, _, errMsg := s.keyMgr.Validate(r.Header.Get("Authorization"), "")
 		if !ok {
 			w.Header().Set("Content-Type", "application/json")

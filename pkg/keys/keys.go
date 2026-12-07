@@ -3,6 +3,7 @@ package keys
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -12,25 +13,58 @@ import (
 	"time"
 
 	"github.com/ziuus/goroute/pkg/config"
+	"github.com/ziuus/goroute/pkg/quota"
 )
 
+// KeyPrefix is the visible prefix of every minted virtual key.
+const KeyPrefix = "sk-goroute-"
+
+var (
+	// ErrKeyNotFound is returned when a key ID does not exist.
+	ErrKeyNotFound = errors.New("api key not found")
+
+	// ErrInvalidKey is returned when a presented key is unknown or revoked.
+	ErrInvalidKey = errors.New("invalid or revoked API key")
+
+	// ErrKeyExpired is returned when a key is past its ExpiresAt.
+	ErrKeyExpired = errors.New("API key has expired")
+
+	// ErrModelNotAllowed is returned when a key's allowlist excludes the model.
+	ErrModelNotAllowed = errors.New("API key not permitted to access this model")
+
+	// ErrRateLimited is returned when a key exceeds its MaxRPM.
+	ErrRateLimited = errors.New("API key rate limit exceeded")
+
+	// ErrMissingKey is returned when no credential was presented at all.
+	ErrMissingKey = errors.New("missing API key (provide via Authorization: Bearer, x-api-key, or x-goog-api-key)")
+)
+
+// Manager holds virtual keys in memory and persists them to config.yaml.
 type Manager struct {
 	mu      sync.RWMutex
 	cfgPath string
 	keys    map[string]*config.VirtualKey // by raw key string
 	byID    map[string]*config.VirtualKey // by ID
+	limiter *quota.Limiter
+
+	// requireKey locks inference to registered keys even when none exist, so
+	// revoking the last key does not reopen the gateway.
+	requireKey bool
 }
 
+// NewManager builds a manager over the given config path.
 func NewManager(cfgPath string) *Manager {
 	m := &Manager{
 		cfgPath: cfgPath,
 		keys:    make(map[string]*config.VirtualKey),
 		byID:    make(map[string]*config.VirtualKey),
+		limiter: quota.NewLimiter(),
 	}
 	m.Reload()
 	return m
 }
 
+// Reload re-reads keys from disk.
 func (m *Manager) Reload() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -40,39 +74,81 @@ func (m *Manager) Reload() error {
 		return err
 	}
 
+	m.requireKey = cfg.Server.RequireAPIKey
 	m.keys = make(map[string]*config.VirtualKey)
 	m.byID = make(map[string]*config.VirtualKey)
 	for i := range cfg.Keys {
 		k := &cfg.Keys[i]
 		m.keys[k.Key] = k
 		m.byID[k.ID] = k
+		if k.MaxRPM > 0 {
+			m.limiter.SetRPM(k.ID, k.MaxRPM)
+		}
 	}
 	return nil
 }
 
+// HasKeys reports whether any virtual key is registered. When false the
+// gateway allows unauthenticated inference, which is the local single-user
+// default, unless RequireAPIKey is set.
 func (m *Manager) HasKeys() bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return len(m.byID) > 0
 }
 
+// RequiresKey reports whether inference must present a valid key. True when
+// at least one key exists, or when the operator set require_api_key.
+func (m *Manager) RequiresKey() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.byID) > 0 || m.requireKey
+}
+
+// ListKeys returns all keys with the raw secret redacted.
 func (m *Manager) ListKeys() []config.VirtualKey {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	var res []config.VirtualKey
+	res := make([]config.VirtualKey, 0, len(m.byID))
 	for _, k := range m.byID {
-		sanitized := *k
-		// Redact raw key for listing, show prefix + suffix
-		if len(sanitized.Key) > 16 {
-			sanitized.Key = sanitized.Key[:10] + "..." + sanitized.Key[len(sanitized.Key)-4:]
-		}
-		res = append(res, sanitized)
+		res = append(res, redact(*k))
 	}
 	return res
 }
 
+// redact returns a copy of the key safe to hand to a client.
+func redact(k config.VirtualKey) config.VirtualKey {
+	if len(k.Key) > 16 {
+		k.Key = k.Key[:10] + "..." + k.Key[len(k.Key)-4:]
+	} else if k.Key != "" {
+		k.Key = "***"
+	}
+	return k
+}
+
+// CreateKeyOptions describes a new key.
+type CreateKeyOptions struct {
+	Name          string
+	AllowedModels []string
+	MaxRPM        int
+	Description   string
+	ExpiresAt     *time.Time
+}
+
+// CreateKey mints and persists a new virtual key, returning the raw secret
+// exactly once. Callers must show it to the operator immediately; it is never
+// recoverable from ListKeys afterwards.
 func (m *Manager) CreateKey(name string, allowedModels []string, maxRPM int) (*config.VirtualKey, error) {
+	return m.CreateKeyWithOptions(CreateKeyOptions{
+		Name:          name,
+		AllowedModels: allowedModels,
+		MaxRPM:        maxRPM,
+	})
+}
+
+// CreateKeyWithOptions is CreateKey with the full option set.
+func (m *Manager) CreateKeyWithOptions(opts CreateKeyOptions) (*config.VirtualKey, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -81,20 +157,20 @@ func (m *Manager) CreateKey(name string, allowedModels []string, maxRPM int) (*c
 		return nil, err
 	}
 
-	bytes := make([]byte, 16)
-	if _, err := rand.Read(bytes); err != nil {
+	raw, err := generateKey()
+	if err != nil {
 		return nil, err
 	}
-	rawKey := "sk-goroute-" + hex.EncodeToString(bytes)
-	keyID := fmt.Sprintf("key_%d", time.Now().UnixNano())
 
 	newKey := config.VirtualKey{
-		ID:            keyID,
-		Name:          name,
-		Key:           rawKey,
+		ID:            fmt.Sprintf("key_%d", time.Now().UnixNano()),
+		Name:          opts.Name,
+		Key:           raw,
 		IsActive:      true,
-		AllowedModels: allowedModels,
-		MaxRPM:        maxRPM,
+		AllowedModels: opts.AllowedModels,
+		MaxRPM:        opts.MaxRPM,
+		Description:   opts.Description,
+		ExpiresAt:     opts.ExpiresAt,
 		CreatedAt:     time.Now().UTC(),
 	}
 
@@ -103,11 +179,26 @@ func (m *Manager) CreateKey(name string, allowedModels []string, maxRPM int) (*c
 		return nil, err
 	}
 
-	m.keys[newKey.Key] = &newKey
-	m.byID[newKey.ID] = &newKey
+	stored := newKey
+	m.keys[stored.Key] = &stored
+	m.byID[stored.ID] = &stored
+	if stored.MaxRPM > 0 {
+		m.limiter.SetRPM(stored.ID, stored.MaxRPM)
+	}
+
+	// Return the raw secret; this is the only time it is available.
 	return &newKey, nil
 }
 
+func generateKey() (string, error) {
+	buf := make([]byte, 24)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return KeyPrefix + hex.EncodeToString(buf), nil
+}
+
+// RevokeKey deletes a key by ID.
 func (m *Manager) RevokeKey(id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -118,11 +209,18 @@ func (m *Manager) RevokeKey(id string) error {
 	}
 
 	var newKeys []config.VirtualKey
+	found := false
 	for _, k := range cfg.Keys {
 		if k.ID != id {
 			newKeys = append(newKeys, k)
+		} else {
+			found = true
 		}
 	}
+	if !found {
+		return ErrKeyNotFound
+	}
+
 	cfg.Keys = newKeys
 	if err := cfg.Save(m.cfgPath); err != nil {
 		return err
@@ -135,7 +233,70 @@ func (m *Manager) RevokeKey(id string) error {
 	return nil
 }
 
-// ExtractToken extracts auth token from standard headers (Authorization, x-api-key, x-goog-api-key) or query (?key=)
+// UpdateKey patches the mutable fields of a key. A nil pointer leaves the
+// corresponding field untouched; MaxRPM of 0 means unlimited.
+func (m *Manager) UpdateKey(id string, name *string, allowedModels []string, maxRPM *int, isActive *bool, description *string, expiresAt *time.Time, clearExpiry bool) (*config.VirtualKey, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	cfg, err := config.Load(m.cfgPath)
+	if err != nil {
+		return nil, err
+	}
+
+	idx := -1
+	for i := range cfg.Keys {
+		if cfg.Keys[i].ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return nil, ErrKeyNotFound
+	}
+
+	k := &cfg.Keys[idx]
+	if name != nil {
+		k.Name = *name
+	}
+	if allowedModels != nil {
+		k.AllowedModels = allowedModels
+	}
+	if maxRPM != nil {
+		k.MaxRPM = *maxRPM
+	}
+	if isActive != nil {
+		k.IsActive = *isActive
+	}
+	if description != nil {
+		k.Description = *description
+	}
+	if clearExpiry {
+		k.ExpiresAt = nil
+	} else if expiresAt != nil {
+		k.ExpiresAt = expiresAt
+	}
+
+	if err := cfg.Save(m.cfgPath); err != nil {
+		return nil, err
+	}
+
+	// Refresh the in-memory copy under the same lock.
+	if old, ok := m.byID[id]; ok {
+		delete(m.keys, old.Key)
+	}
+	updated := *k
+	m.keys[updated.Key] = &updated
+	m.byID[updated.ID] = &updated
+	if updated.MaxRPM > 0 {
+		m.limiter.SetRPM(updated.ID, updated.MaxRPM)
+	}
+
+	safe := redact(updated)
+	return &safe, nil
+}
+
+// ExtractToken pulls a credential from the standard headers or ?key=.
 func ExtractToken(r *http.Request) string {
 	if r == nil {
 		return ""
@@ -168,49 +329,68 @@ func isLoopback(remoteAddr string) bool {
 	return host == "127.0.0.1" || host == "::1" || host == "localhost" || host == ""
 }
 
-// ValidateRequest extracts token across headers and validates against virtual key store
+// ValidateRequest extracts a token and validates it for the given model.
+//
+// Loopback callers presenting a placeholder credential (local CLI tools that
+// send a dummy token) are trusted, matching the documented loopback exemption.
 func (m *Manager) ValidateRequest(r *http.Request, model string) (bool, *config.VirtualKey, string) {
-	if !m.HasKeys() {
+	if !m.RequiresKey() {
 		return true, nil, ""
 	}
 
 	token := ExtractToken(r)
 
-	// Local loopback agent bypass: local CLI tools (Claude Code, Cursor, OpenCode) on 127.0.0.1 are trusted
 	if r != nil && isLoopback(r.RemoteAddr) {
-		if token == "" || token == "goroute" || strings.HasPrefix(token, "sk-ant-") || strings.Contains(token, "antigravity") || token == "dummy" || token == "test" {
+		if token == "" || isPlaceholderToken(token) {
 			return true, nil, ""
 		}
 	}
 
 	if token == "" {
-		return false, nil, "Missing API key (provide via Authorization: Bearer, x-api-key, or x-goog-api-key)"
+		return false, nil, ErrMissingKey.Error()
 	}
 	return m.Validate(token, model)
 }
 
+// isPlaceholderToken reports whether a token is a known local dummy rather
+// than a real credential.
+func isPlaceholderToken(token string) bool {
+	switch token {
+	case "goroute", "dummy", "test", "antigravity":
+		return true
+	}
+	return strings.HasPrefix(token, "sk-ant-") || strings.Contains(token, "antigravity")
+}
+
+// Validate checks a raw key against the store, enforcing active state, expiry,
+// model allowlist, and RPM.
+//
+// Placeholder tokens are NOT trusted here: this entry point has no view of the
+// caller's address, so trusting a dummy token would let any remote client
+// bypass authentication with "Bearer dummy". Only ValidateRequest, which can
+// check loopback, may grant that exemption.
 func (m *Manager) Validate(authHeader string, model string) (bool, *config.VirtualKey, string) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	// If no virtual keys are registered, open proxy access is permitted
-	if len(m.byID) == 0 {
+	// No keys registered and not locked down: open access, the local
+	// single-user default.
+	if len(m.byID) == 0 && !m.requireKey {
 		return true, nil, ""
 	}
 
 	token := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
 	if token == "" {
-		return false, nil, "Missing Authorization Bearer token"
-	}
-
-	// Always allow standard local master development key "goroute" and agent aliases
-	if token == "goroute" || token == "antigravity" || strings.HasPrefix(token, "sk-ant-") || token == "dummy" || token == "test" {
-		return true, nil, ""
+		return false, nil, ErrMissingKey.Error()
 	}
 
 	vk, ok := m.keys[token]
 	if !ok || !vk.IsActive {
-		return false, nil, "Invalid or revoked API key"
+		return false, nil, ErrInvalidKey.Error()
+	}
+
+	if vk.ExpiresAt != nil && time.Now().UTC().After(*vk.ExpiresAt) {
+		return false, vk, ErrKeyExpired.Error()
 	}
 
 	if len(vk.AllowedModels) > 0 && model != "" {
@@ -222,18 +402,29 @@ func (m *Manager) Validate(authHeader string, model string) (bool, *config.Virtu
 			}
 		}
 		if !allowed {
-			return false, vk, fmt.Sprintf("API key not permitted to access model '%s'", model)
+			return false, vk, fmt.Sprintf("%s: %q", ErrModelNotAllowed.Error(), model)
 		}
+	}
+
+	// RPM is enforced last so a rejected request never consumes quota.
+	if vk.MaxRPM > 0 && !m.limiter.Allow(vk.ID) {
+		return false, vk, ErrRateLimited.Error()
 	}
 
 	return true, vk, ""
 }
 
+// TrackUsage accumulates token usage against a key.
 func (m *Manager) TrackUsage(keyID string, tokens int) {
+	if keyID == "" {
+		return
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if k, ok := m.byID[keyID]; ok {
 		k.TotalTokensUsed += tokens
+		now := time.Now().UTC()
+		k.LastUsedAt = &now
 	}
 }
 

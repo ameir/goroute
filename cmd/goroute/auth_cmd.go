@@ -291,3 +291,18 @@ func NewAuthDashboardLoginCmd() *cobra.Command {
 	cmd.Flags().StringVar(&passwordFlag, "password", "", "Password (omit to be prompted)")
 	return cmd
 }
+
+// splitCSV splits a comma-separated flag value into trimmed, non-empty parts.
+func splitCSV(s string) []string {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	parts := strings.Split(s, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}

@@ -62,7 +62,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Validate virtual key if keys are registered
-	if s.keyMgr != nil && s.keyMgr.HasKeys() {
+	if s.keyMgr != nil && s.keyMgr.RequiresKey() {
 		ok, _, errMsg := s.keyMgr.ValidateRequest(r, modelStr)
 		if !ok {
 			w.Header().Set("Content-Type", "application/json")
