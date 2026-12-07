@@ -62,8 +62,8 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Validate virtual key if keys are registered
-	if s.keyMgr != nil && s.keyMgr.RequiresKey() {
-		ok, _, errMsg := s.keyMgr.ValidateRequest(r, modelStr)
+	if km := s.keyManager(); km != nil && km.RequiresKey() {
+		ok, _, errMsg := km.ValidateRequest(r, modelStr)
 		if !ok {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)

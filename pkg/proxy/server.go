@@ -32,7 +32,6 @@ import (
 	"github.com/ziuus/goroute/pkg/fast"
 	"github.com/ziuus/goroute/pkg/keys"
 	"github.com/ziuus/goroute/pkg/mcp"
-	"github.com/ziuus/goroute/pkg/quota"
 	"github.com/ziuus/goroute/pkg/mitm"
 	"github.com/ziuus/goroute/pkg/oauth"
 	"github.com/ziuus/goroute/pkg/pool"
@@ -46,40 +45,87 @@ import (
 	"github.com/ziuus/goroute/pkg/providers/openai"
 	"github.com/ziuus/goroute/pkg/providers/opencode"
 	"github.com/ziuus/goroute/pkg/providers/opencodecli"
+	"github.com/ziuus/goroute/pkg/quota"
 	"github.com/ziuus/goroute/pkg/resilience"
 	"github.com/ziuus/goroute/pkg/router"
 	"github.com/ziuus/goroute/pkg/rtk"
 	"github.com/ziuus/goroute/pkg/storage"
-	"github.com/ziuus/goroute/pkg/trace"
 	"github.com/ziuus/goroute/pkg/store"
 	"github.com/ziuus/goroute/pkg/sync"
 	"github.com/ziuus/goroute/pkg/tokens"
+	"github.com/ziuus/goroute/pkg/trace"
 	"github.com/ziuus/goroute/pkg/tunnel"
 	"github.com/ziuus/goroute/pkg/webhooks"
 	"github.com/ziuus/goroute/web"
 )
 
 type Server struct {
-	router          *router.Router
-	limiter         *quota.Limiter
-	cache           *cache.Cache
-	tunnelMgr       *tunnel.Manager
-	tunnelServer    *mitm.TunnelServer
-	keyMgr          *keys.Manager
-	mcpServer       *mcp.Server
-	enableDashboard bool
-	dashboardActive atomic.Bool
+	router             *router.Router
+	limiter            *quota.Limiter
+	cache              *cache.Cache
+	tunnelMgr          *tunnel.Manager
+	tunnelServer       *mitm.TunnelServer
+	keyMgr             atomic.Pointer[keys.Manager]
+	mcpServer          *mcp.Server
+	enableDashboard    bool
+	dashboardActive    atomic.Bool
 	authLoopbackBypass atomic.Bool
-	mux             *chi.Mux
-	cfgPath         string
-	storePath       string
-	startTime       time.Time
+	mux                *chi.Mux
+	cfgPath            atomic.Pointer[string]
+	storePath          atomic.Pointer[string]
+	startTime          time.Time
 }
 
 func (s *Server) SetConfigPaths(cfgPath, storePath string) {
-	s.cfgPath = cfgPath
-	s.storePath = storePath
-	s.keyMgr = keys.NewManager(cfgPath)
+	s.cfgPath.Store(&cfgPath)
+	s.storePath.Store(&storePath)
+	s.keyMgr.Store(keys.NewManager(cfgPath))
+}
+
+// configPath returns the configured config file path, or "" if unset.
+func (s *Server) configPath() string {
+	if p := s.cfgPath.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+// configPathOrDefault returns the configured config path, lazily filling in the
+// default location when unset. The compare-and-swap keeps concurrent callers
+// from racing to write the field.
+func (s *Server) configPathOrDefault() string {
+	if cfgPath := s.configPath(); cfgPath != "" {
+		return cfgPath
+	}
+	home, _ := os.UserHomeDir()
+	def := filepath.Join(home, ".goroute", "config.yaml")
+	s.cfgPath.CompareAndSwap(nil, &def)
+	return s.configPath()
+}
+
+// storePathOrDefault returns the configured vault path, lazily filling in the
+// default location when unset.
+func (s *Server) storePathOrDefault() string {
+	if storePath := s.storePathValue(); storePath != "" {
+		return storePath
+	}
+	home, _ := os.UserHomeDir()
+	def := filepath.Join(home, ".goroute", "vault.json")
+	s.storePath.CompareAndSwap(nil, &def)
+	return s.storePathValue()
+}
+
+// storePathValue returns the configured vault path, or "" if unset.
+func (s *Server) storePathValue() string {
+	if p := s.storePath.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+// keyManager returns the current virtual-key manager, or nil if unset.
+func (s *Server) keyManager() *keys.Manager {
+	return s.keyMgr.Load()
 }
 
 func NewServer(r *router.Router, limiter *quota.Limiter, enableDashboard bool) *Server {
@@ -91,13 +137,13 @@ func NewServer(r *router.Router, limiter *quota.Limiter, enableDashboard bool) *
 		limiter:         limiter,
 		cache:           cache.NewCache(15*time.Minute, 2000),
 		tunnelMgr:       tunnel.NewManager(8128),
-		keyMgr:          keys.NewManager(cfgPath),
 		mcpServer:       mcp.NewServer(resilience.GlobalCooldown),
 		enableDashboard: enableDashboard,
-		cfgPath:         cfgPath,
 		startTime:       time.Now(),
 		mux:             chi.NewRouter(),
 	}
+	s.cfgPath.Store(&cfgPath)
+	s.keyMgr.Store(keys.NewManager(cfgPath))
 	s.dashboardActive.Store(enableDashboard)
 
 	s.mux.Use(trace.Middleware)
@@ -1751,8 +1797,8 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.keyMgr != nil && s.keyMgr.RequiresKey() {
-		ok, _, errMsg := s.keyMgr.ValidateRequest(r, req.Model)
+	if km := s.keyManager(); km != nil && km.RequiresKey() {
+		ok, _, errMsg := km.ValidateRequest(r, req.Model)
 		if !ok {
 			w.WriteHeader(http.StatusUnauthorized)
 			json.NewEncoder(w).Encode(map[string]interface{}{
@@ -1777,6 +1823,21 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
+	}
+
+	// Hide models the caller's virtual key is not allowed to use, so the
+	// listing matches what the key can actually request. This is a read-only
+	// lookup: it must not consume the key's RPM budget.
+	if km := s.keyManager(); km != nil && km.RequiresKey() {
+		if vk := km.KeyForRequest(r); vk != nil && len(vk.AllowedModels) > 0 {
+			filtered := models[:0]
+			for _, m := range models {
+				if km.ModelAllowed(vk, m.ID) {
+					filtered = append(filtered, m)
+				}
+			}
+			models = filtered
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -1820,8 +1881,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	// Validate virtual key if keys are registered
 	var activeKey *config.VirtualKey
-	if s.keyMgr != nil && s.keyMgr.RequiresKey() {
-		ok, vk, errMsg := s.keyMgr.ValidateRequest(r, chatReq.Model)
+	if km := s.keyManager(); km != nil && km.RequiresKey() {
+		ok, vk, errMsg := km.ValidateRequest(r, chatReq.Model)
 		if !ok {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
@@ -2434,7 +2495,7 @@ func (s *Server) handleAddProvider(w http.ResponseWriter, r *http.Request) {
 	}
 
 	home, _ := os.UserHomeDir()
-	cfgPath := s.cfgPath
+	cfgPath := s.configPath()
 	if cfgPath == "" {
 		cfgPath = filepath.Join(home, ".goroute", "config.yaml")
 	}
@@ -2518,12 +2579,12 @@ func (s *Server) handleAddProvider(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	resp := map[string]interface{}{
-		"status":           "ok",
-		"id":               req.ID,
-		"synced_count":     syncedCount,
-		"pruned_count":     len(removed),
-		"combos_modified":  combosModified,
-		"combos_deleted":   combosDeleted,
+		"status":          "ok",
+		"id":              req.ID,
+		"synced_count":    syncedCount,
+		"pruned_count":    len(removed),
+		"combos_modified": combosModified,
+		"combos_deleted":  combosDeleted,
 	}
 	if syncErr != nil {
 		resp["sync_error"] = syncErr.Error()
@@ -2599,7 +2660,7 @@ func (s *Server) handleKiroDevicePoll(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Auto-register newly authenticated connection into ~/.goroute/config.yaml
-	cfgPath := s.cfgPath
+	cfgPath := s.configPath()
 	if cfgPath == "" {
 		home, _ := os.UserHomeDir()
 		cfgPath = filepath.Join(home, ".goroute", "config.yaml")
@@ -2708,7 +2769,7 @@ func (s *Server) handleCodexDevicePoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cfgPath := s.cfgPath
+	cfgPath := s.configPath()
 	if cfgPath == "" {
 		home, _ := os.UserHomeDir()
 		cfgPath = filepath.Join(home, ".goroute", "config.yaml")
@@ -2753,7 +2814,7 @@ func (s *Server) handleCodexDevicePoll(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSyncOmniRoute(w http.ResponseWriter, r *http.Request) {
-	res, err := sync.SyncFromOmniRoute(s.cfgPath)
+	res, err := sync.SyncFromOmniRoute(s.configPath())
 	if err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
@@ -2784,7 +2845,7 @@ func (s *Server) handleImportAntigravity(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	cfgPath := s.cfgPath
+	cfgPath := s.configPath()
 	if cfgPath == "" {
 		home, _ := os.UserHomeDir()
 		cfgPath = filepath.Join(home, ".goroute", "config.yaml")
@@ -2901,7 +2962,7 @@ func (s *Server) handleImportCodex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cfgPath := s.cfgPath
+	cfgPath := s.configPath()
 	if cfgPath == "" {
 		home, _ := os.UserHomeDir()
 		cfgPath = filepath.Join(home, ".goroute", "config.yaml")
@@ -2977,7 +3038,7 @@ func (s *Server) handleImportCopilot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cfgPath := s.cfgPath
+	cfgPath := s.configPath()
 	if cfgPath == "" {
 		home, _ := os.UserHomeDir()
 		cfgPath = filepath.Join(home, ".goroute", "config.yaml")
@@ -3044,7 +3105,7 @@ func (s *Server) handleDeleteProvider(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "provider id required", http.StatusBadRequest)
 		return
 	}
-	cfgPath := s.cfgPath
+	cfgPath := s.configPath()
 	if cfgPath == "" {
 		home, _ := os.UserHomeDir()
 		cfgPath = filepath.Join(home, ".goroute", "config.yaml")
@@ -3121,7 +3182,7 @@ func (s *Server) handleAddAccount(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	cfgPath := s.cfgPath
+	cfgPath := s.configPath()
 	if cfgPath == "" {
 		home, _ := os.UserHomeDir()
 		cfgPath = filepath.Join(home, ".goroute", "config.yaml")
@@ -3259,15 +3320,15 @@ func (s *Server) handleAddAccount(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"status":           "ok",
-		"provider":         id,
-		"account_id":       accID,
-		"pool":             req.Pool,
-		"synced_count":     syncedCount,
-		"pruned_count":     prunedCount,
-		"combos_modified":  combosModified,
-		"combos_deleted":   combosDeleted,
-		"message":          fmt.Sprintf("Account %s added to pool %s successfully", accID, req.Pool),
+		"status":          "ok",
+		"provider":        id,
+		"account_id":      accID,
+		"pool":            req.Pool,
+		"synced_count":    syncedCount,
+		"pruned_count":    prunedCount,
+		"combos_modified": combosModified,
+		"combos_deleted":  combosDeleted,
+		"message":         fmt.Sprintf("Account %s added to pool %s successfully", accID, req.Pool),
 	})
 }
 
@@ -3293,7 +3354,7 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cfgPath := s.cfgPath
+	cfgPath := s.configPath()
 	if cfgPath == "" {
 		home, _ := os.UserHomeDir()
 		cfgPath = filepath.Join(home, ".goroute", "config.yaml")
@@ -3364,7 +3425,7 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "provider id and account id required", http.StatusBadRequest)
 		return
 	}
-	cfgPath := s.cfgPath
+	cfgPath := s.configPath()
 	if cfgPath == "" {
 		home, _ := os.UserHomeDir()
 		cfgPath = filepath.Join(home, ".goroute", "config.yaml")
@@ -3410,7 +3471,7 @@ func (s *Server) handleReorderAccounts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cfgPath := s.cfgPath
+	cfgPath := s.configPath()
 	if cfgPath == "" {
 		home, _ := os.UserHomeDir()
 		cfgPath = filepath.Join(home, ".goroute", "config.yaml")
@@ -3480,7 +3541,7 @@ func (s *Server) handleSetProviderStrategy(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	cfgPath := s.cfgPath
+	cfgPath := s.configPath()
 	if cfgPath == "" {
 		home, _ := os.UserHomeDir()
 		cfgPath = filepath.Join(home, ".goroute", "config.yaml")
@@ -3530,7 +3591,7 @@ func (s *Server) handleToggleAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
 
-	cfgPath := s.cfgPath
+	cfgPath := s.configPath()
 	if cfgPath == "" {
 		home, _ := os.UserHomeDir()
 		cfgPath = filepath.Join(home, ".goroute", "config.yaml")
@@ -3586,7 +3647,7 @@ func (s *Server) handleTestAllAccounts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cfgPath := s.cfgPath
+	cfgPath := s.configPath()
 	if cfgPath == "" {
 		home, _ := os.UserHomeDir()
 		cfgPath = filepath.Join(home, ".goroute", "config.yaml")
@@ -3882,15 +3943,15 @@ func (s *Server) handleSyncModels(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"status":           "ok",
-		"provider":         id,
-		"saved_count":      savedCount,
-		"pruned_count":     len(removed),
-		"removed":          removed,
-		"combos_modified":  combosModified,
-		"combos_deleted":   combosDeleted,
-		"synced_at":        time.Now().UTC().Format(time.RFC3339),
-		"message":          fmt.Sprintf("Synced %d models for %s (%d removed, %d combos modified, %d combos deleted)", savedCount, id, len(removed), combosModified, combosDeleted),
+		"status":          "ok",
+		"provider":        id,
+		"saved_count":     savedCount,
+		"pruned_count":    len(removed),
+		"removed":         removed,
+		"combos_modified": combosModified,
+		"combos_deleted":  combosDeleted,
+		"synced_at":       time.Now().UTC().Format(time.RFC3339),
+		"message":         fmt.Sprintf("Synced %d models for %s (%d removed, %d combos modified, %d combos deleted)", savedCount, id, len(removed), combosModified, combosDeleted),
 	})
 }
 
@@ -4140,7 +4201,7 @@ func (s *Server) handleExposeClaude(w http.ResponseWriter, r *http.Request) {
 		req.Model = "gemini-3.1-pro"
 	}
 	home, _ := os.UserHomeDir()
-	cfgPath := s.cfgPath
+	cfgPath := s.configPath()
 	if cfgPath == "" {
 		cfgPath = filepath.Join(home, ".goroute", "config.yaml")
 	}
@@ -4295,18 +4356,12 @@ func (s *Server) handleResilienceReset(w http.ResponseWriter, r *http.Request) {
 
 // Reload reads the configuration from disk and re-registers all providers and combos dynamically
 func (s *Server) Reload() error {
-	if s.cfgPath == "" {
-		home, _ := os.UserHomeDir()
-		s.cfgPath = filepath.Join(home, ".goroute", "config.yaml")
-	}
-	if s.storePath == "" {
-		home, _ := os.UserHomeDir()
-		s.storePath = filepath.Join(home, ".goroute", "vault.json")
-	}
+	cfgPath := s.configPathOrDefault()
+	storePath := s.storePathOrDefault()
 
-	cfg, err := config.Load(s.cfgPath)
+	cfg, err := config.Load(cfgPath)
 	if err != nil {
-		return fmt.Errorf("failed to reload config from %s: %w", s.cfgPath, err)
+		return fmt.Errorf("failed to reload config from %s: %w", cfgPath, err)
 	}
 
 	// Never force the dashboard OFF on reload: an explicit --dashboard flag or a
@@ -4316,7 +4371,7 @@ func (s *Server) Reload() error {
 		s.dashboardActive.Store(true)
 	}
 
-	st, _ := store.NewStore(s.storePath, "goroute-default-key")
+	st, _ := store.NewStore(storePath, "goroute-default-key")
 
 	// Re-install the proxy resolver so assignments changed since the last
 	// reload take effect on the transports built below.
@@ -4722,11 +4777,7 @@ func (s *Server) handleUsageQuota(w http.ResponseWriter, r *http.Request) {
 	providerFilter := r.URL.Query().Get("provider")
 	connectionIdFilter := r.URL.Query().Get("connectionId")
 
-	if s.cfgPath == "" {
-		home, _ := os.UserHomeDir()
-		s.cfgPath = filepath.Join(home, ".goroute", "config.yaml")
-	}
-	cfg, _ := config.Load(s.cfgPath)
+	cfg, _ := config.Load(s.configPathOrDefault())
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
@@ -5158,7 +5209,7 @@ func (s *Server) handleImportCursor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cfgPath := s.cfgPath
+	cfgPath := s.configPath()
 	if cfgPath == "" {
 		home, _ := os.UserHomeDir()
 		cfgPath = filepath.Join(home, ".goroute", "config.yaml")
@@ -5225,7 +5276,8 @@ func (s *Server) handleImportCursor(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListKeys(w http.ResponseWriter, r *http.Request) {
-	if s.keyMgr == nil {
+	km := s.keyManager()
+	if km == nil {
 		http.Error(w, "Key manager uninitialized", http.StatusInternalServerError)
 		return
 	}
@@ -5233,12 +5285,13 @@ func (s *Server) handleListKeys(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"status": "ok",
-		"keys":   s.keyMgr.ListKeys(),
+		"keys":   km.ListKeys(),
 	})
 }
 
 func (s *Server) handleCreateKey(w http.ResponseWriter, r *http.Request) {
-	if s.keyMgr == nil {
+	km := s.keyManager()
+	if km == nil {
 		http.Error(w, "Key manager uninitialized", http.StatusInternalServerError)
 		return
 	}
@@ -5268,7 +5321,7 @@ func (s *Server) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		opts.ExpiresAt = &exp
 	}
 
-	key, err := s.keyMgr.CreateKeyWithOptions(opts)
+	key, err := km.CreateKeyWithOptions(opts)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -5284,7 +5337,8 @@ func (s *Server) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 // handleUpdateKey patches a key's name, allowlist, rate limit, active state,
 // description, or expiry.
 func (s *Server) handleUpdateKey(w http.ResponseWriter, r *http.Request) {
-	if s.keyMgr == nil {
+	km := s.keyManager()
+	if km == nil {
 		http.Error(w, "Key manager uninitialized", http.StatusInternalServerError)
 		return
 	}
@@ -5315,7 +5369,7 @@ func (s *Server) handleUpdateKey(w http.ResponseWriter, r *http.Request) {
 		expiresAt = &exp
 	}
 
-	key, err := s.keyMgr.UpdateKey(id, req.Name, allowed, req.MaxRPM, req.IsActive, req.Description, expiresAt, req.ClearExpiry)
+	key, err := km.UpdateKey(id, req.Name, allowed, req.MaxRPM, req.IsActive, req.Description, expiresAt, req.ClearExpiry)
 	if err != nil {
 		if errors.Is(err, keys.ErrKeyNotFound) {
 			http.Error(w, err.Error(), http.StatusNotFound)
@@ -5330,12 +5384,13 @@ func (s *Server) handleUpdateKey(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRevokeKey(w http.ResponseWriter, r *http.Request) {
-	if s.keyMgr == nil {
+	km := s.keyManager()
+	if km == nil {
 		http.Error(w, "Key manager uninitialized", http.StatusInternalServerError)
 		return
 	}
 	id := chi.URLParam(r, "id")
-	if err := s.keyMgr.RevokeKey(id); err != nil {
+	if err := km.RevokeKey(id); err != nil {
 		// A missing key is a client error, not a server fault: the UI needs a
 		// 404 to tell "already gone" apart from "the revoke actually failed".
 		if errors.Is(err, keys.ErrKeyNotFound) {
@@ -5900,7 +5955,7 @@ func maskAPIKey(k string) string {
 
 func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 	home, _ := os.UserHomeDir()
-	cfgPath := s.cfgPath
+	cfgPath := s.configPath()
 	if cfgPath == "" {
 		cfgPath = filepath.Join(home, ".goroute", "config.yaml")
 	}
@@ -6033,7 +6088,7 @@ func (s *Server) handleListCombos(w http.ResponseWriter, r *http.Request) {
 	}
 
 	home, _ := os.UserHomeDir()
-	cfgPath := s.cfgPath
+	cfgPath := s.configPath()
 	if cfgPath == "" {
 		cfgPath = filepath.Join(home, ".goroute", "config.yaml")
 	}
@@ -6083,7 +6138,7 @@ func (s *Server) handleSaveCombo(w http.ResponseWriter, r *http.Request) {
 
 	// 2. Also persist to config.yaml as backup
 	home, _ := os.UserHomeDir()
-	cfgPath := s.cfgPath
+	cfgPath := s.configPath()
 	if cfgPath == "" {
 		cfgPath = filepath.Join(home, ".goroute", "config.yaml")
 	}
@@ -6126,7 +6181,7 @@ func (s *Server) handleDeleteCombo(w http.ResponseWriter, r *http.Request) {
 
 	// 2. Also update config.yaml
 	home, _ := os.UserHomeDir()
-	cfgPath := s.cfgPath
+	cfgPath := s.configPath()
 	if cfgPath == "" {
 		cfgPath = filepath.Join(home, ".goroute", "config.yaml")
 	}
@@ -6347,7 +6402,7 @@ func (s *Server) handlePostCliProxyImport(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	cfgPath := s.cfgPath
+	cfgPath := s.configPath()
 	if cfgPath == "" {
 		home, _ := os.UserHomeDir()
 		cfgPath = filepath.Join(home, ".goroute", "config.yaml")

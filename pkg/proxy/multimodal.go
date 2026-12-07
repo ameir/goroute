@@ -20,8 +20,8 @@ func (s *Server) proxyUniversal(w http.ResponseWriter, r *http.Request, defaultP
 	}
 
 	// 1. Virtual Key authentication
-	if s.keyMgr != nil && s.keyMgr.RequiresKey() {
-		ok, _, errMsg := s.keyMgr.Validate(r.Header.Get("Authorization"), "")
+	if km := s.keyManager(); km != nil && km.RequiresKey() {
+		ok, _, errMsg := km.Validate(r.Header.Get("Authorization"), "")
 		if !ok {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
@@ -31,7 +31,7 @@ func (s *Server) proxyUniversal(w http.ResponseWriter, r *http.Request, defaultP
 	}
 
 	// 2. Select target provider
-	cfg, _ := config.Load(s.cfgPath)
+	cfg, _ := config.Load(s.configPath())
 	if cfg == nil {
 		cfg = &config.Config{}
 	}

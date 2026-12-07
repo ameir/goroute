@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/spf13/cobra"
 	"github.com/ziuus/goroute/pkg/auth"
 	"github.com/ziuus/goroute/pkg/catalog"
 	"github.com/ziuus/goroute/pkg/config"
@@ -31,7 +32,6 @@ import (
 	"github.com/ziuus/goroute/pkg/router"
 	"github.com/ziuus/goroute/pkg/store"
 	"github.com/ziuus/goroute/pkg/sync"
-	"github.com/spf13/cobra"
 )
 
 func init() {
@@ -265,6 +265,13 @@ func NewServeCmd() *cobra.Command {
 
 			srv := proxy.NewServer(r, limiter, dashboardActive)
 			srv.SetConfigPaths(cfgPath, defaultStore)
+
+			// Opt-in: let unauthenticated loopback callers (local CLI tools)
+			// reach the management API once dashboard login is enabled.
+			// Off by default; GOROUTE_AUTH_LOOPBACK_BYPASS=1 turns it on.
+			if v := os.Getenv("GOROUTE_AUTH_LOOPBACK_BYPASS"); v == "1" || v == "true" {
+				srv.SetAuthLoopbackBypass(true)
+			}
 
 			// First-run credential bootstrap: create the default account and
 			// write the password where the operator can read it. No-op once an

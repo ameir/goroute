@@ -14,6 +14,7 @@ import (
 
 	"github.com/ziuus/goroute/pkg/config"
 	"github.com/ziuus/goroute/pkg/quota"
+	"github.com/ziuus/goroute/pkg/storage"
 )
 
 // KeyPrefix is the visible prefix of every minted virtual key.
@@ -79,6 +80,13 @@ func (m *Manager) Reload() error {
 	m.byID = make(map[string]*config.VirtualKey)
 	for i := range cfg.Keys {
 		k := &cfg.Keys[i]
+		// Restore the usage total persisted by TrackUsage so it survives a
+		// restart instead of resetting to whatever config.yaml last held.
+		if db := storage.GetDB(); db != nil {
+			if stored, err := db.GetVirtualKeyUsage(k.ID); err == nil && stored > k.TotalTokensUsed {
+				k.TotalTokensUsed = stored
+			}
+		}
 		m.keys[k.Key] = k
 		m.byID[k.ID] = k
 		if k.MaxRPM > 0 {
@@ -394,14 +402,7 @@ func (m *Manager) Validate(authHeader string, model string) (bool, *config.Virtu
 	}
 
 	if len(vk.AllowedModels) > 0 && model != "" {
-		allowed := false
-		for _, pattern := range vk.AllowedModels {
-			if pattern == "*" || pattern == model || matchGlob(pattern, model) {
-				allowed = true
-				break
-			}
-		}
-		if !allowed {
+		if !m.ModelAllowed(vk, model) {
 			return false, vk, fmt.Sprintf("%s: %q", ErrModelNotAllowed.Error(), model)
 		}
 	}
@@ -414,21 +415,60 @@ func (m *Manager) Validate(authHeader string, model string) (bool, *config.Virtu
 	return true, vk, ""
 }
 
-// TrackUsage accumulates token usage against a key.
+// TrackUsage accumulates token usage against a key and persists the running
+// total to SQLite (when a database is available) so it survives a restart.
 func (m *Manager) TrackUsage(keyID string, tokens int) {
 	if keyID == "" {
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if k, ok := m.byID[keyID]; ok {
-		k.TotalTokensUsed += tokens
-		now := time.Now().UTC()
-		k.LastUsedAt = &now
+	k, ok := m.byID[keyID]
+	if !ok {
+		return
+	}
+	k.TotalTokensUsed += tokens
+	now := time.Now().UTC()
+	k.LastUsedAt = &now
+
+	// Persist under the same lock as the in-memory update: a read-modify-write
+	// from two concurrent requests could otherwise lose an increment. Errors
+	// are dropped so usage accounting never breaks an inference response.
+	if db := storage.GetDB(); db != nil {
+		if prev, err := db.GetVirtualKeyUsage(keyID); err == nil {
+			_ = db.SetVirtualKeyUsage(keyID, prev+tokens)
+		}
 	}
 }
 
 func matchGlob(pattern, val string) bool {
 	matched, _ := filepath.Match(pattern, val)
 	return matched
+}
+
+// ModelAllowed reports whether a key's allowlist permits a model. An empty
+// allowlist (or nil key) permits everything. Matching is exact, glob, or "*".
+func (m *Manager) ModelAllowed(vk *config.VirtualKey, model string) bool {
+	if vk == nil || len(vk.AllowedModels) == 0 {
+		return true
+	}
+	for _, pattern := range vk.AllowedModels {
+		if pattern == "*" || pattern == model || matchGlob(pattern, model) {
+			return true
+		}
+	}
+	return false
+}
+
+// KeyForRequest returns the virtual key presented on a request without
+// enforcing anything (no expiry, allowlist, or RPM side effects). It exists for
+// read-only decisions such as filtering a model listing.
+func (m *Manager) KeyForRequest(r *http.Request) *config.VirtualKey {
+	token := ExtractToken(r)
+	if token == "" {
+		return nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.keys[token]
 }

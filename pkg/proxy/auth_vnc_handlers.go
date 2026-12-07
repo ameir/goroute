@@ -51,6 +51,48 @@ func (s *Server) registerAuthAndVncRoutes() {
 	s.mux.Delete("/api/vnc-session/{connectionId}/{sessionId}", s.handleVncStop)
 }
 
+// loginLimiter throttles failed password attempts per client address so a
+// remote attacker cannot grind bcrypt-hashed passwords indefinitely.
+var loginLimiter = struct {
+	sync.Mutex
+	fails map[string][]time.Time
+}{fails: make(map[string][]time.Time)}
+
+const (
+	loginWindow   = time.Minute
+	loginMaxFails = 10
+)
+
+// loginAllowed reports whether addr may attempt a login now.
+func loginAllowed(addr string) bool {
+	loginLimiter.Lock()
+	defer loginLimiter.Unlock()
+	now := time.Now()
+	cutoff := now.Add(-loginWindow)
+	recent := loginLimiter.fails[addr][:0]
+	for _, t := range loginLimiter.fails[addr] {
+		if t.After(cutoff) {
+			recent = append(recent, t)
+		}
+	}
+	loginLimiter.fails[addr] = recent
+	return len(recent) < loginMaxFails
+}
+
+// recordLoginFailure notes a failed attempt for addr.
+func recordLoginFailure(addr string) {
+	loginLimiter.Lock()
+	defer loginLimiter.Unlock()
+	loginLimiter.fails[addr] = append(loginLimiter.fails[addr], time.Now())
+}
+
+// clearLoginFailures resets the counter after a successful login.
+func clearLoginFailures(addr string) {
+	loginLimiter.Lock()
+	defer loginLimiter.Unlock()
+	delete(loginLimiter.fails, addr)
+}
+
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Username string `json:"username"`
@@ -61,9 +103,16 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	addr := r.RemoteAddr
+	if !loginAllowed(addr) {
+		writeAuthError(w, http.StatusTooManyRequests, "too many failed login attempts; try again later")
+		return
+	}
+
 	store := auth.GetStore()
 	username, err := store.Authenticate(body.Username, body.Password)
 	if err != nil {
+		recordLoginFailure(addr)
 		switch {
 		case errors.Is(err, auth.ErrNoUsers):
 			writeAuthError(w, http.StatusConflict, "no accounts configured; set a password with 'goroute auth passwd'")
@@ -74,6 +123,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	clearLoginFailures(addr)
 
 	sess, err := store.CreateSession(username)
 	if err != nil {
