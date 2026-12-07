@@ -70,24 +70,6 @@ func (s *cascadeState) meta() *RouteMeta {
 	return &RouteMeta{ProviderID: s.providerID, Model: s.model, ElapsedMs: s.elapsedMs}
 }
 
-// requestBudgetMs is the total end-to-end budget for one request's cascade.
-// Configurable via GOROUTE_REQUEST_TIMEOUT_MS.
-func requestBudgetMs() int64 {
-	if v := os.Getenv("GOROUTE_REQUEST_TIMEOUT_MS"); v != "" {
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
-			return n
-		}
-	}
-	// Default budget is 30s, but never less than 2x the per-attempt timeout so
-	// raising GOROUTE_SLOW_RESPONSE_MS (e.g. to 30s for opencode-cli) isn't
-	// undercut by the global cap.
-	budget := int64(30000)
-	if min := slowResponseMs() * 2; min > budget {
-		budget = min
-	}
-	return budget
-}
-
 func newCascadeState() *cascadeState {
 	return &cascadeState{exhaustedProviders: make(map[string]bool), start: time.Now()}
 }
@@ -396,7 +378,7 @@ func (r *Router) ResolveTarget(model string) (Target, bool) {
 
 	// 4. Default model alias seed fallback (OmniRoute parity)
 	defaultAliases := map[string]Target{
-		"gemini-3.1-pro":               {ProviderID: "antigravity", Model: "gemini-pro-agent"},
+		"gemini-3.1-pro":                {ProviderID: "antigravity", Model: "gemini-pro-agent"},
 		"gemini-3.1-flash-lite-preview": {ProviderID: "antigravity", Model: "gemini-3.1-flash-lite"},
 		"claude-sonnet-4-6":             {ProviderID: "antigravity", Model: "claude-sonnet-4-6"},
 		"claude-opus-4-6":               {ProviderID: "antigravity", Model: "claude-opus-4-6"},
@@ -916,9 +898,8 @@ func (r *Router) executeComboRecursive(ctx context.Context, combo *Combo, req *p
 				break
 			}
 
-			cb.RecordSuccess()
-
-			// If success (2xx or 3xx), record latency telemetry and return immediately
+			// If success (2xx or 3xx), check the slow-response threshold before
+			// recording success so the circuit breaker sees exactly one outcome.
 			if statusCode >= 200 && statusCode < 400 {
 				if elapsedMs > slowResponseMs() {
 					log.Printf("[GoRoute] Slow response: %s/%s took %dms (>%dms), counting as failure", target.ProviderID, target.Model, elapsedMs, slowResponseMs())
@@ -927,8 +908,9 @@ func (r *Router) executeComboRecursive(ctx context.Context, combo *Combo, req *p
 					lastErr = fmt.Errorf("slow response: %s/%s took %dms", target.ProviderID, target.Model, elapsedMs)
 					lastStatus = statusCode
 					body.Close()
-					break
+					continue
 				}
+				cb.RecordSuccess()
 				r.RecordTargetLatency(target.ProviderID, target.Model, elapsedMs)
 				state.providerID, state.model, state.elapsedMs = target.ProviderID, target.Model, elapsedMs
 				return body, isStream, statusCode, nil
@@ -1137,11 +1119,11 @@ func (r *Router) executeDirect(ctx context.Context, req *providers.ChatRequest, 
 				return nil, false, 499, ctx.Err()
 			}
 			if err == nil && statusCode >= 200 && statusCode < 400 {
-				if time.Since(start).Milliseconds() > slowResponseMs() {
-					log.Printf("[GoRoute] Slow response: %s/%s took %dms (>%dms), counting as failure", p.ID(), req.Model, time.Since(start).Milliseconds(), slowResponseMs())
+				if elapsed := time.Since(start).Milliseconds(); elapsed > slowResponseMs() {
+					log.Printf("[GoRoute] Slow response: %s/%s took %dms (>%dms), counting as failure", p.ID(), req.Model, elapsed, slowResponseMs())
 					cb.RecordFailure()
 					resilience.GlobalCooldown.MarkCooldown(p.ID(), req.Model, 0, "slow response", time.Duration(slowResponseMs())*time.Millisecond)
-					lastErr = fmt.Errorf("slow response: %s/%s", p.ID(), req.Model)
+					lastErr = fmt.Errorf("slow response: %s/%s took %dms", p.ID(), req.Model, elapsed)
 					lastStatus = statusCode
 					body.Close()
 					break
