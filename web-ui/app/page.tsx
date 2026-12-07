@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import LoginScreen from './LoginScreen';
 import ProxySettingsPanel from './ProxySettingsPanel';
+import ConfigTransferPanel from './ConfigTransferPanel';
 import ApiKeysPanel from './ApiKeysPanel';
 import {
   Activity,
@@ -4144,6 +4145,12 @@ wire_api = "responses"`;
               providers={providers.map(p => p.id)}
               apiFetch={apiFetch}
               showToast={showToast}
+            />
+
+            <ConfigTransferPanel
+              apiFetch={apiFetch}
+              showToast={showToast}
+              onImported={fetchAllData}
             />
 
             <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">

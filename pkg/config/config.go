@@ -42,15 +42,15 @@ type AccountConfig struct {
 }
 
 type ProviderConfig struct {
-	ID           string            `yaml:"id"`
-	Type         string            `yaml:"type"` // "openai", "antigravity", "kiro"
-	BaseURL      string            `yaml:"base_url,omitempty"`
-	APIKey       string            `yaml:"api_key,omitempty"`
-	RefreshToken string            `yaml:"refresh_token,omitempty"`
-	ProfileARN   string            `yaml:"profile_arn,omitempty"`
-	Strategy     string            `yaml:"strategy,omitempty"` // "priority", "round_robin", "balanced"
-	Headers      map[string]string `yaml:"headers,omitempty"`
-	Accounts     []AccountConfig   `yaml:"accounts,omitempty"`
+	ID           string            `yaml:"id" json:"id"`
+	Type         string            `yaml:"type" json:"type"` // "openai", "antigravity", "kiro"
+	BaseURL      string            `yaml:"base_url,omitempty" json:"base_url,omitempty"`
+	APIKey       string            `yaml:"api_key,omitempty" json:"api_key,omitempty"`
+	RefreshToken string            `yaml:"refresh_token,omitempty" json:"refresh_token,omitempty"`
+	ProfileARN   string            `yaml:"profile_arn,omitempty" json:"profile_arn,omitempty"`
+	Strategy     string            `yaml:"strategy,omitempty" json:"strategy,omitempty"` // "priority", "round_robin", "balanced"
+	Headers      map[string]string `yaml:"headers,omitempty" json:"headers,omitempty"`
+	Accounts     []AccountConfig   `yaml:"accounts,omitempty" json:"accounts,omitempty"`
 }
 
 type ComboTarget struct {
