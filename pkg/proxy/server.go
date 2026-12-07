@@ -5251,6 +5251,12 @@ func (s *Server) handleRevokeKey(w http.ResponseWriter, r *http.Request) {
 	}
 	id := chi.URLParam(r, "id")
 	if err := s.keyMgr.RevokeKey(id); err != nil {
+		// A missing key is a client error, not a server fault: the UI needs a
+		// 404 to tell "already gone" apart from "the revoke actually failed".
+		if errors.Is(err, keys.ErrKeyNotFound) {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}

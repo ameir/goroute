@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import LoginScreen from './LoginScreen';
 import ProxySettingsPanel from './ProxySettingsPanel';
+import ApiKeysPanel from './ApiKeysPanel';
 import {
   Activity,
   Globe,
@@ -154,7 +155,7 @@ export default function GoRouteDashboard() {
   const [currentUser, setCurrentUser] = useState<string | null>(null);
   const csrfTokenRef = useRef<string>('');
 
-  const [activeTab, setActiveTab] = useState<'overview' | 'providers' | 'connect-wizard' | 'combos' | 'catalog' | 'quota' | 'traffic' | 'fleet' | 'settings' | 'playground'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'providers' | 'connect-wizard' | 'combos' | 'catalog' | 'quota' | 'traffic' | 'fleet' | 'settings' | 'apikeys' | 'playground'>('overview');
   
   // Data state
   const [topology, setTopology] = useState<any>(null);
@@ -1861,6 +1862,20 @@ wire_api = "responses"`;
                   {!sidebarCollapsed && (
                     <span className="font-mono text-[10px] text-slate-400">{catalog.length}</span>
                   )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => { setSelectedProviderStudio(null); setActiveTab('apikeys'); }}
+                  className={`flex w-full items-center gap-2.5 rounded-lg p-2 text-xs font-semibold transition ${
+                    activeTab === 'apikeys'
+                      ? 'bg-rose-50 text-rose-600 dark:bg-rose-950/30 dark:text-rose-400'
+                      : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800/60 dark:hover:text-white'
+                  } ${sidebarCollapsed ? 'justify-center' : ''}`}
+                  title="API Keys"
+                >
+                  <KeyRound className="h-4 w-4 shrink-0 text-slate-400" />
+                  {!sidebarCollapsed && <span>API Keys</span>}
                 </button>
 
                 <button
@@ -4112,6 +4127,10 @@ wire_api = "responses"`;
         )}
 
         {/* TAB: SETTINGS & RESILIENCY HUB */}
+        {activeTab === 'apikeys' && (
+          <ApiKeysPanel apiFetch={apiFetch} showToast={showToast} />
+        )}
+
         {activeTab === 'settings' && (
           <div className="space-y-6">
             <div className="flex items-center justify-between">
