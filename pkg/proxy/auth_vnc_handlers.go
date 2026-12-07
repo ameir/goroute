@@ -1,15 +1,16 @@
 package proxy
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+
+	"github.com/ziuus/goroute/pkg/auth"
 )
 
 type VncSession struct {
@@ -32,9 +33,12 @@ var globalVncMgr = &VncManager{
 }
 
 func (s *Server) registerAuthAndVncRoutes() {
-	// Auth login/logout
+	// Auth login/logout (username + password, bcrypt-backed)
 	s.mux.Post("/api/auth/login", s.handleAuthLogin)
 	s.mux.Post("/api/auth/logout", s.handleAuthLogout)
+	s.mux.Get("/api/auth/session", s.handleAuthSession)
+	s.mux.Post("/api/auth/password", s.handleAuthSetPassword)
+	s.mux.Delete("/api/auth/users/{username}", s.handleAuthDeleteUser)
 	s.mux.Get("/api/auth/oidc/login", s.handleAuthOidcLogin)
 	s.mux.Get("/api/auth/oidc/callback", s.handleAuthOidcCallback)
 
@@ -49,37 +53,68 @@ func (s *Server) registerAuthAndVncRoutes() {
 
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	var body struct {
+		Username string `json:"username"`
 		Password string `json:"password"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeAuthError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
 
-	// Mint random session token
-	tokenBytes := make([]byte, 32)
-	rand.Read(tokenBytes)
-	sessionToken := hex.EncodeToString(tokenBytes)
+	store := auth.GetStore()
+	username, err := store.Authenticate(body.Username, body.Password)
+	if err != nil {
+		switch {
+		case errors.Is(err, auth.ErrNoUsers):
+			writeAuthError(w, http.StatusConflict, "no accounts configured; set a password with 'goroute auth passwd'")
+		case errors.Is(err, auth.ErrInvalidCredentials):
+			writeAuthError(w, http.StatusUnauthorized, "invalid username or password")
+		default:
+			writeAuthError(w, http.StatusInternalServerError, "login failed")
+		}
+		return
+	}
+
+	sess, err := store.CreateSession(username)
+	if err != nil {
+		writeAuthError(w, http.StatusInternalServerError, "could not create session")
+		return
+	}
 
 	http.SetCookie(w, &http.Cookie{
-		Name:     "auth_token",
-		Value:    sessionToken,
+		Name:     SessionCookieName,
+		Value:    sess.Token,
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		MaxAge:   30 * 24 * 3600, // 30 days
+		MaxAge:   int(auth.SessionTTL.Seconds()),
 	})
+	persistSessionToken(sess.Token)
 
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"success": true,
-		"token":   sessionToken,
+		"success":   true,
+		"username":  sess.Username,
+		"token":     sess.Token,
+		"csrfToken": sess.CSRFToken,
+		"expiresAt": sess.ExpiresAt.Format(time.RFC3339),
 	})
 }
 
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	store := auth.GetStore()
+	if token, _ := presentedToken(r); token != "" {
+		_ = store.RevokeSession(token)
+	}
+	clearPersistedSessionToken()
+
 	http.SetCookie(w, &http.Cookie{
-		Name:     "auth_token",
+		Name:     SessionCookieName,
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
 		MaxAge:   -1,
 	})
 
@@ -87,6 +122,102 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"success": true,
 	})
+}
+
+// handleAuthSession reports the caller's login state without requiring one.
+func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
+	store := auth.GetStore()
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+
+	if !store.HasUsers() {
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"authenticated":  true,
+			"loginRequired":  false,
+			"reason":         "no accounts configured",
+			"loopbackBypass": s.loopbackBypassEnabled(),
+		})
+		return
+	}
+
+	token, _ := presentedToken(r)
+	sess, err := store.ValidateSession(token)
+	if err != nil {
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"authenticated":  false,
+			"loginRequired":  true,
+			"loopbackBypass": s.loopbackBypassEnabled(),
+		})
+		return
+	}
+
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"authenticated":  true,
+		"loginRequired":  true,
+		"username":       sess.Username,
+		"csrfToken":      sess.CSRFToken,
+		"expiresAt":      sess.ExpiresAt.Format(time.RFC3339),
+		"loopbackBypass": s.loopbackBypassEnabled(),
+	})
+}
+
+// handleAuthSetPassword creates or rotates an account password. When accounts
+// already exist the caller must be logged in; when none exist this is the
+// bootstrap path and is allowed from loopback only.
+func (s *Server) handleAuthSetPassword(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeAuthError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	store := auth.GetStore()
+	if !store.HasUsers() && !isLoopbackRequest(r) {
+		writeAuthError(w, http.StatusForbidden, "first account must be created from the local machine")
+		return
+	}
+
+	if err := store.SetPassword(body.Username, body.Password); err != nil {
+		if errors.Is(err, auth.ErrWeakPassword) {
+			writeAuthError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeAuthError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"success":  true,
+		"username": strings.TrimSpace(body.Username),
+	})
+}
+
+// handleAuthDeleteUser removes an account. The last remaining account cannot
+// be deleted, since that would silently disable login enforcement.
+func (s *Server) handleAuthDeleteUser(w http.ResponseWriter, r *http.Request) {
+	username := chi.URLParam(r, "username")
+	if username == "" {
+		writeAuthError(w, http.StatusBadRequest, "username is required")
+		return
+	}
+
+	store := auth.GetStore()
+	if len(store.ListUsernames()) <= 1 {
+		writeAuthError(w, http.StatusConflict, "cannot delete the last account")
+		return
+	}
+
+	if err := store.DeleteUser(username); err != nil {
+		writeAuthError(w, http.StatusNotFound, err.Error())
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{"success": true})
 }
 
 func (s *Server) handleAuthOidcLogin(w http.ResponseWriter, r *http.Request) {

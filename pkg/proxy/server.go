@@ -68,6 +68,7 @@ type Server struct {
 	mcpServer       *mcp.Server
 	enableDashboard bool
 	dashboardActive atomic.Bool
+	authLoopbackBypass atomic.Bool
 	mux             *chi.Mux
 	cfgPath         string
 	storePath       string
@@ -115,6 +116,10 @@ func (s *Server) setupRoutes() {
 	s.mux.Use(middleware.RequestID)
 	s.mux.Use(middleware.RealIP)
 	s.mux.Use(middleware.Recoverer)
+
+	// Dashboard login gate. A no-op until at least one account exists, so
+	// existing local installs keep working without configuration.
+	s.mux.Use(s.authMiddleware)
 
 	// Enable CORS for web apps & IDE extensions
 	s.mux.Use(func(next http.Handler) http.Handler {

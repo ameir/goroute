@@ -488,7 +488,7 @@ func NewKeysCmd() *cobra.Command {
 		Use:   "list",
 		Short: "List all active virtual keys",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			resp, err := http.Get("http://127.0.0.1:8128/api/keys")
+			resp, err := gatewayGet("http://127.0.0.1:8128/api/keys")
 			if err != nil {
 				return fmt.Errorf("gateway not running: %w", err)
 			}
@@ -548,7 +548,7 @@ func NewKeysCmd() *cobra.Command {
 				"models":     models,
 			}
 			b, _ := json.Marshal(payload)
-			resp, err := http.Post("http://127.0.0.1:8128/api/keys", "application/json", bytes.NewReader(b))
+			resp, err := gatewayPostJSON("http://127.0.0.1:8128/api/keys", b)
 			if err != nil {
 				return err
 			}
@@ -580,6 +580,7 @@ func NewKeysCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			keyID := args[0]
 			req, _ := http.NewRequest("DELETE", "http://127.0.0.1:8128/api/keys/"+keyID, nil)
+			attachDashboardSession(req)
 			resp, err := http.DefaultClient.Do(req)
 			if err != nil {
 				return err

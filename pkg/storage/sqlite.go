@@ -813,6 +813,42 @@ func (s *DBStore) GetKeyValue(namespace, key string) (string, error) {
 	return val, nil
 }
 
+// DeleteKeyValue removes an entry from the key_value table. Missing keys are
+// not an error so callers can treat deletion as idempotent.
+func (s *DBStore) DeleteKeyValue(namespace, key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return fmt.Errorf("database not initialized")
+	}
+	_, err := s.db.Exec(`DELETE FROM key_value WHERE namespace = ? AND key = ?`, namespace, key)
+	return err
+}
+
+// ListKeyValueKeys returns every key stored under a namespace.
+func (s *DBStore) ListKeyValueKeys(namespace string) ([]string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	rows, err := s.db.Query(`SELECT key FROM key_value WHERE namespace = ?`, namespace)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var keys []string
+	for rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	return keys, rows.Err()
+}
+
 // SetVirtualKeyUsage records accumulated token usage for a virtual key.
 func (s *DBStore) SetVirtualKeyUsage(keyID string, tokens int) error {
 	return s.SetKeyValue("virtual_keys", keyID, fmt.Sprintf("%d", tokens))

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ziuus/goroute/pkg/auth"
 	"github.com/ziuus/goroute/pkg/quota"
 	"github.com/ziuus/goroute/pkg/router"
 	"github.com/ziuus/goroute/pkg/storage"
@@ -148,24 +149,50 @@ func TestExtendedOmniRouteParitySubsystems(t *testing.T) {
 
 	// 5. Auth Login & Logout
 	t.Run("Auth Lifecycle", func(t *testing.T) {
-		body := `{"password":"admin"}`
-		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(body))
+		// Login now requires a real account. Create one directly in the auth
+		// store, then exercise the HTTP surface against it.
+		store := auth.GetStore()
+		for _, name := range store.ListUsernames() {
+			_ = store.DeleteUser(name)
+		}
+		const testPassword = "parity-test-password"
+		if err := store.SetPassword("admin", testPassword); err != nil {
+			t.Fatalf("seed account: %v", err)
+		}
+		t.Cleanup(func() {
+			for _, name := range store.ListUsernames() {
+				_ = store.DeleteUser(name)
+			}
+		})
+
+		// A wrong password must be rejected.
+		badBody := `{"username":"admin","password":"not-the-password"}`
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(badBody))
 		req.Header.Set("Content-Type", "application/json")
 		rr := httptest.NewRecorder()
 		handler.ServeHTTP(rr, req)
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for bad password, got %d", rr.Code)
+		}
+
+		body := `{"username":"admin","password":"` + testPassword + `"}`
+		req = httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rr = httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
 		if rr.Code != http.StatusOK {
-			t.Fatalf("expected 200 for login, got %d", rr.Code)
+			t.Fatalf("expected 200 for login, got %d: %s", rr.Code, rr.Body.String())
 		}
 
 		cookie := rr.Result().Cookies()
 		foundToken := false
 		for _, c := range cookie {
-			if c.Name == "auth_token" && c.Value != "" {
+			if c.Name == SessionCookieName && c.Value != "" {
 				foundToken = true
 			}
 		}
 		if !foundToken {
-			t.Fatalf("expected auth_token cookie to be set")
+			t.Fatalf("expected %s cookie to be set", SessionCookieName)
 		}
 
 		// Logout

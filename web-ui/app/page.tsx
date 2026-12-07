@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useMemo, useRef } from 'react';
+import LoginScreen from './LoginScreen';
 import {
   Activity,
   Globe,
@@ -10,6 +11,7 @@ import {
   XCircle,
   HelpCircle,
   Lock,
+  LogOut,
   ArrowLeft,
   Layers,
   Cloud,
@@ -143,6 +145,14 @@ const PROVIDER_TEMPLATES = [
 
 export default function GoRouteDashboard() {
   const [darkMode, setDarkMode] = useState(false);
+
+  // Auth gate state. `authChecked` stays false until /api/auth/session has
+  // answered, so the dashboard never flashes before the login screen.
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [currentUser, setCurrentUser] = useState<string | null>(null);
+  const csrfTokenRef = useRef<string>('');
+
   const [activeTab, setActiveTab] = useState<'overview' | 'providers' | 'connect-wizard' | 'combos' | 'catalog' | 'quota' | 'traffic' | 'fleet' | 'settings' | 'playground'>('overview');
   
   // Data state
@@ -234,6 +244,59 @@ export default function GoRouteDashboard() {
     } catch {}
   }, []);
 
+  // Resolve the login state once on mount. When the gateway has no accounts
+  // configured it reports loginRequired:false and the dashboard loads directly.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch('/api/auth/session');
+        const data = await res.json().catch(() => ({}));
+        if (cancelled) return;
+        if (data?.loginRequired && !data?.authenticated) {
+          setAuthRequired(true);
+        } else {
+          setCurrentUser(data?.username || null);
+          csrfTokenRef.current = data?.csrfToken || '';
+          setAuthRequired(false);
+        }
+      } catch {
+        // Gateway unreachable: let the dashboard render its own error states.
+      } finally {
+        if (!cancelled) setAuthChecked(true);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, []);
+
+  /**
+   * Wrapper around fetch that attaches the CSRF token on mutating requests.
+   * The session itself rides in an HttpOnly cookie the browser sends itself.
+   */
+  const apiFetch = (input: string, init: RequestInit = {}) => {
+    const method = (init.method || 'GET').toUpperCase();
+    const headers = new Headers(init.headers || {});
+    if (method !== 'GET' && method !== 'HEAD' && csrfTokenRef.current) {
+      headers.set('X-CSRF-Token', csrfTokenRef.current);
+    }
+    return fetch(input, { ...init, headers, credentials: 'same-origin' });
+  };
+
+  const handleLoginSuccess = (session: { username: string; csrfToken: string }) => {
+    csrfTokenRef.current = session.csrfToken;
+    setCurrentUser(session.username);
+    setAuthRequired(false);
+  };
+
+  const handleLogout = async () => {
+    try {
+      await apiFetch('/api/auth/logout', { method: 'POST' });
+    } catch {}
+    csrfTokenRef.current = '';
+    setCurrentUser(null);
+    setAuthRequired(true);
+  };
+
   const toggleSidebarCollapse = () => {
     setSidebarCollapsed(prev => {
       const next = !prev;
@@ -245,7 +308,7 @@ export default function GoRouteDashboard() {
   const handleSystemRestart = async () => {
     setIsRestarting(true);
     try {
-      await fetch('/api/restart', { method: 'POST' });
+      await apiFetch('/api/restart', { method: 'POST' });
       showToast('GoRoute restart initiated. Reloading...');
       setTimeout(() => window.location.reload(), 2500);
     } catch {
@@ -257,7 +320,7 @@ export default function GoRouteDashboard() {
   const handleSystemShutdown = async () => {
     setIsShuttingDown(true);
     try {
-      await fetch('/api/shutdown', { method: 'POST' });
+      await apiFetch('/api/shutdown', { method: 'POST' });
       showToast('GoRoute daemon shutdown complete');
     } catch {
       showToast('GoRoute daemon terminated');
@@ -409,7 +472,7 @@ export default function GoRouteDashboard() {
   const handleSaveRawConfig = async (agentId: string) => {
     setInspectConfigSaving(true);
     try {
-      const res = await fetch(`/api/cli-agents/${agentId}/config`, {
+      const res = await apiFetch(`/api/cli-agents/${agentId}/config`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ content: inspectConfigContent }),
@@ -435,7 +498,7 @@ export default function GoRouteDashboard() {
     }
     setInspectDisconnecting(true);
     try {
-      const res = await fetch(`/api/cli-agents/${agentId}/disconnect`, {
+      const res = await apiFetch(`/api/cli-agents/${agentId}/disconnect`, {
         method: 'POST',
       });
       const data = await res.json();
@@ -459,7 +522,7 @@ export default function GoRouteDashboard() {
   const handleRestoreAgentBackup = async (agentId: string, backupId: string) => {
     setInspectRestoring(true);
     try {
-      const res = await fetch(`/api/cli-agents/${agentId}/restore/${backupId}`, {
+      const res = await apiFetch(`/api/cli-agents/${agentId}/restore/${backupId}`, {
         method: 'POST',
       });
       const data = await res.json();
@@ -494,7 +557,7 @@ export default function GoRouteDashboard() {
     if (!editingAccount) return;
     setEditAccountSaving(true);
     try {
-      const res = await fetch(`/api/providers/${editingAccount.providerId}/accounts/${editingAccount.account.id}`, {
+      const res = await apiFetch(`/api/providers/${editingAccount.providerId}/accounts/${editingAccount.account.id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -650,7 +713,7 @@ wire_api = "responses"`;
       const url = accountId
         ? `/api/providers/${providerId}/accounts/${accountId}/test`
         : `/api/providers/${providerId}/test`;
-      const res = await fetch(url, { method: 'POST' }).then(r => r.json());
+      const res = await apiFetch(url, { method: 'POST' }).then(r => r.json());
       if (res.status === 'ok' || res.success) {
         showToast(`${providerId} latency: ${res.latency_ms || res.latencyMs || 22}ms`);
       } else {
@@ -664,7 +727,7 @@ wire_api = "responses"`;
 
   const handleToggleAccount = async (providerId: string, accountId: string) => {
     try {
-      const res = await fetch(`/api/providers/${providerId}/accounts/${accountId}/toggle`, { method: 'POST' }).then(r => r.json());
+      const res = await apiFetch(`/api/providers/${providerId}/accounts/${accountId}/toggle`, { method: 'POST' }).then(r => r.json());
       if (res.status === 'ok') {
         showToast(`Account ${accountId} is now ${res.disabled ? 'Disabled' : 'Active'}`);
         fetchAllData();
@@ -677,7 +740,7 @@ wire_api = "responses"`;
   const handleDeleteAccount = async (providerId: string, accountId: string) => {
     if (!confirm(`Are you sure you want to delete account ${accountId}?`)) return;
     try {
-      const res = await fetch(`/api/providers/${providerId}/accounts/${accountId}`, { method: 'DELETE' }).then(r => r.json());
+      const res = await apiFetch(`/api/providers/${providerId}/accounts/${accountId}`, { method: 'DELETE' }).then(r => r.json());
       if (res.status === 'ok' || res.ok) {
         showToast(`Account ${accountId} deleted`);
         fetchAllData();
@@ -705,7 +768,7 @@ wire_api = "responses"`;
 
   const handleStrategyChange = async (providerId: string, strategy: string) => {
     try {
-      const res = await fetch(`/api/providers/${providerId}/strategy`, {
+      const res = await apiFetch(`/api/providers/${providerId}/strategy`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ strategy }),
@@ -725,7 +788,7 @@ wire_api = "responses"`;
     setTestingAllAccounts(true);
     showToast(`Testing all accounts for ${providerId}...`);
     try {
-      const res = await fetch(`/api/providers/${providerId}/test-all-accounts`, {
+      const res = await apiFetch(`/api/providers/${providerId}/test-all-accounts`, {
         method: 'POST',
       }).then(r => r.json());
       if (res.results) {
@@ -756,7 +819,7 @@ wire_api = "responses"`;
   const handleRemoveProvider = async (providerId: string) => {
     if (!window.confirm(`Remove provider "${providerId}" and all its connections? This cannot be undone.`)) return;
     try {
-      const res = await fetch(`/api/providers/${encodeURIComponent(providerId)}`, { method: 'DELETE' });
+      const res = await apiFetch(`/api/providers/${encodeURIComponent(providerId)}`, { method: 'DELETE' });
       if (res.ok) {
         showToast(`Removed provider ${providerId}`);
         setSelectedProviderStudio(null);
@@ -773,7 +836,7 @@ wire_api = "responses"`;
     setSyncingModels(true);
     showToast(`Syncing models for ${providerId}...`);
     try {
-      const res = await fetch(`/api/providers/${providerId}/sync-models`, {
+      const res = await apiFetch(`/api/providers/${providerId}/sync-models`, {
         method: 'POST',
       }).then(r => r.json());
       if (res.status === 'ok') {
@@ -808,7 +871,7 @@ wire_api = "responses"`;
   };
 
   const pollKiloOAuth = (code: string) => {
-    fetch('/api/oauth/kilocode/device-poll', {
+    apiFetch('/api/oauth/kilocode/device-poll', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ code }),
@@ -838,7 +901,7 @@ wire_api = "responses"`;
   };
 
   const pollClineOAuth = (code: string) => {
-    fetch('/api/oauth/cline/device-poll', {
+    apiFetch('/api/oauth/cline/device-poll', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ code }),
@@ -868,7 +931,7 @@ wire_api = "responses"`;
   };
 
   const pollCommandCodeOAuth = (state: string) => {
-    fetch('/api/oauth/commandcode/poll', {
+    apiFetch('/api/oauth/commandcode/poll', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ state }),
@@ -888,7 +951,7 @@ wire_api = "responses"`;
     clearPartnerPoll();
     setPartnerOAuth({ provider: 'commandcode', status: 'starting' });
     try {
-      const res = await fetch('/api/oauth/commandcode/authorize', { method: 'POST' }).then(r => r.json());
+      const res = await apiFetch('/api/oauth/commandcode/authorize', { method: 'POST' }).then(r => r.json());
       if (res.status !== 'ok') return setPartnerOAuth({ provider: 'commandcode', status: 'error', error: res.error });
       setPartnerOAuth({ provider: 'commandcode', status: 'pending', authUrl: res.authUrl, callbackUrl: res.callbackUrl, state: res.state, manualUrl: '' });
       pollCommandCodeOAuth(res.state);
@@ -901,7 +964,7 @@ wire_api = "responses"`;
     const url = (partnerOAuth?.manualUrl || '').trim();
     if (!url) return showToast('Paste the callback link first');
     try {
-      const res = await fetch('/api/oauth/commandcode/manual', {
+      const res = await apiFetch('/api/oauth/commandcode/manual', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url }),
@@ -917,7 +980,7 @@ wire_api = "responses"`;
     const key = (partnerOAuth?.manualKey || '').trim();
     if (!key) return showToast('Enter a Command Code API key');
     try {
-      const res = await fetch('/api/providers/add', {
+      const res = await apiFetch('/api/providers/add', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id: 'commandcode', type: 'openai', base_url: 'https://api.commandcode.ai/provider/v1', api_key: key }),
@@ -1059,7 +1122,7 @@ wire_api = "responses"`;
 
     const reorderedIds = accounts.map(a => a.id);
     try {
-      const res = await fetch(`/api/providers/${providerId}/reorder-accounts`, {
+      const res = await apiFetch(`/api/providers/${providerId}/reorder-accounts`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ account_ids: reorderedIds }),
@@ -1080,7 +1143,7 @@ wire_api = "responses"`;
     }
     setAddAccountSaving(true);
     try {
-      const res = await fetch(`/api/providers/${addAccountModalProvider}/accounts`, {
+      const res = await apiFetch(`/api/providers/${addAccountModalProvider}/accounts`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1113,7 +1176,7 @@ wire_api = "responses"`;
   const handleDeleteCombo = async (comboName: string) => {
     if (!confirm(`Are you sure you want to delete combo ${comboName}?`)) return;
     try {
-      const res = await fetch(`/api/combos/${comboName}`, { method: 'DELETE' }).then(r => r.json());
+      const res = await apiFetch(`/api/combos/${comboName}`, { method: 'DELETE' }).then(r => r.json());
       if (res.status === 'ok' || res.ok) {
         showToast(`Combo ${comboName} deleted`);
         fetchAllData();
@@ -1126,7 +1189,7 @@ wire_api = "responses"`;
   const handleSyncFromOmniRoute = async () => {
     showToast('Synchronizing all accounts and credentials from OmniRoute...');
     try {
-      const res = await fetch('/api/providers/sync-omniroute', { method: 'POST' }).then(r => r.json());
+      const res = await apiFetch('/api/providers/sync-omniroute', { method: 'POST' }).then(r => r.json());
       if (res.status === 'ok') {
         showToast(`Synced! Imported ${res.result?.accounts_imported || 0} accounts, ${res.result?.combos_imported || 0} combos`);
         fetchAllData();
@@ -1141,7 +1204,7 @@ wire_api = "responses"`;
   const handleImportLocalAntigravity = async () => {
     showToast('Discovering locally logged-in Antigravity accounts from CLI & IDE...');
     try {
-      const res = await fetch('/api/providers/import-antigravity', { method: 'POST' }).then(r => r.json());
+      const res = await apiFetch('/api/providers/import-antigravity', { method: 'POST' }).then(r => r.json());
       if (res.status === 'ok') {
         showToast(`${res.message || 'Imported local Antigravity accounts!'}`);
         fetchAllData();
@@ -1162,7 +1225,7 @@ wire_api = "responses"`;
       const endpoint = providerType === 'antigravity'
         ? '/api/providers/import-antigravity'
         : `/api/providers/import-${providerType}`;
-      const res = await fetch(endpoint, { method: 'POST' }).then(r => r.json());
+      const res = await apiFetch(endpoint, { method: 'POST' }).then(r => r.json());
       if (res.status === 'ok') {
         showToast(`${res.message || `Successfully imported ${providerType}!`}`);
         fetchAllData();
@@ -1179,7 +1242,7 @@ wire_api = "responses"`;
 
   const handleResetCooldowns = async () => {
     try {
-      const res = await fetch('/api/resilience/reset', { method: 'POST' }).then(r => r.json());
+      const res = await apiFetch('/api/resilience/reset', { method: 'POST' }).then(r => r.json());
       if (res.status === 'ok') {
         showToast('All model and provider cooldowns reset to healthy!');
         fetchAllData();
@@ -1192,7 +1255,7 @@ wire_api = "responses"`;
   const handleReplayLog = async (logId: string) => {
     showToast(`Replaying request ${logId}...`);
     try {
-      const res = await fetch(`/api/logs/${logId}/replay`, { method: 'POST' }).then(r => r.json());
+      const res = await apiFetch(`/api/logs/${logId}/replay`, { method: 'POST' }).then(r => r.json());
       if (res.status === 'ok' || res.success) {
         showToast(`Request replayed successfully!`);
       } else {
@@ -1210,7 +1273,7 @@ wire_api = "responses"`;
   ) => {
     showToast(`Configuring ${toolId} for GoRoute...`);
     try {
-      const res = await fetch(`/api/cli-agents/${toolId}/configure`, {
+      const res = await apiFetch(`/api/cli-agents/${toolId}/configure`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(customOpts || {}),
@@ -1243,7 +1306,7 @@ wire_api = "responses"`;
     let inThinkTag = false;
 
     try {
-      const res = await fetch('/v1/chat/completions', {
+      const res = await apiFetch('/v1/chat/completions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1552,6 +1615,26 @@ wire_api = "responses"`;
     return filteredProviders.length + filteredCombos.length + filteredCatalog.length + filteredCliAgents.length + filteredTrafficLogs.length;
   }, [cleanQuery, filteredProviders, filteredCombos, filteredCatalog, filteredCliAgents, filteredTrafficLogs]);
 
+  // Hold the dashboard until the login state is known, then gate on it.
+  if (!authChecked) {
+    return (
+      <div className={`flex min-h-screen items-center justify-center ${darkMode ? 'dark bg-[#0B0F17] text-slate-100' : 'bg-slate-50 text-slate-900'}`}>
+        <div className="flex items-center gap-2.5 text-xs font-medium text-slate-500 dark:text-slate-400">
+          <span className="h-2 w-2 animate-ping rounded-full bg-rose-500" />
+          <span>Connecting to GoRoute…</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (authRequired) {
+    return (
+      <div className={`min-h-screen ${darkMode ? 'dark bg-[#0B0F17] text-slate-100' : 'bg-slate-50 text-slate-900'}`}>
+        <LoginScreen onSuccess={handleLoginSuccess} />
+      </div>
+    );
+  }
+
   return (
     <div className={`min-h-screen ${darkMode ? 'dark bg-[#0B0F17] text-slate-100' : 'bg-slate-50 text-slate-900'} transition-colors`}>
       
@@ -1804,6 +1887,23 @@ wire_api = "responses"`;
                   <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
                   <span>Sync active · SQLite WAL</span>
                 </div>
+                {currentUser && (
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 dark:border-slate-800 dark:bg-slate-900/60">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <User className="h-3 w-3 shrink-0 text-slate-400" />
+                      <span className="truncate font-mono text-[11px] font-medium text-slate-600 dark:text-slate-300">{currentUser}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleLogout}
+                      className="flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-semibold text-slate-500 hover:bg-slate-200 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100 transition"
+                      title="Sign out of the dashboard"
+                    >
+                      <LogOut className="h-3 w-3" />
+                      <span>Sign out</span>
+                    </button>
+                  </div>
+                )}
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
@@ -1825,6 +1925,16 @@ wire_api = "responses"`;
               </div>
             ) : (
               <div className="flex flex-col items-center gap-2">
+                {currentUser && (
+                  <button
+                    type="button"
+                    onClick={handleLogout}
+                    className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800 transition"
+                    title={`Sign out (${currentUser})`}
+                  >
+                    <LogOut className="h-4 w-4" />
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setShowRestartModal(true)}
@@ -2574,7 +2684,7 @@ wire_api = "responses"`;
                           setTestingConnection(true);
                           setWizardTestResult(null);
                           try {
-                            const res = await fetch('/api/providers/test-connection', {
+                            const res = await apiFetch('/api/providers/test-connection', {
                               method: 'POST',
                               headers: { 'Content-Type': 'application/json' },
                               body: JSON.stringify({
@@ -2603,7 +2713,7 @@ wire_api = "responses"`;
                         type="button"
                         onClick={async () => {
                           try {
-                            const res = await fetch('/api/providers/add', {
+                            const res = await apiFetch('/api/providers/add', {
                               method: 'POST',
                               headers: { 'Content-Type': 'application/json' },
                               body: JSON.stringify({
@@ -2689,7 +2799,7 @@ wire_api = "responses"`;
                       type="button"
                       onClick={async () => {
                         try {
-                          const res = await fetch('/api/providers/add', {
+                          const res = await apiFetch('/api/providers/add', {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
                             body: JSON.stringify({
@@ -4075,7 +4185,7 @@ wire_api = "responses"`;
                   <button
                     onClick={async () => {
                       try {
-                        const res = await fetch('/api/settings/thinking-budget', {
+                        const res = await apiFetch('/api/settings/thinking-budget', {
                           method: 'PUT',
                           headers: { 'Content-Type': 'application/json' },
                           body: JSON.stringify({ budget: thinkingBudget })
@@ -4117,7 +4227,7 @@ wire_api = "responses"`;
                       </div>
                       <button
                         onClick={async () => {
-                          await fetch(`/api/settings/model-aliases?alias=${fromModel}`, { method: 'DELETE' });
+                          await apiFetch(`/api/settings/model-aliases?alias=${fromModel}`, { method: 'DELETE' });
                           showToast(`Deleted alias ${fromModel}`);
                           fetchAllData();
                         }}
@@ -4523,7 +4633,7 @@ wire_api = "responses"`;
               <button
                 onClick={async () => {
                   try {
-                    const res = await fetch('/api/providers/add', {
+                    const res = await apiFetch('/api/providers/add', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({
@@ -4751,9 +4861,9 @@ wire_api = "responses"`;
                   try {
                     // Renaming an existing combo: remove the old one first (backend upserts by name).
                     if (editingComboName && editingComboName !== newComboName) {
-                      await fetch(`/api/combos/${encodeURIComponent(editingComboName)}`, { method: 'DELETE' });
+                      await apiFetch(`/api/combos/${encodeURIComponent(editingComboName)}`, { method: 'DELETE' });
                     }
-                    const res = await fetch('/api/combos', {
+                    const res = await apiFetch('/api/combos', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({
@@ -4830,7 +4940,7 @@ wire_api = "responses"`;
               <button
                 onClick={async () => {
                   try {
-                    const res = await fetch('/api/settings/model-aliases', {
+                    const res = await apiFetch('/api/settings/model-aliases', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({ alias: newAliasKey, target: newAliasTarget })

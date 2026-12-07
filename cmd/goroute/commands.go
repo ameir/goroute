@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ziuus/goroute/pkg/auth"
 	"github.com/ziuus/goroute/pkg/catalog"
 	"github.com/ziuus/goroute/pkg/config"
 	"github.com/ziuus/goroute/pkg/providers"
@@ -264,6 +265,17 @@ func NewServeCmd() *cobra.Command {
 
 			srv := proxy.NewServer(r, limiter, dashboardActive)
 			srv.SetConfigPaths(cfgPath, defaultStore)
+
+			// First-run credential bootstrap: create the default account and
+			// write the password where the operator can read it. No-op once an
+			// account exists, so a rotated password survives restarts.
+			if boot, err := auth.GetStore().BootstrapDefaultUser(); err != nil {
+				fmt.Printf("⚠️  Could not write bootstrap credentials: %v\n", err)
+			} else if boot.Created {
+				fmt.Printf("🔑 Created dashboard account %q\n", boot.Username)
+				fmt.Printf("   Credentials written to:    %s\n", boot.Path)
+			}
+
 			if err := srv.Reload(); err != nil {
 				fmt.Printf("⚠️ Initial configuration load warning: %v\n", err)
 			}
@@ -851,7 +863,7 @@ func NewAuthCmd() *cobra.Command {
 		},
 	}
 
-	authCmd.AddCommand(loginCmd, listCmd, importCmd)
+	authCmd.AddCommand(loginCmd, listCmd, importCmd, NewAuthPasswdCmd(), NewAuthWhoamiCmd(), NewAuthDashboardLoginCmd())
 	return authCmd
 }
 
