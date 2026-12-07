@@ -48,6 +48,7 @@ import (
 	"github.com/ziuus/goroute/pkg/router"
 	"github.com/ziuus/goroute/pkg/rtk"
 	"github.com/ziuus/goroute/pkg/storage"
+	"github.com/ziuus/goroute/pkg/trace"
 	"github.com/ziuus/goroute/pkg/store"
 	"github.com/ziuus/goroute/pkg/sync"
 	"github.com/ziuus/goroute/pkg/tokens"
@@ -95,6 +96,8 @@ func NewServer(r *router.Router, limiter *quota.Limiter, enableDashboard bool) *
 		mux:             chi.NewRouter(),
 	}
 	s.dashboardActive.Store(enableDashboard)
+
+	s.mux.Use(trace.Middleware)
 
 	s.startClineRefresher()
 
@@ -1669,7 +1672,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	// Apply model alias resolution (deprecated / custom alias rewriting)
 	chatReq.Model = storage.ResolveModelAlias(chatReq.Model)
-	log.Printf("[GoRoute] Incoming /v1/chat/completions model=%s stream=%v messages=%d", chatReq.Model, chatReq.Stream, len(chatReq.Messages))
+	log.Printf("[GoRoute] trace=%s Incoming /v1/chat/completions model=%s stream=%v messages=%d", traceFrom(r.Context()), chatReq.Model, chatReq.Stream, len(chatReq.Messages))
 
 	// Check idempotency cache if key provided (OmniRoute parity: Phase 9.2)
 	idempotencyKey := globalIdempotency.GetKey(r)
@@ -1759,7 +1762,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		ctx = context.WithValue(ctx, "goroute-pool", poolHeader)
 	}
 
+	execStart := time.Now()
 	body, isStream, statusCode, routeMeta, err := s.router.ExecuteEx(ctx, &chatReq)
+	execMs := time.Since(execStart).Milliseconds()
 	actualModel := chatReq.Model
 	providerID := ""
 	if routeMeta != nil {
@@ -1797,7 +1802,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		webhooks.DispatchEvent("request.error", map[string]interface{}{"model": chatReq.Model, "error": err.Error(), "status": statusCode})
-		log.Printf("[GoRoute] Execute error: %v (code %d)", err, statusCode)
+		log.Printf("[GoRoute] trace=%s Execute error: %v (code %d)", traceFrom(ctx), err, statusCode)
 		if statusCode < 100 || statusCode > 599 {
 			statusCode = http.StatusInternalServerError
 		}
@@ -1818,7 +1823,11 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer body.Close()
-	log.Printf("[GoRoute] Upstream (%s/%s) returned status %d isStream=%v", providerID, actualModel, statusCode, isStream)
+	targetMs := execMs
+	if routeMeta != nil && routeMeta.ElapsedMs > 0 {
+		targetMs = routeMeta.ElapsedMs
+	}
+	log.Printf("[GoRoute] trace=%s Upstream (%s/%s) returned status %d isStream=%v time=%dms", traceFrom(ctx), providerID, actualModel, statusCode, isStream, targetMs)
 
 	if statusCode >= 400 {
 		errBytes, _ := io.ReadAll(body)
@@ -2377,14 +2386,16 @@ func (s *Server) handleAddProvider(w http.ResponseWriter, r *http.Request) {
 
 	// Automatically sync the upstream model catalog for the newly added or
 	// updated provider. Best-effort: a sync failure must not fail the add.
-	syncedCount, removed, syncErr := s.syncProviderModels(req.ID, 12*time.Second)
+	syncedCount, removed, combosModified, combosDeleted, syncErr := s.syncProviderModels(req.ID, 12*time.Second)
 
 	w.Header().Set("Content-Type", "application/json")
 	resp := map[string]interface{}{
-		"status":       "ok",
-		"id":           req.ID,
-		"synced_count": syncedCount,
-		"pruned_count": len(removed),
+		"status":           "ok",
+		"id":               req.ID,
+		"synced_count":     syncedCount,
+		"pruned_count":     len(removed),
+		"combos_modified":  combosModified,
+		"combos_deleted":   combosDeleted,
 	}
 	if syncErr != nil {
 		resp["sync_error"] = syncErr.Error()
@@ -3107,22 +3118,28 @@ func (s *Server) handleAddAccount(w http.ResponseWriter, r *http.Request) {
 
 	syncedCount := 0
 	prunedCount := 0
+	combosModified := 0
+	combosDeleted := 0
 	if req.SyncModels {
-		if saved, removed, mErr := s.syncProviderModels(id, 12*time.Second); mErr == nil {
+		if saved, removed, cMod, cDel, mErr := s.syncProviderModels(id, 12*time.Second); mErr == nil {
 			syncedCount = saved
 			prunedCount = len(removed)
+			combosModified = cMod
+			combosDeleted = cDel
 		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"status":       "ok",
-		"provider":     id,
-		"account_id":   accID,
-		"pool":         req.Pool,
-		"synced_count": syncedCount,
-		"pruned_count": prunedCount,
-		"message":      fmt.Sprintf("Account %s added to pool %s successfully", accID, req.Pool),
+		"status":           "ok",
+		"provider":         id,
+		"account_id":       accID,
+		"pool":             req.Pool,
+		"synced_count":     syncedCount,
+		"pruned_count":     prunedCount,
+		"combos_modified":  combosModified,
+		"combos_deleted":   combosDeleted,
+		"message":          fmt.Sprintf("Account %s added to pool %s successfully", accID, req.Pool),
 	})
 }
 
@@ -3682,12 +3699,13 @@ func (s *Server) handleProviderModels(w http.ResponseWriter, r *http.Request) {
 
 // syncProviderModels fetches the authoritative model list for a provider from
 // its upstream endpoint, upserts it into the radar catalog, and prunes any
-// locally-stored models the endpoint no longer reports. It is shared by the
-// manual "Sync Models" button, new-provider auto-sync, and add-account sync.
-func (s *Server) syncProviderModels(id string, timeout time.Duration) (saved int, removed []string, err error) {
+// locally-stored models the endpoint no longer reports. It also prunes combo
+// targets that reference removed models. It is shared by the manual "Sync
+// Models" button, new-provider auto-sync, and add-account sync.
+func (s *Server) syncProviderModels(id string, timeout time.Duration) (saved int, removed []string, combosModified int, combosDeleted int, err error) {
 	p, ok := s.router.GetProvider(id)
 	if !ok {
-		return 0, nil, fmt.Errorf("provider %q not found in active router", id)
+		return 0, nil, 0, 0, fmt.Errorf("provider %q not found in active router", id)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -3695,7 +3713,7 @@ func (s *Server) syncProviderModels(id string, timeout time.Duration) (saved int
 
 	models, err := p.Models(ctx)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, 0, 0, err
 	}
 
 	var names []string
@@ -3708,7 +3726,13 @@ func (s *Server) syncProviderModels(id string, timeout time.Duration) (saved int
 	radarStore := storage.GetRadarStore()
 	saved, _ = radarStore.InsertOrUpdateModels(id, names)
 	removed, _ = radarStore.PruneModels(id, names)
-	return saved, removed, nil
+
+	// Prune combo targets that reference removed models
+	if len(removed) > 0 {
+		db := storage.GetDB()
+		combosModified, combosDeleted, _ = db.PruneComboModels(id, removed)
+	}
+	return saved, removed, combosModified, combosDeleted, nil
 }
 
 func (s *Server) handleSyncModels(w http.ResponseWriter, r *http.Request) {
@@ -3718,7 +3742,7 @@ func (s *Server) handleSyncModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	savedCount, removed, err := s.syncProviderModels(id, 15*time.Second)
+	savedCount, removed, combosModified, combosDeleted, err := s.syncProviderModels(id, 15*time.Second)
 	if err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{
@@ -3730,13 +3754,15 @@ func (s *Server) handleSyncModels(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"status":       "ok",
-		"provider":     id,
-		"saved_count":  savedCount,
-		"pruned_count": len(removed),
-		"removed":      removed,
-		"synced_at":    time.Now().UTC().Format(time.RFC3339),
-		"message":      fmt.Sprintf("Synced %d models for %s (%d removed)", savedCount, id, len(removed)),
+		"status":           "ok",
+		"provider":         id,
+		"saved_count":      savedCount,
+		"pruned_count":     len(removed),
+		"removed":          removed,
+		"combos_modified":  combosModified,
+		"combos_deleted":   combosDeleted,
+		"synced_at":        time.Now().UTC().Format(time.RFC3339),
+		"message":          fmt.Sprintf("Synced %d models for %s (%d removed, %d combos modified, %d combos deleted)", savedCount, id, len(removed), combosModified, combosDeleted),
 	})
 }
 
@@ -4294,7 +4320,9 @@ func (s *Server) Reload() error {
 			s.router.RegisterProvider(prov)
 		case "opencode-cli", "opencode-local":
 			baseURL := pCfg.BaseURL
-			if baseURL == "" {
+			// Auto-detect when blank or left at the stale default port; the v2
+			// background service uses a random port (e.g. 49374), not 4096.
+			if baseURL == "" || baseURL == "http://127.0.0.1:4096" {
 				if u := detectOpenCodeURL(); u != "" {
 					baseURL = u
 				}
