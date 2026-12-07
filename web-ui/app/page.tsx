@@ -136,6 +136,7 @@ const PROVIDER_TEMPLATES = [
   { id: 'kilocode', name: 'Kilo Code (Kilo Gateway)', baseUrl: 'https://api.kilo.ai/api/openrouter/v1', type: 'kilocode', category: 'oauth', hint: 'Sign in with Kilo Code via browser device authorization' },
   { id: 'cline', name: 'Cline', baseUrl: 'https://api.cline.bot/api/v1', type: 'cline', category: 'oauth', hint: 'Sign in with Cline via WorkOS device authorization (browser)' },
   { id: 'opencode-cli', name: 'OpenCode Local', baseUrl: '', type: 'opencode-cli', category: 'local', hint: 'Auto-detects the local opencode service: Base URL from `opencode service status`, token/password from service.json. Leave Base URL and API key blank unless overriding.' },
+  { id: 'opencode', name: 'OpenCode (Hosted)', baseUrl: 'https://opencode.ai/inference/openai/v1', type: 'opencode', category: 'oauth', hint: 'Hosted OpenCode inference on opencode.ai with the same client headers as the OpenCode CLI. API key optional: leave it blank for the free tier, or paste an OpenCode Console key.' },
   { id: 'commandcode', name: 'Command Code', baseUrl: 'https://api.commandcode.ai/provider/v1', type: 'commandcode', category: 'oauth', hint: 'Sign in with Command Code via browser OAuth (local callback)' },
   { id: 'custom-openai', name: 'Custom OpenAI-Compatible', baseUrl: '', type: 'openai', category: 'custom', hint: 'Any custom upstream LLM API endpoint' },
 ];

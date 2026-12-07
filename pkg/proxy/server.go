@@ -43,6 +43,7 @@ import (
 	"github.com/ziuus/goroute/pkg/providers/kiro"
 	"github.com/ziuus/goroute/pkg/providers/mistral"
 	"github.com/ziuus/goroute/pkg/providers/openai"
+	"github.com/ziuus/goroute/pkg/providers/opencode"
 	"github.com/ziuus/goroute/pkg/providers/opencodecli"
 	"github.com/ziuus/goroute/pkg/resilience"
 	"github.com/ziuus/goroute/pkg/router"
@@ -4314,6 +4315,48 @@ func (s *Server) Reload() error {
 				}
 			}
 			prov := antigravity.NewProvider(pCfg.ID, accounts)
+			if pCfg.Strategy != "" {
+				prov.SetStrategy(pCfg.Strategy)
+			}
+			s.router.RegisterProvider(prov)
+		case "opencode":
+			var keys []string
+			for _, a := range pCfg.Accounts {
+				if a.APIKey != "" {
+					keys = append(keys, a.APIKey)
+					poolID := a.Pool
+					if poolID == "" {
+						poolID = "pool1"
+					}
+					weight := a.Weight
+					if weight <= 0 {
+						weight = 1.0
+					}
+					pool.GlobalPool.RegisterAccount(poolID, pCfg.ID, a.ID, weight)
+					if a.Disabled {
+						pool.GlobalPool.SetAccountDisabled(a.ID, true)
+					}
+				}
+			}
+			if pCfg.APIKey != "" {
+				keys = append(keys, pCfg.APIKey)
+				pool.GlobalPool.RegisterAccount("pool1", pCfg.ID, pCfg.ID+"-primary", 1.0)
+			}
+			baseURL := pCfg.BaseURL
+			if baseURL == "" {
+				if entry := catalog.FindEntry(pCfg.ID); entry != nil && entry.BaseURL != "" {
+					baseURL = entry.BaseURL
+				}
+			}
+			prov := opencode.NewProviderWithKeys(pCfg.ID, baseURL, keys, pCfg.Headers)
+			for _, a := range pCfg.Accounts {
+				if a.APIKey != "" {
+					prov.SetAccountKey(a.ID, a.APIKey)
+				}
+			}
+			if pCfg.APIKey != "" {
+				prov.SetAccountKey(pCfg.ID+"-primary", pCfg.APIKey)
+			}
 			if pCfg.Strategy != "" {
 				prov.SetStrategy(pCfg.Strategy)
 			}

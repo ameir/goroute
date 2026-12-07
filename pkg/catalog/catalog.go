@@ -53,6 +53,15 @@ var Registry = []CatalogEntry{
 		AuthType:    "api_key",
 		Description: "Local OpenCode (opencode serve) session API. Translates OpenAI Chat Completions to /session/:id/message. Optional basic-auth password (OPENCODE_SERVER_PASSWORD). Not the hosted OpenCode Go provider.",
 	},
+	{
+		ID:          "opencode",
+		Name:        "OpenCode (Hosted)",
+		Type:        "opencode",
+		Category:    "oauth",
+		BaseURL:     "https://opencode.ai/inference/openai/v1",
+		AuthType:    "apikey",
+		Description: "Hosted OpenCode inference (opencode.ai). Sends the same client headers as the OpenCode CLI (x-opencode-client, x-opencode-project, session affinity). Use an OpenCode Console API key.",
+	},
 	// ─── Frontier Labs ────────────────────────────────────────────────────────
 	{
 		ID:          "openai",
