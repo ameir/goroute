@@ -255,18 +255,48 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 		}
 	}
 
-	// 4. Send prompt and wait for the agent loop to finish.
-	var promptRaw json.RawMessage
-	if code, err := p.do(ctx, http.MethodPost, "/api/session/"+sessionID+"/prompt", map[string]interface{}{"text": prompt}, &promptRaw); err != nil || code >= 300 {
+	// 4. Send prompt and wait for the agent loop to finish. The prompt
+	// response may be empty/streamed, so don't JSON-decode it; a fresh session
+	// means we can read the assistant reply from the message list afterward.
+	if code, err := p.do(ctx, http.MethodPost, "/api/session/"+sessionID+"/prompt", map[string]interface{}{"text": prompt}, nil); err != nil || code >= 300 {
 		return nil, false, codeOr(code, http.StatusBadGateway), fmt.Errorf("opencode: prompt failed: %v", err)
 	}
-	after := jsonTime(promptRaw)
-	_, _ = p.do(ctx, http.MethodPost, "/api/experimental/session/"+sessionID+"/wait", map[string]interface{}{}, nil)
+	after := int64(0)
+	var waitRaw json.RawMessage
+	waitCode, _ := p.do(ctx, http.MethodPost, "/api/experimental/session/"+sessionID+"/wait", map[string]interface{}{}, &waitRaw)
+	fmt.Printf("[opencode-cli DEBUG] /wait response for %s: status=%d body=%s\n", req.Model, waitCode, string(waitRaw))
+	if st, emsg := extractError(waitRaw); st != 0 {
+		fmt.Printf("[opencode-cli DEBUG] extractError from /wait: status=%d msg=%s\n", st, emsg)
+		return nil, false, st, fmt.Errorf("opencode: %s", emsg)
+	}
 
-	// 5. Read messages and extract the assistant text.
-	var msgRaw json.RawMessage
-	_, _ = p.do(ctx, http.MethodGet, "/api/session/"+sessionID+"/message?order=asc&limit=200", nil, &msgRaw)
-	text := extractReply(msgRaw, after)
+	// 5. Read messages; surface an assistant error as a non-2xx so the router
+	// fails over. The assistant row may lag /wait briefly, so poll for a
+	// non-empty reply or an error (up to ~30s) instead of emitting an empty 200.
+	var text string
+	deadline := time.Now().Add(30 * time.Second)
+	pollCount := 0
+	for {
+		var msgRaw json.RawMessage
+		msgCode, _ := p.do(ctx, http.MethodGet, "/api/session/"+sessionID+"/message?order=asc&limit=200", nil, &msgRaw)
+		pollCount++
+		if pollCount <= 5 || pollCount%10 == 0 {
+			fmt.Printf("[opencode-cli DEBUG] poll %d for %s: status=%d raw message response: %s\n", pollCount, req.Model, msgCode, string(msgRaw))
+		}
+		if st, emsg := extractError(msgRaw); st != 0 {
+			fmt.Printf("[opencode-cli DEBUG] extractError found: status=%d msg=%s\n", st, emsg)
+			return nil, false, st, fmt.Errorf("opencode: %s", emsg)
+		}
+		text = extractReply(msgRaw, after)
+		if text != "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			fmt.Printf("[opencode-cli DEBUG] timeout after %d polls for %s\n", pollCount, req.Model)
+			return nil, false, http.StatusBadGateway, fmt.Errorf("opencode: empty reply from %s", req.Model)
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
 
 	created0 := int(time.Now().Unix())
 	if req.Stream {
@@ -333,6 +363,64 @@ func jsonTime(raw json.RawMessage) int64 {
 		return int64(f)
 	}
 	return 0
+}
+
+// extractError returns (status, message) of the first error found in messages, or (0,"").
+// It checks multiple message types and error field structures for compatibility.
+func extractError(raw json.RawMessage) (int, string) {
+	raw = unwrap(raw)
+	var m map[string]interface{}
+	if json.Unmarshal(raw, &m) != nil {
+		return 0, ""
+	}
+	arr, _ := m["data"].([]interface{})
+	if arr == nil {
+		if json.Unmarshal(raw, &arr) != nil {
+			return 0, ""
+		}
+	}
+	for _, e := range arr {
+		em, ok := e.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		// Check multiple message types that might contain errors
+		msgType, _ := em["type"].(string)
+		if msgType != "assistant" && msgType != "system" && msgType != "error" {
+			continue
+		}
+		// Try standard error field
+		if errObj, ok := em["error"].(map[string]interface{}); ok {
+			st := 502
+			if f, ok := errObj["status"].(float64); ok && int(f) >= 400 {
+				st = int(f)
+			}
+			msg, _ := errObj["message"].(string)
+			if msg == "" {
+				msg = "assistant turn failed"
+			}
+			return st, msg
+		}
+		// Try alternative error structures
+		if errMsg, ok := em["error"].(string); ok && errMsg != "" {
+			return 502, errMsg
+		}
+		// Check for error in content (some providers put errors in content)
+		if content, ok := em["content"].([]interface{}); ok {
+			for _, c := range content {
+				if cm, ok := c.(map[string]interface{}); ok {
+					if errText, ok := cm["text"].(string); ok && errText != "" {
+						// Look for rate limit / free limit indicators
+						lower := strings.ToLower(errText)
+						if strings.Contains(lower, "rate limit") || strings.Contains(lower, "free limit") || strings.Contains(lower, "quota") || strings.Contains(lower, "429") {
+							return 429, errText
+						}
+					}
+				}
+			}
+		}
+	}
+	return 0, ""
 }
 
 // extractReply joins assistant text parts created at/after `after`.
