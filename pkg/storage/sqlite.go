@@ -235,6 +235,109 @@ func (s *DBStore) DeleteCombo(name string) error {
 	_, err := s.db.Exec(`DELETE FROM combos WHERE name = ?`, name)
 	return err
 }
+
+// PruneComboModels removes combo targets that reference models no longer available
+// for a given provider. Returns the number of combos modified and deleted.
+func (s *DBStore) PruneComboModels(provider string, removedModels []string) (int, int, error) {
+	if len(removedModels) == 0 {
+		return 0, 0, nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	removedSet := make(map[string]bool, len(removedModels))
+	for _, m := range removedModels {
+		removedSet[m] = true
+	}
+
+	rows, err := s.db.Query(`SELECT name, strategy, targets_json FROM combos`)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer rows.Close()
+
+	type comboData struct {
+		name     string
+		strategy string
+		targets  []map[string]interface{}
+	}
+	var combos []comboData
+
+	for rows.Next() {
+		var name, strategy, targetsJSON string
+		if err := rows.Scan(&name, &strategy, &targetsJSON); err != nil {
+			continue
+		}
+		var targets []map[string]interface{}
+		_ = json.Unmarshal([]byte(targetsJSON), &targets)
+		combos = append(combos, comboData{name: name, strategy: strategy, targets: targets})
+	}
+
+	if len(combos) == 0 {
+		return 0, 0, nil
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, 0, err
+	}
+
+	modified := 0
+	deleted := 0
+	stmtUpdate, err := tx.Prepare(`UPDATE combos SET targets_json = ?, updated_at = CURRENT_TIMESTAMP WHERE name = ?`)
+	if err != nil {
+		_ = tx.Rollback()
+		return 0, 0, err
+	}
+	stmtDelete, err := tx.Prepare(`DELETE FROM combos WHERE name = ?`)
+	if err != nil {
+		_ = stmtUpdate.Close()
+		_ = tx.Rollback()
+		return 0, 0, err
+	}
+
+	for _, c := range combos {
+		var kept []map[string]interface{}
+		for _, t := range c.targets {
+			provID, _ := t["provider_id"].(string)
+			model, _ := t["model"].(string)
+			// Only prune if the target's provider matches and model is in removed set
+			if provID == provider && removedSet[model] {
+				continue // skip this target (prune it)
+			}
+			kept = append(kept, t)
+		}
+
+		if len(kept) == 0 {
+			// No targets left, delete the combo
+			if _, err := stmtDelete.Exec(c.name); err != nil {
+				_ = stmtUpdate.Close()
+				_ = stmtDelete.Close()
+				_ = tx.Rollback()
+				return modified, deleted, err
+			}
+			deleted++
+		} else if len(kept) != len(c.targets) {
+			// Some targets were pruned, update the combo
+			newJSON, _ := json.Marshal(kept)
+			if _, err := stmtUpdate.Exec(string(newJSON), c.name); err != nil {
+				_ = stmtUpdate.Close()
+				_ = stmtDelete.Close()
+				_ = tx.Rollback()
+				return modified, deleted, err
+			}
+			modified++
+		}
+	}
+
+	_ = stmtUpdate.Close()
+	_ = stmtDelete.Close()
+	if err := tx.Commit(); err != nil {
+		return modified, deleted, err
+	}
+	return modified, deleted, nil
+}
 func (s *DBStore) RecordCall(log CallLog) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
