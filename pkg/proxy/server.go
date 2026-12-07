@@ -204,6 +204,7 @@ func (s *Server) setupRoutes() {
 	s.mux.Delete("/api/settings/model-aliases", s.handleDeleteModelAlias)
 	s.mux.Get("/api/settings/proxies", s.handleListProxies)
 	s.mux.Post("/api/settings/proxies", s.handleCreateProxy)
+	s.mux.Patch("/api/settings/proxies/{id}", s.handleUpdateProxy)
 	s.mux.Delete("/api/settings/proxies/{id}", s.handleDeleteProxy)
 	s.mux.Post("/api/settings/proxies/{id}/test", s.handleTestProxy)
 	s.mux.Put("/api/settings/proxies/assignment", s.handleSetProxyAssignment)
@@ -735,6 +736,90 @@ func (s *Server) handleCreateProxy(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "id": body.ID})
+}
+
+// handleUpdateProxy patches a registered proxy. It exists so a password can be
+// rotated or a proxy disabled in place: deleting and recreating the row would
+// drop every assignment pointing at it.
+func (s *Server) handleUpdateProxy(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	if id == "" {
+		http.Error(w, "id is required", http.StatusBadRequest)
+		return
+	}
+
+	var req struct {
+		Name      *string `json:"name"`
+		Type      *string `json:"type"`
+		Host      *string `json:"host"`
+		Port      *int    `json:"port"`
+		Username  *string `json:"username"`
+		Password  *string `json:"password"`
+		Region    *string `json:"region"`
+		Notes     *string `json:"notes"`
+		Status    *string `json:"status"`
+		ClearAuth bool    `json:"clearAuth"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid request json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	if req.Type != nil {
+		switch *req.Type {
+		case "socks5", "socks5h", "http", "https":
+		default:
+			http.Error(w, "invalid proxy type: want socks5, socks5h, http, or https", http.StatusBadRequest)
+			return
+		}
+	}
+	if req.Port != nil && (*req.Port <= 0 || *req.Port > 65535) {
+		http.Error(w, "port must be between 1 and 65535", http.StatusBadRequest)
+		return
+	}
+	if req.Host != nil && *req.Host == "" {
+		http.Error(w, "host cannot be empty", http.StatusBadRequest)
+		return
+	}
+	if req.Status != nil {
+		switch *req.Status {
+		case "active", "inactive", "error":
+		default:
+			http.Error(w, "invalid status: want active, inactive, or error", http.StatusBadRequest)
+			return
+		}
+	}
+
+	store := storage.GetProxyStore()
+	updated, err := store.UpdateProxy(id, storage.ProxyUpdate{
+		Name:      req.Name,
+		Type:      req.Type,
+		Host:      req.Host,
+		Port:      req.Port,
+		Username:  req.Username,
+		Password:  req.Password,
+		Region:    req.Region,
+		Notes:     req.Notes,
+		Status:    req.Status,
+		ClearAuth: req.ClearAuth,
+	})
+	if err != nil {
+		if strings.Contains(err.Error(), "proxy not found") {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	// Never hand the stored password back, same rule as the listing.
+	if updated.Password != "" {
+		updated.Password = ""
+		updated.HasPassword = true
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "proxy": updated})
 }
 
 func (s *Server) handleDeleteProxy(w http.ResponseWriter, r *http.Request) {

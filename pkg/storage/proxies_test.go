@@ -229,3 +229,117 @@ func TestGetProxyReturnsCredentials(t *testing.T) {
 		t.Fatal("GetProxy on a missing id returned no error")
 	}
 }
+
+// TestUpdateProxyRotatesPasswordInPlace proves a credential can be rotated
+// without deleting the row, which would drop its assignments.
+func TestUpdateProxyRotatesPasswordInPlace(t *testing.T) {
+	s := newTestProxyStore(t)
+	mustCreateProxy(t, s, "prx_rotate", "socks5")
+	if err := s.SetAssignment("prx_rotate", "global", ""); err != nil {
+		t.Fatalf("SetAssignment: %v", err)
+	}
+
+	newPW := "rotated-secret"
+	updated, err := s.UpdateProxy("prx_rotate", ProxyUpdate{Password: &newPW})
+	if err != nil {
+		t.Fatalf("UpdateProxy: %v", err)
+	}
+	if updated.Password != newPW {
+		t.Fatalf("password = %q, want %q", updated.Password, newPW)
+	}
+
+	// The assignment must survive the update.
+	got, err := s.ResolveProxy("any-provider")
+	if err != nil {
+		t.Fatalf("ResolveProxy: %v", err)
+	}
+	if got == nil || got.ID != "prx_rotate" {
+		t.Fatalf("assignment lost after update: %+v", got)
+	}
+	if got.Password != newPW {
+		t.Fatalf("resolved password = %q, want %q", got.Password, newPW)
+	}
+}
+
+// TestUpdateProxyWithoutPasswordKeepsStoredSecret guards the trap that the
+// listing API blanks passwords: a record round-tripped from the UI carries an
+// empty password, and treating that as "clear it" would silently wipe auth on
+// every unrelated edit.
+func TestUpdateProxyWithoutPasswordKeepsStoredSecret(t *testing.T) {
+	s := newTestProxyStore(t)
+	mustCreateProxy(t, s, "prx_keep", "socks5")
+
+	newName := "renamed"
+	updated, err := s.UpdateProxy("prx_keep", ProxyUpdate{Name: &newName})
+	if err != nil {
+		t.Fatalf("UpdateProxy: %v", err)
+	}
+	if updated.Name != newName {
+		t.Fatalf("name = %q, want %q", updated.Name, newName)
+	}
+	if updated.Password != "p" {
+		t.Fatalf("password = %q, want the stored %q to survive a name-only edit", updated.Password, "p")
+	}
+	if updated.Username != "u" {
+		t.Fatalf("username = %q, want %q", updated.Username, "u")
+	}
+}
+
+// TestUpdateProxyClearAuthRemovesCredentials covers the explicit opt-out.
+func TestUpdateProxyClearAuthRemovesCredentials(t *testing.T) {
+	s := newTestProxyStore(t)
+	mustCreateProxy(t, s, "prx_clear", "socks5")
+
+	updated, err := s.UpdateProxy("prx_clear", ProxyUpdate{ClearAuth: true})
+	if err != nil {
+		t.Fatalf("UpdateProxy: %v", err)
+	}
+	if updated.Password != "" || updated.Username != "" {
+		t.Fatalf("credentials not cleared: user=%q pass=%q", updated.Username, updated.Password)
+	}
+}
+
+// TestUpdateProxyStatusDisablesEgress proves setting status=inactive makes the
+// proxy resolve as absent, so traffic stops using it without deleting it.
+func TestUpdateProxyStatusDisablesEgress(t *testing.T) {
+	s := newTestProxyStore(t)
+	mustCreateProxy(t, s, "prx_toggle", "socks5")
+	if err := s.SetAssignment("prx_toggle", "global", ""); err != nil {
+		t.Fatalf("SetAssignment: %v", err)
+	}
+
+	inactive := "inactive"
+	if _, err := s.UpdateProxy("prx_toggle", ProxyUpdate{Status: &inactive}); err != nil {
+		t.Fatalf("UpdateProxy: %v", err)
+	}
+
+	got, err := s.ResolveProxy("any-provider")
+	if err != nil {
+		t.Fatalf("ResolveProxy: %v", err)
+	}
+	if got != nil {
+		t.Fatalf("inactive proxy still resolved: %+v", got)
+	}
+
+	// Re-enabling restores it, with the assignment intact.
+	active := "active"
+	if _, err := s.UpdateProxy("prx_toggle", ProxyUpdate{Status: &active}); err != nil {
+		t.Fatalf("UpdateProxy re-enable: %v", err)
+	}
+	got, err = s.ResolveProxy("any-provider")
+	if err != nil {
+		t.Fatalf("ResolveProxy after re-enable: %v", err)
+	}
+	if got == nil || got.ID != "prx_toggle" {
+		t.Fatalf("re-enabled proxy did not resolve: %+v", got)
+	}
+}
+
+// TestUpdateProxyMissingReturnsError covers the 404 path.
+func TestUpdateProxyMissingReturnsError(t *testing.T) {
+	s := newTestProxyStore(t)
+	name := "x"
+	if _, err := s.UpdateProxy("prx_missing", ProxyUpdate{Name: &name}); err == nil {
+		t.Fatal("expected an error updating a missing proxy")
+	}
+}

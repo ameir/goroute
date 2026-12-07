@@ -6,7 +6,9 @@ import {
   Check,
   Globe,
   Loader2,
+  Pencil,
   Plus,
+  Power,
   Server,
   Trash2,
   Zap,
@@ -57,6 +59,9 @@ export default function ProxySettingsPanel({ providers, apiFetch, showToast }: P
   const [form, setForm] = useState(EMPTY_FORM);
   const [showForm, setShowForm] = useState(false);
   const [testing, setTesting] = useState<string | null>(null);
+  // The id being edited, or null when the form is in create mode.
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -83,7 +88,7 @@ export default function ProxySettingsPanel({ providers, apiFetch, showToast }: P
 
   const proxyById = (id?: string) => items.find((p) => p.id === id);
 
-  async function handleCreate() {
+  async function handleSave() {
     if (!form.host.trim()) {
       showToast('Host is required');
       return;
@@ -94,30 +99,80 @@ export default function ProxySettingsPanel({ providers, apiFetch, showToast }: P
       return;
     }
 
-    setBusy('create');
+    const editing = editingId !== null;
+    setBusy('save');
     try {
-      const res = await apiFetch('/api/settings/proxies', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: form.name.trim() || `${form.type} ${form.host}:${port}`,
-          type: form.type,
-          host: form.host.trim(),
-          port,
-          username: form.username,
-          password: form.password,
-        }),
-      });
+      // On edit the password field starts empty and means "leave it alone":
+      // the server never returns a stored password, so an empty value must not
+      // be read as "clear it".
+      const payload: Record<string, unknown> = {
+        name: form.name.trim() || `${form.type} ${form.host}:${port}`,
+        type: form.type,
+        host: form.host.trim(),
+        port,
+        username: form.username,
+      };
+      if (form.password !== '') {
+        payload.password = form.password;
+      }
+
+      const res = await apiFetch(
+        editing ? `/api/settings/proxies/${editingId}` : '/api/settings/proxies',
+        {
+          method: editing ? 'PATCH' : 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        }
+      );
       if (!res.ok) {
         const text = await res.text();
         throw new Error(text || `HTTP ${res.status}`);
       }
       setForm(EMPTY_FORM);
       setShowForm(false);
-      showToast('Proxy added');
+      setEditingId(null);
+      showToast(editing ? 'Proxy updated' : 'Proxy added');
       await load();
     } catch (err) {
-      showToast(`Could not add proxy: ${err instanceof Error ? err.message : 'unknown error'}`);
+      showToast(
+        `Could not ${editing ? 'update' : 'add'} proxy: ${
+          err instanceof Error ? err.message : 'unknown error'
+        }`
+      );
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  /** Opens the form pre-filled for an existing proxy. */
+  function startEdit(p: ProxyRecord) {
+    setEditingId(p.id);
+    setForm({
+      name: p.name,
+      type: p.type,
+      host: p.host,
+      port: String(p.port),
+      username: p.username ?? '',
+      password: '',
+    });
+    setShowForm(true);
+  }
+
+  /** Flips a proxy between active and inactive without deleting it. */
+  async function toggleStatus(p: ProxyRecord) {
+    const next = p.status === 'active' ? 'inactive' : 'active';
+    setBusy(`status:${p.id}`);
+    try {
+      const res = await apiFetch(`/api/settings/proxies/${p.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: next }),
+      });
+      if (!res.ok) throw new Error(await res.text());
+      showToast(next === 'active' ? 'Proxy enabled' : 'Proxy disabled');
+      await load();
+    } catch (err) {
+      showToast(`Could not change status: ${err instanceof Error ? err.message : 'unknown error'}`);
     } finally {
       setBusy(null);
     }
@@ -129,6 +184,7 @@ export default function ProxySettingsPanel({ providers, apiFetch, showToast }: P
       const res = await apiFetch(`/api/settings/proxies/${id}`, { method: 'DELETE' });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       showToast('Proxy removed');
+      setConfirmDelete(null);
       await load();
     } catch (err) {
       showToast(`Could not remove proxy: ${err instanceof Error ? err.message : 'unknown error'}`);
@@ -205,7 +261,17 @@ export default function ProxySettingsPanel({ providers, apiFetch, showToast }: P
         </div>
         <button
           type="button"
-          onClick={() => setShowForm((v) => !v)}
+          onClick={() => {
+            if (showForm) {
+              setShowForm(false);
+              setEditingId(null);
+              setForm(EMPTY_FORM);
+            } else {
+              setEditingId(null);
+              setForm(EMPTY_FORM);
+              setShowForm(true);
+            }
+          }}
           className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 shadow-2xs hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
         >
           <Plus className="h-3.5 w-3.5" />
@@ -215,6 +281,16 @@ export default function ProxySettingsPanel({ providers, apiFetch, showToast }: P
 
       {showForm && (
         <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-800 dark:bg-slate-900/50">
+          <div className="mb-3 flex items-center gap-2">
+            <span className="text-xs font-semibold">
+              {editingId ? 'Edit proxy' : 'New proxy'}
+            </span>
+            {editingId && (
+              <span className="rounded-full bg-amber-500/10 px-2 py-0.5 text-[10px] font-semibold text-amber-600 dark:text-amber-400">
+                Editing
+              </span>
+            )}
+          </div>
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
             <label className="col-span-2 flex flex-col gap-1 sm:col-span-1">
               <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Name</span>
@@ -266,12 +342,18 @@ export default function ProxySettingsPanel({ providers, apiFetch, showToast }: P
               />
             </label>
             <label className="flex flex-col gap-1">
-              <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Password</span>
+              <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                Password
+                {editingId && (
+                  <span className="ml-1 font-normal text-slate-400">(blank = keep current)</span>
+                )}
+              </span>
               <input
                 type="password"
                 value={form.password}
                 onChange={(e) => setForm({ ...form, password: e.target.value })}
                 autoComplete="new-password"
+                placeholder={editingId ? 'unchanged' : ''}
                 className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
               />
             </label>
@@ -279,18 +361,19 @@ export default function ProxySettingsPanel({ providers, apiFetch, showToast }: P
           <div className="mt-3 flex items-center gap-2">
             <button
               type="button"
-              onClick={handleCreate}
-              disabled={busy === 'create'}
+              onClick={handleSave}
+              disabled={busy === 'save'}
               className="flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
             >
-              {busy === 'create' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
-              <span>Save</span>
+              {busy === 'save' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
+              <span>{editingId ? 'Update' : 'Save'}</span>
             </button>
             <button
               type="button"
               onClick={() => {
                 setForm(EMPTY_FORM);
                 setShowForm(false);
+                setEditingId(null);
               }}
               className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-600 dark:border-slate-700 dark:text-slate-300"
             >
@@ -340,6 +423,11 @@ export default function ProxySettingsPanel({ providers, apiFetch, showToast }: P
                         Global
                       </span>
                     )}
+                    {p.status !== 'active' && (
+                      <span className="rounded-full bg-slate-500/10 px-2 py-0.5 text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+                        {p.status === 'error' ? 'Error' : 'Disabled'}
+                      </span>
+                    )}
                   </div>
                   <div className="flex items-center gap-1.5">
                     <button
@@ -367,12 +455,68 @@ export default function ProxySettingsPanel({ providers, apiFetch, showToast }: P
                     </button>
                     <button
                       type="button"
-                      onClick={() => handleDelete(p.id)}
-                      disabled={busy === p.id}
-                      className="rounded-lg border border-rose-200 px-2 py-1 text-[11px] font-semibold text-rose-600 hover:bg-rose-50 disabled:opacity-50 dark:border-rose-900 dark:hover:bg-rose-950"
+                      onClick={() => startEdit(p)}
+                      title="Edit host, port, or credentials"
+                      className="flex items-center gap-1 rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                     >
-                      {busy === p.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <Trash2 className="h-3 w-3" />}
+                      <Pencil className="h-3 w-3" />
+                      <span>Edit</span>
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => toggleStatus(p)}
+                      disabled={busy === `status:${p.id}`}
+                      title={
+                        p.status === 'active'
+                          ? 'Disable: stop routing through this proxy, keeping its assignments'
+                          : 'Enable this proxy'
+                      }
+                      className="flex items-center gap-1 rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                    >
+                      {busy === `status:${p.id}` ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Power
+                          className={`h-3 w-3 ${
+                            p.status === 'active' ? 'text-emerald-500' : 'text-slate-400'
+                          }`}
+                        />
+                      )}
+                      <span>{p.status === 'active' ? 'Disable' : 'Enable'}</span>
+                    </button>
+                    {confirmDelete === p.id ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => handleDelete(p.id)}
+                          disabled={busy === p.id}
+                          className="flex items-center gap-1 rounded-lg bg-rose-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                        >
+                          {busy === p.id ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Trash2 className="h-3 w-3" />
+                          )}
+                          <span>Confirm</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDelete(null)}
+                          className="rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-600 dark:border-slate-700 dark:text-slate-300"
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDelete(p.id)}
+                        title="Delete this proxy and its assignments"
+                        className="rounded-lg border border-rose-200 px-2 py-1 text-[11px] font-semibold text-rose-600 hover:bg-rose-50 dark:border-rose-900 dark:hover:bg-rose-950"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    )}
                   </div>
                 </div>
 
