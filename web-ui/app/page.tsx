@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import LoginScreen from './LoginScreen';
+import ProxySettingsPanel from './ProxySettingsPanel';
 import {
   Activity,
   Globe,
@@ -2984,11 +2985,12 @@ wire_api = "responses"`;
                       <div className="flex flex-wrap items-center gap-2">
                         <button
                           type="button"
-                          onClick={() => showToast('Distributed proxies across active pool')}
+                          onClick={() => setActiveTab('settings')}
                           className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 shadow-2xs hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                          title="Configure egress proxies in Settings"
                         >
                           <Shuffle className="h-3.5 w-3.5 text-slate-400" />
-                          <span>Distribute Proxies</span>
+                          <span>Egress Proxies</span>
                         </button>
 
                         <button
@@ -4118,6 +4120,12 @@ wire_api = "responses"`;
                 <p className="text-xs text-slate-500 dark:text-slate-400">Configure global model aliases, thinking token budgets, proactive refresh, and database backups</p>
               </div>
             </div>
+
+            <ProxySettingsPanel
+              providers={providers.map(p => p.id)}
+              apiFetch={apiFetch}
+              showToast={showToast}
+            />
 
             <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
               {/* OmniRoute Sync & Cooldown Actions */}

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ziuus/goroute/pkg/affinity"
+	"github.com/ziuus/goroute/pkg/netx"
 	"github.com/ziuus/goroute/pkg/pool"
 	"github.com/ziuus/goroute/pkg/providers"
 	"github.com/ziuus/goroute/pkg/rtk"
@@ -152,10 +153,13 @@ func NewProviderWithAccounts(id string, accounts []*Account) *Provider {
 		id:       id,
 		accounts: accounts,
 		client: &http.Client{
-			Transport: &http.Transport{
+			// netx applies the configured proxy (global or per-provider) so a
+			// SOCKS5 egress hop needs no per-provider plumbing.
+			Transport: netx.NewTransport(netx.TransportOptions{
+				ProviderID:            id,
 				ResponseHeaderTimeout: 300 * time.Second,
 				IdleConnTimeout:       120 * time.Second,
-			},
+			}),
 			Timeout: 0,
 		},
 	}
@@ -281,7 +285,7 @@ func (p *Provider) TestAccount(ctx context.Context, accountID string) error {
 		"profileArn": profileArn,
 		"conversationState": map[string]interface{}{
 			"chatTriggerType": "MANUAL",
-			"conversationId": fmt.Sprintf("probe-%d", time.Now().UnixNano()),
+			"conversationId":  fmt.Sprintf("probe-%d", time.Now().UnixNano()),
 			"currentMessage": map[string]interface{}{
 				"userInputMessage": map[string]interface{}{
 					"content": "ping",
@@ -370,7 +374,7 @@ type kiroAssistMsg struct {
 }
 
 type kiroHistoryTurn struct {
-	UserInputMessage        *kiroUserMsg   `json:"userInputMessage,omitempty"`
+	UserInputMessage         *kiroUserMsg   `json:"userInputMessage,omitempty"`
 	AssistantResponseMessage *kiroAssistMsg `json:"assistantResponseMessage,omitempty"`
 }
 
@@ -621,197 +625,197 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 		pr, pw := io.Pipe()
 
 		go func() {
-		defer resp.Body.Close()
-		defer pw.Close()
+			defer resp.Body.Close()
+			defer pw.Close()
 
-		created := time.Now().Unix()
-		respID := fmt.Sprintf("chatcmpl-kiro-%d", time.Now().UnixNano())
+			created := time.Now().Unix()
+			respID := fmt.Sprintf("chatcmpl-kiro-%d", time.Now().UnixNano())
 
-		// Read buffer for eventstream
-		buf := make([]byte, 0, 64*1024)
-		readBuf := make([]byte, 4096)
-		toolCallIdx := -1
-		seenToolIDs := make(map[string]int)
+			// Read buffer for eventstream
+			buf := make([]byte, 0, 64*1024)
+			readBuf := make([]byte, 4096)
+			toolCallIdx := -1
+			seenToolIDs := make(map[string]int)
 
-		for {
-			n, rErr := resp.Body.Read(readBuf)
-			if n > 0 {
-				buf = append(buf, readBuf[:n]...)
+			for {
+				n, rErr := resp.Body.Read(readBuf)
+				if n > 0 {
+					buf = append(buf, readBuf[:n]...)
 
-				// Process complete event frames
-				for len(buf) >= 16 {
-					totalLen := binary.BigEndian.Uint32(buf[0:4])
-					if totalLen < 16 || totalLen > 10*1024*1024 {
-						// Malformed, skip
-						buf = buf[1:]
-						continue
-					}
-					if uint32(len(buf)) < totalLen {
-						// Wait for complete frame
-						break
-					}
-
-					headersLen := binary.BigEndian.Uint32(buf[4:8])
-					frame := buf[:totalLen]
-					buf = buf[totalLen:]
-
-					// Parse headers
-					var eventType string
-					offset := 12
-					headerEnd := int(12 + headersLen)
-					for offset < headerEnd && offset < len(frame) {
-						nameLen := int(frame[offset])
-						offset++
-						if offset+nameLen > len(frame) {
+					// Process complete event frames
+					for len(buf) >= 16 {
+						totalLen := binary.BigEndian.Uint32(buf[0:4])
+						if totalLen < 16 || totalLen > 10*1024*1024 {
+							// Malformed, skip
+							buf = buf[1:]
+							continue
+						}
+						if uint32(len(buf)) < totalLen {
+							// Wait for complete frame
 							break
 						}
-						headerName := string(frame[offset : offset+nameLen])
-						offset += nameLen
-						if offset >= len(frame) {
-							break
-						}
-						headerType := frame[offset]
-						offset++
-						if headerType == 7 { // String type
-							if offset+2 > len(frame) {
+
+						headersLen := binary.BigEndian.Uint32(buf[4:8])
+						frame := buf[:totalLen]
+						buf = buf[totalLen:]
+
+						// Parse headers
+						var eventType string
+						offset := 12
+						headerEnd := int(12 + headersLen)
+						for offset < headerEnd && offset < len(frame) {
+							nameLen := int(frame[offset])
+							offset++
+							if offset+nameLen > len(frame) {
 								break
 							}
-							valLen := int(binary.BigEndian.Uint16(frame[offset : offset+2]))
-							offset += 2
-							if offset+valLen > len(frame) {
+							headerName := string(frame[offset : offset+nameLen])
+							offset += nameLen
+							if offset >= len(frame) {
 								break
 							}
-							val := string(frame[offset : offset+valLen])
-							offset += valLen
-							if headerName == ":event-type" {
-								eventType = val
+							headerType := frame[offset]
+							offset++
+							if headerType == 7 { // String type
+								if offset+2 > len(frame) {
+									break
+								}
+								valLen := int(binary.BigEndian.Uint16(frame[offset : offset+2]))
+								offset += 2
+								if offset+valLen > len(frame) {
+									break
+								}
+								val := string(frame[offset : offset+valLen])
+								offset += valLen
+								if headerName == ":event-type" {
+									eventType = val
+								}
+							} else {
+								break
 							}
-						} else {
-							break
 						}
-					}
 
-					// Parse payload
-					payloadStart := 12 + int(headersLen)
-					payloadEnd := int(totalLen) - 4
-					if payloadEnd > payloadStart && payloadEnd <= len(frame) {
-						payloadBytes := frame[payloadStart:payloadEnd]
-						if eventType == "assistantResponseEvent" {
-							var evt struct {
-								Content string `json:"content"`
-							}
-							if err := json.Unmarshal(payloadBytes, &evt); err == nil && evt.Content != "" {
-								chunk := map[string]interface{}{
-									"id":      respID,
-									"object":  "chat.completion.chunk",
-									"created": created,
-									"model":   modelID,
-									"choices": []map[string]interface{}{
-										{
-											"index": 0,
-											"delta": map[string]string{
-												"content": evt.Content,
+						// Parse payload
+						payloadStart := 12 + int(headersLen)
+						payloadEnd := int(totalLen) - 4
+						if payloadEnd > payloadStart && payloadEnd <= len(frame) {
+							payloadBytes := frame[payloadStart:payloadEnd]
+							if eventType == "assistantResponseEvent" {
+								var evt struct {
+									Content string `json:"content"`
+								}
+								if err := json.Unmarshal(payloadBytes, &evt); err == nil && evt.Content != "" {
+									chunk := map[string]interface{}{
+										"id":      respID,
+										"object":  "chat.completion.chunk",
+										"created": created,
+										"model":   modelID,
+										"choices": []map[string]interface{}{
+											{
+												"index": 0,
+												"delta": map[string]string{
+													"content": evt.Content,
+												},
+												"finish_reason": nil,
 											},
-											"finish_reason": nil,
 										},
-									},
-								}
-								chunkBytes, _ := json.Marshal(chunk)
-								fmt.Fprintf(pw, "data: %s\n\n", string(chunkBytes))
-							}
-						} else if eventType == "toolUseEvent" {
-							var evt struct {
-								ToolUseId string      `json:"toolUseId"`
-								Name      string      `json:"name"`
-								Input     interface{} `json:"input"`
-							}
-							if err := json.Unmarshal(payloadBytes, &evt); err == nil && (evt.Name != "" || evt.ToolUseId != "") {
-								currentIdx := 0
-								if evt.ToolUseId != "" {
-									idx, exists := seenToolIDs[evt.ToolUseId]
-									if !exists {
-										toolCallIdx++
-										idx = toolCallIdx
-										seenToolIDs[evt.ToolUseId] = idx
 									}
-									currentIdx = idx
-								} else {
-									if toolCallIdx < 0 {
-										toolCallIdx = 0
-									}
-									currentIdx = toolCallIdx
+									chunkBytes, _ := json.Marshal(chunk)
+									fmt.Fprintf(pw, "data: %s\n\n", string(chunkBytes))
 								}
+							} else if eventType == "toolUseEvent" {
+								var evt struct {
+									ToolUseId string      `json:"toolUseId"`
+									Name      string      `json:"name"`
+									Input     interface{} `json:"input"`
+								}
+								if err := json.Unmarshal(payloadBytes, &evt); err == nil && (evt.Name != "" || evt.ToolUseId != "") {
+									currentIdx := 0
+									if evt.ToolUseId != "" {
+										idx, exists := seenToolIDs[evt.ToolUseId]
+										if !exists {
+											toolCallIdx++
+											idx = toolCallIdx
+											seenToolIDs[evt.ToolUseId] = idx
+										}
+										currentIdx = idx
+									} else {
+										if toolCallIdx < 0 {
+											toolCallIdx = 0
+										}
+										currentIdx = toolCallIdx
+									}
 
-								argsStr := ""
-								switch v := evt.Input.(type) {
-								case string:
-									if v != "null" {
-										argsStr = v
+									argsStr := ""
+									switch v := evt.Input.(type) {
+									case string:
+										if v != "null" {
+											argsStr = v
+										}
+									case nil:
+										argsStr = ""
+									default:
+										b, _ := json.Marshal(v)
+										s := string(b)
+										if s != "null" {
+											argsStr = s
+										}
 									}
-								case nil:
-									argsStr = ""
-								default:
-									b, _ := json.Marshal(v)
-									s := string(b)
-									if s != "null" {
-										argsStr = s
-									}
-								}
-								chunk := map[string]interface{}{
-									"id":      respID,
-									"object":  "chat.completion.chunk",
-									"created": created,
-									"model":   modelID,
-									"choices": []map[string]interface{}{
-										{
-											"index": 0,
-											"delta": map[string]interface{}{
-												"tool_calls": []map[string]interface{}{
-													{
-														"index": currentIdx,
-														"id":    evt.ToolUseId,
-														"type":  "function",
-														"function": map[string]string{
-															"name":      evt.Name,
-															"arguments": argsStr,
+									chunk := map[string]interface{}{
+										"id":      respID,
+										"object":  "chat.completion.chunk",
+										"created": created,
+										"model":   modelID,
+										"choices": []map[string]interface{}{
+											{
+												"index": 0,
+												"delta": map[string]interface{}{
+													"tool_calls": []map[string]interface{}{
+														{
+															"index": currentIdx,
+															"id":    evt.ToolUseId,
+															"type":  "function",
+															"function": map[string]string{
+																"name":      evt.Name,
+																"arguments": argsStr,
+															},
 														},
 													},
 												},
+												"finish_reason": "tool_calls",
 											},
-											"finish_reason": "tool_calls",
 										},
-									},
+									}
+									chunkBytes, _ := json.Marshal(chunk)
+									fmt.Fprintf(pw, "data: %s\n\n", string(chunkBytes))
 								}
-								chunkBytes, _ := json.Marshal(chunk)
-								fmt.Fprintf(pw, "data: %s\n\n", string(chunkBytes))
 							}
 						}
 					}
 				}
+				if rErr != nil {
+					break
+				}
 			}
-			if rErr != nil {
-				break
-			}
-		}
 
-		// Emit final finish chunk and DONE
-		finishChunk := map[string]interface{}{
-			"id":      respID,
-			"object":  "chat.completion.chunk",
-			"created": created,
-			"model":   modelID,
-			"choices": []map[string]interface{}{
-				{
-					"index":         0,
-					"delta":         map[string]string{},
-					"finish_reason": "stop",
+			// Emit final finish chunk and DONE
+			finishChunk := map[string]interface{}{
+				"id":      respID,
+				"object":  "chat.completion.chunk",
+				"created": created,
+				"model":   modelID,
+				"choices": []map[string]interface{}{
+					{
+						"index":         0,
+						"delta":         map[string]string{},
+						"finish_reason": "stop",
+					},
 				},
-			},
-		}
-		chunkBytes, _ := json.Marshal(finishChunk)
-		fmt.Fprintf(pw, "data: %s\n\n", string(chunkBytes))
-		fmt.Fprintf(pw, "data: [DONE]\n\n")
-	}()
+			}
+			chunkBytes, _ := json.Marshal(finishChunk)
+			fmt.Fprintf(pw, "data: %s\n\n", string(chunkBytes))
+			fmt.Fprintf(pw, "data: [DONE]\n\n")
+		}()
 
 		return pr, true, http.StatusOK, nil
 	}

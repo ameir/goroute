@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ziuus/goroute/pkg/netx"
 	"github.com/ziuus/goroute/pkg/providers"
 )
 
@@ -107,10 +108,13 @@ func NewProvider(id string, accounts []*Account) *Provider {
 		id:       id,
 		accounts: accounts,
 		client: &http.Client{
-			Transport: &http.Transport{
+			// netx applies the configured proxy (global or per-provider) so a
+			// SOCKS5 egress hop needs no per-provider plumbing.
+			Transport: netx.NewTransport(netx.TransportOptions{
+				ProviderID:            id,
 				ResponseHeaderTimeout: 300 * time.Second,
 				IdleConnTimeout:       120 * time.Second,
-			},
+			}),
 			Timeout: 0,
 		},
 		healthy: true,

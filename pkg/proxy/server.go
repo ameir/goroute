@@ -205,6 +205,9 @@ func (s *Server) setupRoutes() {
 	s.mux.Get("/api/settings/proxies", s.handleListProxies)
 	s.mux.Post("/api/settings/proxies", s.handleCreateProxy)
 	s.mux.Delete("/api/settings/proxies/{id}", s.handleDeleteProxy)
+	s.mux.Post("/api/settings/proxies/{id}/test", s.handleTestProxy)
+	s.mux.Put("/api/settings/proxies/assignment", s.handleSetProxyAssignment)
+	s.mux.Delete("/api/settings/proxies/assignment", s.handleClearProxyAssignment)
 	s.mux.Get("/api/settings/thinking-budget", s.handleGetThinkingBudget)
 	s.mux.Put("/api/settings/thinking-budget", s.handlePutThinkingBudget)
 	s.mux.Get("/api/settings/system-prompt", s.handleGetSystemPrompt)
@@ -675,11 +678,28 @@ func (s *Server) handleListProxies(w http.ResponseWriter, r *http.Request) {
 		items = []storage.ProxyRecord{}
 	}
 
+	// Passwords are never returned: a listing is not a credential read.
+	for i := range items {
+		if items[i].Password != "" {
+			items[i].Password = ""
+			items[i].HasPassword = true
+		}
+	}
+
+	assignments, err := store.ListAssignments()
+	if err != nil {
+		assignments = nil
+	}
+	if assignments == nil {
+		assignments = []storage.ProxyAssignment{}
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"items":         items,
 		"total":         len(items),
+		"assignments":   assignments,
 		"socks5Enabled": true,
 	})
 }
@@ -695,6 +715,16 @@ func (s *Server) handleCreateProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.Status == "" {
 		body.Status = "active"
+	}
+	switch body.Type {
+	case "socks5", "socks5h", "http", "https":
+	default:
+		http.Error(w, "invalid proxy type: want socks5, socks5h, http, or https", http.StatusBadRequest)
+		return
+	}
+	if body.Host == "" || body.Port <= 0 || body.Port > 65535 {
+		http.Error(w, "host and a valid port are required", http.StatusBadRequest)
+		return
 	}
 
 	store := storage.GetProxyStore()
@@ -4202,6 +4232,10 @@ func (s *Server) Reload() error {
 	}
 
 	st, _ := store.NewStore(s.storePath, "goroute-default-key")
+
+	// Re-install the proxy resolver so assignments changed since the last
+	// reload take effect on the transports built below.
+	installProxyResolver()
 
 	s.router.Clear()
 	resilience.GlobalCooldown.Reset("")

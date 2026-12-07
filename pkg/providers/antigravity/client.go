@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ziuus/goroute/pkg/affinity"
+	"github.com/ziuus/goroute/pkg/netx"
 	"github.com/ziuus/goroute/pkg/pool"
 	"github.com/ziuus/goroute/pkg/providers"
 	"github.com/ziuus/goroute/pkg/resilience"
@@ -43,10 +44,13 @@ func NewProvider(id string, accounts []*Account) *Provider {
 		accounts: accounts,
 		baseURL:  CloudCodeAPIBaseURL,
 		client: &http.Client{
-			Transport: &http.Transport{
+			// netx applies the configured proxy (global or per-provider) so a
+			// SOCKS5 egress hop needs no per-provider plumbing.
+			Transport: netx.NewTransport(netx.TransportOptions{
+				ProviderID:            id,
 				ResponseHeaderTimeout: 300 * time.Second,
 				IdleConnTimeout:       120 * time.Second,
-			},
+			}),
 			Timeout: 0,
 		},
 	}
