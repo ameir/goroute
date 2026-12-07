@@ -18,6 +18,7 @@ import (
 	"github.com/ziuus/goroute/pkg/fast"
 	"github.com/ziuus/goroute/pkg/providers"
 	"github.com/ziuus/goroute/pkg/resilience"
+	"github.com/ziuus/goroute/pkg/trace"
 	"github.com/ziuus/goroute/pkg/translator"
 )
 
@@ -58,17 +59,88 @@ type cascadeState struct {
 	exhaustedProviders map[string]bool
 	providerID         string
 	model              string
+	elapsedMs          int64
+	start              time.Time
 }
 
 func (s *cascadeState) meta() *RouteMeta {
 	if s.providerID == "" && s.model == "" {
 		return nil
 	}
-	return &RouteMeta{ProviderID: s.providerID, Model: s.model}
+	return &RouteMeta{ProviderID: s.providerID, Model: s.model, ElapsedMs: s.elapsedMs}
+}
+
+// requestBudgetMs is the total end-to-end budget for one request's cascade.
+// Configurable via GOROUTE_REQUEST_TIMEOUT_MS.
+func requestBudgetMs() int64 {
+	if v := os.Getenv("GOROUTE_REQUEST_TIMEOUT_MS"); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+			return n
+		}
+	}
+	// Default budget is 30s, but never less than 2x the per-attempt timeout so
+	// raising GOROUTE_SLOW_RESPONSE_MS (e.g. to 30s for opencode-cli) isn't
+	// undercut by the global cap.
+	budget := int64(30000)
+	if min := slowResponseMs() * 2; min > budget {
+		budget = min
+	}
+	return budget
 }
 
 func newCascadeState() *cascadeState {
-	return &cascadeState{exhaustedProviders: make(map[string]bool)}
+	return &cascadeState{exhaustedProviders: make(map[string]bool), start: time.Now()}
+}
+
+// slowResponseMs is the response-time threshold (ms) above which a target is
+// counted as a failure and failed over. Configurable via GOROUTE_SLOW_RESPONSE_MS.
+func slowResponseMs() int64 {
+	if v := os.Getenv("GOROUTE_SLOW_RESPONSE_MS"); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 30000
+}
+
+// upstreamResult is the outcome of a single upstream call.
+type upstreamResult struct {
+	body     io.ReadCloser
+	isStream bool
+	status   int
+	err      error
+	timedOut bool
+}
+
+// callUpstream invokes fn with a hard timeout. If fn has not returned a
+// successful response by the timeout, the call context is cancelled (aborting
+// the request so it can't hang) and timedOut is set. A successful response
+// stops the timer so an already-returned stream is not cut.
+func callUpstream(ctx context.Context, timeout time.Duration, fn func(context.Context) (io.ReadCloser, bool, int, error)) upstreamResult {
+	cctx, cancel := context.WithCancel(ctx)
+	var mu sync.Mutex
+	var timedOut int32
+	done := false
+	timer := time.AfterFunc(timeout, func() {
+		mu.Lock()
+		if !done {
+			atomic.StoreInt32(&timedOut, 1)
+			cancel()
+		}
+		mu.Unlock()
+	})
+	body, isStream, status, err := fn(cctx)
+	mu.Lock()
+	done = true
+	success := err == nil && status >= 200 && status < 400
+	if success {
+		timer.Stop()
+	}
+	mu.Unlock()
+	if !success {
+		cancel()
+	}
+	return upstreamResult{body: body, isStream: isStream, status: status, err: err, timedOut: atomic.LoadInt32(&timedOut) == 1}
 }
 
 // isTransientStatus reports whether an HTTP status is worth an in-place retry.
@@ -554,6 +626,7 @@ func (r *Router) orderTargets(combo *Combo) []Target {
 type RouteMeta struct {
 	ProviderID string
 	Model      string
+	ElapsedMs  int64
 }
 
 func (r *Router) Execute(ctx context.Context, req *providers.ChatRequest) (io.ReadCloser, bool, int, error) {
@@ -795,8 +868,24 @@ func (r *Router) executeComboRecursive(ctx context.Context, combo *Combo, req *p
 			translator.SanitizeChatRequest(prov.ID(), prov.Type(), &targetReq)
 
 			start := time.Now()
-			body, isStream, statusCode, err := prov.ChatCompletion(ctx, &targetReq)
+			timeout := time.Duration(slowResponseMs()) * time.Millisecond
+			res := callUpstream(ctx, timeout, func(c context.Context) (io.ReadCloser, bool, int, error) {
+				return prov.ChatCompletion(c, &targetReq)
+			})
+			body, isStream, statusCode, err := res.body, res.isStream, res.status, res.err
 			elapsedMs := time.Since(start).Milliseconds()
+
+			if res.timedOut {
+				log.Printf("[GoRoute] trace=%s Timeout: %s/%s exceeded %s, counting as failure", trace.FromContext(ctx), target.ProviderID, target.Model, timeout)
+				cb.RecordFailure()
+				resilience.GlobalCooldown.MarkCooldown(target.ProviderID, target.Model, 0, "timeout", timeout)
+				lastErr = fmt.Errorf("timeout: %s/%s exceeded %s", target.ProviderID, target.Model, timeout)
+				lastStatus = http.StatusGatewayTimeout
+				if body != nil {
+					body.Close()
+				}
+				break
+			}
 
 			if ctx.Err() != nil || errors.Is(err, context.Canceled) || statusCode == 499 {
 				if body != nil {
@@ -831,8 +920,17 @@ func (r *Router) executeComboRecursive(ctx context.Context, combo *Combo, req *p
 
 			// If success (2xx or 3xx), record latency telemetry and return immediately
 			if statusCode >= 200 && statusCode < 400 {
+				if elapsedMs > slowResponseMs() {
+					log.Printf("[GoRoute] Slow response: %s/%s took %dms (>%dms), counting as failure", target.ProviderID, target.Model, elapsedMs, slowResponseMs())
+					cb.RecordFailure()
+					resilience.GlobalCooldown.MarkCooldown(target.ProviderID, target.Model, 0, "slow response", time.Duration(slowResponseMs())*time.Millisecond)
+					lastErr = fmt.Errorf("slow response: %s/%s took %dms", target.ProviderID, target.Model, elapsedMs)
+					lastStatus = statusCode
+					body.Close()
+					break
+				}
 				r.RecordTargetLatency(target.ProviderID, target.Model, elapsedMs)
-				state.providerID, state.model = target.ProviderID, target.Model
+				state.providerID, state.model, state.elapsedMs = target.ProviderID, target.Model, elapsedMs
 				return body, isStream, statusCode, nil
 			}
 
@@ -963,15 +1061,26 @@ func (r *Router) executeDirect(ctx context.Context, req *providers.ChatRequest, 
 	if len(parts) == 2 {
 		provID := parts[0]
 		modelName := parts[1]
-		if prov, ok := r.providers[provID]; ok {
+		prov, ok := r.providers[provID]
+		if !ok && provID == "opencode" {
+			for _, p := range r.providers {
+				if p.Type() == "opencode-cli" {
+					prov, ok = p, true
+					break
+				}
+			}
+		}
+		if ok {
 			targetReq := *req
-			targetReq.Model = modelName
+			if prov.Type() != "opencode-cli" {
+				targetReq.Model = modelName
+			}
 			translator.SanitizeChatRequest(prov.ID(), prov.Type(), &targetReq)
 			start := time.Now()
 			body, isStream, statusCode, err := prov.ChatCompletion(ctx, &targetReq)
 			if err == nil && statusCode >= 200 && statusCode < 400 {
 				r.RecordTargetLatency(provID, modelName, time.Since(start).Milliseconds())
-				state.providerID, state.model = provID, modelName
+				state.providerID, state.model, state.elapsedMs = provID, modelName, time.Since(start).Milliseconds()
 			}
 			return body, isStream, statusCode, err
 		}
@@ -1005,7 +1114,22 @@ func (r *Router) executeDirect(ctx context.Context, req *providers.ChatRequest, 
 			targetReq := *req
 			translator.SanitizeChatRequest(p.ID(), p.Type(), &targetReq)
 			start := time.Now()
-			body, isStream, statusCode, err := p.ChatCompletion(ctx, &targetReq)
+			timeout := time.Duration(slowResponseMs()) * time.Millisecond
+			res := callUpstream(ctx, timeout, func(c context.Context) (io.ReadCloser, bool, int, error) {
+				return p.ChatCompletion(c, &targetReq)
+			})
+			body, isStream, statusCode, err := res.body, res.isStream, res.status, res.err
+			if res.timedOut {
+				log.Printf("[GoRoute] trace=%s Timeout: %s/%s exceeded %s, counting as failure", trace.FromContext(ctx), p.ID(), req.Model, timeout)
+				cb.RecordFailure()
+				resilience.GlobalCooldown.MarkCooldown(p.ID(), req.Model, 0, "timeout", timeout)
+				lastErr = fmt.Errorf("timeout: %s/%s exceeded %s", p.ID(), req.Model, timeout)
+				lastStatus = http.StatusGatewayTimeout
+				if body != nil {
+					body.Close()
+				}
+				break
+			}
 			if ctx.Err() != nil || errors.Is(err, context.Canceled) || statusCode == 499 {
 				if body != nil {
 					body.Close()
@@ -1013,9 +1137,18 @@ func (r *Router) executeDirect(ctx context.Context, req *providers.ChatRequest, 
 				return nil, false, 499, ctx.Err()
 			}
 			if err == nil && statusCode >= 200 && statusCode < 400 {
+				if time.Since(start).Milliseconds() > slowResponseMs() {
+					log.Printf("[GoRoute] Slow response: %s/%s took %dms (>%dms), counting as failure", p.ID(), req.Model, time.Since(start).Milliseconds(), slowResponseMs())
+					cb.RecordFailure()
+					resilience.GlobalCooldown.MarkCooldown(p.ID(), req.Model, 0, "slow response", time.Duration(slowResponseMs())*time.Millisecond)
+					lastErr = fmt.Errorf("slow response: %s/%s", p.ID(), req.Model)
+					lastStatus = statusCode
+					body.Close()
+					break
+				}
 				r.RecordTargetLatency(p.ID(), req.Model, time.Since(start).Milliseconds())
 				cb.RecordSuccess()
-				state.providerID, state.model = p.ID(), req.Model
+				state.providerID, state.model, state.elapsedMs = p.ID(), req.Model, time.Since(start).Milliseconds()
 				return body, isStream, statusCode, nil
 			}
 			errMsg := "executeDirect failover"
