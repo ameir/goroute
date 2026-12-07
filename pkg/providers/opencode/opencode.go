@@ -89,10 +89,17 @@ func affinityKey(sessionID string) string {
 	return strings.TrimPrefix(sessionID, "ses_")
 }
 
-// ProjectID derives a project id for a directory the way the CLI does: a
-// "prj_" prefix followed by a 56 character base62 identifier. We hash the
-// canonical directory with SHA-256 and map each byte into the base62 alphabet,
-// which keeps it stable for the same directory.
+// ProjectID returns a project id for a directory, shaped like the CLI's
+// "prj_" + base62 identifiers.
+//
+// OpenCode itself resolves the id from the git repo (remote URL, an
+// "opencode" marker file, or the root commit) or from a hash of the canonical
+// directory, with the result cached in its SQLite database. The exact hash
+// input is not published, and reverse-engineering it from the bundled binary
+// was inconclusive, so this is a best-effort approximation: a stable SHA-256
+// mapping of the canonical path. It is consistent per directory, which is what
+// the x-opencode-project header needs, but it will not match the CLI's id for
+// the same directory.
 func ProjectID(dir string) string {
 	if strings.TrimSpace(dir) == "" {
 		return ProjectGlobal
