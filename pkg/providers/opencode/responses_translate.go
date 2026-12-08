@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -333,17 +334,18 @@ func translateResponsesStream(r io.ReadCloser, model string) io.ReadCloser {
 				// token-limit truncation to OpenAI's "length" so clients can tell a
 				// short model answer apart from a hard cutoff.
 				reason := responsesIncompleteReason(ev)
-				if finishReason != "tool_calls" {
-					if reason == "max_output_tokens" || reason == "max_tokens" {
-						finishReason = "length"
-					} else {
-						finishReason = "stop"
-					}
+				mapped := "stop"
+				if finishReason == "tool_calls" {
+					mapped = finishReason
+				} else if reason == "max_output_tokens" || reason == "max_tokens" {
+					mapped = "length"
 				}
-				chunk(map[string]interface{}{}, finishReason)
+				log.Printf("[opencode] model=%s response.incomplete reason=%q finish_reason=%s", model, reason, mapped)
+				chunk(map[string]interface{}{}, mapped)
 				fmt.Fprint(pw, "data: [DONE]\n\n")
 				return
 			case "response.failed":
+				log.Printf("[opencode] model=%s response.failed: %s", model, responsesEventError(ev))
 				chunk(map[string]interface{}{}, "error")
 				fmt.Fprint(pw, "data: [DONE]\n\n")
 				return
@@ -418,6 +420,23 @@ func responsesTextFromSSE(r io.Reader) (string, error) {
 			return b.String(), err
 		}
 	}
+}
+
+// responsesEventError extracts an error message from a failed Responses event.
+func responsesEventError(ev map[string]interface{}) string {
+	if e, ok := ev["error"].(map[string]interface{}); ok {
+		if m, _ := e["message"].(string); m != "" {
+			return m
+		}
+	}
+	if r, ok := ev["response"].(map[string]interface{}); ok {
+		if e, ok := r["error"].(map[string]interface{}); ok {
+			if m, _ := e["message"].(string); m != "" {
+				return m
+			}
+		}
+	}
+	return "unknown error"
 }
 
 // responsesIncompleteReason extracts the truncation reason from a
