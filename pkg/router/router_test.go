@@ -71,7 +71,7 @@ func TestRouterFailoverCascade(t *testing.T) {
 		},
 	}
 
-	body, _, status, err := r.Execute(context.Background(), req)
+	body, _, status, meta, err := r.ExecuteEx(context.Background(), req)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -79,6 +79,9 @@ func TestRouterFailoverCascade(t *testing.T) {
 
 	if status != http.StatusOK {
 		t.Errorf("expected status 200, got %d", status)
+	}
+	if meta == nil || meta.ProviderID != "backup" || meta.Retries != 0 {
+		t.Errorf("expected backup route meta with retries=0, got %+v", meta)
 	}
 
 	resp, _ := io.ReadAll(body)
@@ -131,7 +134,7 @@ func TestRouterTransientRetryBeforeFailover(t *testing.T) {
 		{ProviderID: "backup", Model: "claude-3-7-sonnet"},
 	})
 
-	body, _, status, err := r.Execute(context.Background(), &providers.ChatRequest{
+	body, _, status, meta, err := r.ExecuteEx(context.Background(), &providers.ChatRequest{
 		Model:    "retry-combo",
 		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
 	})
@@ -142,6 +145,9 @@ func TestRouterTransientRetryBeforeFailover(t *testing.T) {
 
 	if status != http.StatusOK {
 		t.Errorf("expected 200 after in-place retry, got %d", status)
+	}
+	if meta == nil || meta.ProviderID != "flaky" || meta.Retries != 1 {
+		t.Errorf("expected flaky route meta with retries=1, got %+v", meta)
 	}
 	resp, _ := io.ReadAll(body)
 	if !strings.Contains(string(resp), "success from flaky") {
@@ -169,7 +175,7 @@ func TestRouterRateLimitRetryBeforeFailover(t *testing.T) {
 	})
 
 	start := time.Now()
-	body, _, status, err := r.Execute(context.Background(), &providers.ChatRequest{
+	body, _, status, meta, err := r.ExecuteEx(context.Background(), &providers.ChatRequest{
 		Model:    "retry-429-combo",
 		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
 	})
@@ -181,6 +187,9 @@ func TestRouterRateLimitRetryBeforeFailover(t *testing.T) {
 
 	if status != http.StatusOK {
 		t.Errorf("expected 200 after 429 retry, got %d", status)
+	}
+	if meta == nil || meta.ProviderID != "flaky-429" || meta.Retries != 1 {
+		t.Errorf("expected flaky-429 route meta with retries=1, got %+v", meta)
 	}
 	if elapsed < rateLimitRetryDelay {
 		t.Errorf("expected at least %s before retry, got %s", rateLimitRetryDelay, elapsed)
@@ -204,7 +213,7 @@ func TestRouterDirectProviderRateLimitRetry(t *testing.T) {
 	r.RegisterProvider(flaky)
 
 	start := time.Now()
-	body, _, status, err := r.Execute(context.Background(), &providers.ChatRequest{
+	body, _, status, meta, err := r.ExecuteEx(context.Background(), &providers.ChatRequest{
 		Model:    "direct-429/claude-3-7-sonnet",
 		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
 	})
@@ -216,6 +225,9 @@ func TestRouterDirectProviderRateLimitRetry(t *testing.T) {
 
 	if status != http.StatusOK {
 		t.Errorf("expected 200 after direct 429 retry, got %d", status)
+	}
+	if meta == nil || meta.ProviderID != "direct-429" || meta.Retries != 1 {
+		t.Errorf("expected direct-429 route meta with retries=1, got %+v", meta)
 	}
 	if elapsed < rateLimitRetryDelay {
 		t.Errorf("expected at least %s before retry, got %s", rateLimitRetryDelay, elapsed)

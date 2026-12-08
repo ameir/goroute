@@ -55,7 +55,11 @@ func comboRetryDelay() time.Duration {
 // including nested combos, so a single Execute shares one attempt budget and
 // one set of quota-exhausted providers (OmniRoute parity: exhaustedProviders).
 type cascadeState struct {
+	// attempts counts every upstream call (first tries, failovers, and retries)
+	// for the maxComboAttempts budget. retries is different: it is set only on
+	// success to the number of in-place retries used by the serving target.
 	attempts           int
+	retries            int
 	exhaustedProviders map[string]bool
 	providerID         string
 	model              string
@@ -67,7 +71,7 @@ func (s *cascadeState) meta() *RouteMeta {
 	if s.providerID == "" && s.model == "" {
 		return nil
 	}
-	return &RouteMeta{ProviderID: s.providerID, Model: s.model, ElapsedMs: s.elapsedMs}
+	return &RouteMeta{ProviderID: s.providerID, Model: s.model, ElapsedMs: s.elapsedMs, Retries: s.retries}
 }
 
 func newCascadeState() *cascadeState {
@@ -133,19 +137,20 @@ type providerCallFunc func(context.Context) (io.ReadCloser, bool, int, error)
 // callWithRateLimitRetry invokes fn once. If it replies HTTP 429, it waits
 // 1.5s and retries exactly once before returning the final result to callers,
 // so the first 429 is not recorded as a failure/cooldown.
-func callWithRateLimitRetry(ctx context.Context, providerLabel string, fn providerCallFunc) (io.ReadCloser, bool, int, error) {
+func callWithRateLimitRetry(ctx context.Context, providerLabel string, fn providerCallFunc) (io.ReadCloser, bool, int, error, bool) {
 	body, isStream, status, err := fn(ctx)
 	if status != http.StatusTooManyRequests || ctx.Err() != nil {
-		return body, isStream, status, err
+		return body, isStream, status, err, false
 	}
 	if body != nil {
 		body.Close()
 	}
 	log.Printf("[GoRoute] trace=%s Provider %s returned HTTP 429; waiting %s and retrying once", trace.FromContext(ctx), providerLabel, rateLimitRetryDelay)
 	if !sleepCtx(ctx, rateLimitRetryDelay) {
-		return nil, false, 499, ctx.Err()
+		return nil, false, 499, ctx.Err(), false
 	}
-	return fn(ctx)
+	body, isStream, status, err = fn(ctx)
+	return body, isStream, status, err, true
 }
 
 // callUpstreamWithRateLimitRetry is callWithRateLimitRetry for callUpstream
@@ -655,6 +660,7 @@ type RouteMeta struct {
 	ProviderID string
 	Model      string
 	ElapsedMs  int64
+	Retries    int
 }
 
 func (r *Router) Execute(ctx context.Context, req *providers.ChatRequest) (io.ReadCloser, bool, int, error) {
@@ -882,6 +888,8 @@ func (r *Router) executeComboRecursive(ctx context.Context, combo *Combo, req *p
 			continue
 		}
 
+		rateLimitRetries := 0
+
 		// Attempt this target with a bounded in-place retry for transient
 		// failures before failing over to the next target.
 		for attempt := 0; ; attempt++ {
@@ -902,6 +910,7 @@ func (r *Router) executeComboRecursive(ctx context.Context, combo *Combo, req *p
 			})
 			if res.rateLimitRetried {
 				state.attempts++
+				rateLimitRetries++
 				if state.attempts > maxComboAttempts {
 					if res.body != nil {
 						res.body.Close()
@@ -968,6 +977,7 @@ func (r *Router) executeComboRecursive(ctx context.Context, combo *Combo, req *p
 				cb.RecordSuccess()
 				r.RecordTargetLatency(target.ProviderID, target.Model, elapsedMs)
 				state.providerID, state.model, state.elapsedMs = target.ProviderID, target.Model, elapsedMs
+				state.retries = attempt + rateLimitRetries
 				return body, isStream, statusCode, nil
 			}
 
@@ -1114,9 +1124,14 @@ func (r *Router) executeDirect(ctx context.Context, req *providers.ChatRequest, 
 			}
 			translator.SanitizeChatRequest(prov.ID(), prov.Type(), &targetReq)
 			start := time.Now()
-			body, isStream, statusCode, err := callWithRateLimitRetry(ctx, provID+"/"+modelName, func(c context.Context) (io.ReadCloser, bool, int, error) {
+			body, isStream, statusCode, err, rateLimitRetried := callWithRateLimitRetry(ctx, provID+"/"+modelName, func(c context.Context) (io.ReadCloser, bool, int, error) {
 				return prov.ChatCompletion(c, &targetReq)
 			})
+			state.retries = 0
+			if rateLimitRetried {
+				state.retries = 1
+				state.attempts++
+			}
 			if err == nil && statusCode >= 200 && statusCode < 400 {
 				r.RecordTargetLatency(provID, modelName, time.Since(start).Milliseconds())
 				state.providerID, state.model, state.elapsedMs = provID, modelName, time.Since(start).Milliseconds()
@@ -1145,6 +1160,7 @@ func (r *Router) executeDirect(ctx context.Context, req *providers.ChatRequest, 
 		if !cb.AllowRequest() {
 			continue
 		}
+		rateLimitRetries := 0
 		for attempt := 0; ; attempt++ {
 			state.attempts++
 			if state.attempts > maxComboAttempts {
@@ -1159,6 +1175,7 @@ func (r *Router) executeDirect(ctx context.Context, req *providers.ChatRequest, 
 			})
 			if res.rateLimitRetried {
 				state.attempts++
+				rateLimitRetries++
 				if state.attempts > maxComboAttempts {
 					if res.body != nil {
 						res.body.Close()
@@ -1197,6 +1214,7 @@ func (r *Router) executeDirect(ctx context.Context, req *providers.ChatRequest, 
 				r.RecordTargetLatency(p.ID(), req.Model, time.Since(start).Milliseconds())
 				cb.RecordSuccess()
 				state.providerID, state.model, state.elapsedMs = p.ID(), req.Model, time.Since(start).Milliseconds()
+				state.retries = attempt + rateLimitRetries
 				return body, isStream, statusCode, nil
 			}
 			errMsg := "executeDirect failover"

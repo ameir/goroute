@@ -1959,11 +1959,13 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	execMs := time.Since(execStart).Milliseconds()
 	actualModel := chatReq.Model
 	providerID := ""
+	retries := 0
 	if routeMeta != nil {
 		if routeMeta.Model != "" {
 			actualModel = routeMeta.Model
 		}
 		providerID = routeMeta.ProviderID
+		retries = routeMeta.Retries
 	}
 	if err != nil {
 		// Attempt dynamic fallback cascade if chain is configured
@@ -1984,6 +1986,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 							actualModel = fbMeta.Model
 						}
 						providerID = fbMeta.ProviderID
+						retries = fbMeta.Retries
 					} else {
 						actualModel = fbModel
 					}
@@ -2019,7 +2022,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if routeMeta != nil && routeMeta.ElapsedMs > 0 {
 		targetMs = routeMeta.ElapsedMs
 	}
-	log.Printf("[GoRoute] trace=%s Upstream (%s/%s) returned status %d isStream=%v time=%dms", traceFrom(ctx), providerID, actualModel, statusCode, isStream, targetMs)
+	log.Printf("[GoRoute] trace=%s Upstream (%s/%s) returned status %d isStream=%v time=%dms retries=%d", traceFrom(ctx), providerID, actualModel, statusCode, isStream, targetMs, retries)
 
 	if statusCode >= 400 {
 		errBytes, _ := io.ReadAll(body)
