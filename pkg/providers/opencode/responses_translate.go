@@ -186,6 +186,10 @@ func translateResponsesStream(r io.ReadCloser, model string) io.ReadCloser {
 			b, _ := json.Marshal(ev)
 			fmt.Fprintf(pw, "data: %s\n\n", b)
 		}
+		toolIndex := map[string]int{} // output item id -> tool_call index
+		nextTool := 0
+		finishReason := "stop"
+
 		chunk(map[string]interface{}{"role": "assistant"}, nil)
 
 		scanner := bufio.NewScanner(r)
@@ -208,12 +212,109 @@ func translateResponsesStream(r io.ReadCloser, model string) io.ReadCloser {
 				if d, ok := ev["delta"].(string); ok && d != "" {
 					chunk(map[string]interface{}{"content": d}, nil)
 				}
-			case "response.completed", "response.failed", "response.incomplete":
+			case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
+				if d, ok := ev["delta"].(string); ok && d != "" {
+					chunk(map[string]interface{}{"reasoning_content": d}, nil)
+				}
+			case "response.output_item.added":
+				item, _ := ev["item"].(map[string]interface{})
+				if item == nil {
+					continue
+				}
+				if item["type"] == "function_call" {
+					id, _ := item["id"].(string)
+					callID, _ := item["call_id"].(string)
+					if callID == "" {
+						callID = id
+					}
+					name, _ := item["name"].(string)
+					idx := nextTool
+					if id != "" {
+						toolIndex[id] = idx
+					}
+					if callID != "" {
+						toolIndex[callID] = idx
+					}
+					nextTool++
+					chunk(map[string]interface{}{
+						"tool_calls": []map[string]interface{}{{
+							"index": idx,
+							"id":    callID,
+							"type":  "function",
+							"function": map[string]interface{}{
+								"name":      name,
+								"arguments": "",
+							},
+						}},
+					}, nil)
+					finishReason = "tool_calls"
+				}
+			case "response.function_call_arguments.delta":
+				d, _ := ev["delta"].(string)
+				if d == "" {
+					continue
+				}
+				itemID, _ := ev["item_id"].(string)
+				idx, ok := toolIndex[itemID]
+				if !ok {
+					// Fall back to output_index when present.
+					if oi, ok2 := ev["output_index"].(float64); ok2 {
+						idx = int(oi)
+						ok = true
+					}
+				}
+				if !ok {
+					idx = 0
+				}
+				chunk(map[string]interface{}{
+					"tool_calls": []map[string]interface{}{{
+						"index": idx,
+						"function": map[string]interface{}{
+							"arguments": d,
+						},
+					}},
+				}, nil)
+				finishReason = "tool_calls"
+			case "response.output_item.done":
+				item, _ := ev["item"].(map[string]interface{})
+				if item != nil && item["type"] == "function_call" {
+					finishReason = "tool_calls"
+					// Some backends only include full arguments at done.
+					args, _ := item["arguments"].(string)
+					id, _ := item["id"].(string)
+					callID, _ := item["call_id"].(string)
+					name, _ := item["name"].(string)
+					if args != "" {
+						idx, ok := toolIndex[id]
+						if !ok {
+							idx, ok = toolIndex[callID]
+						}
+						if !ok {
+							idx = nextTool
+							nextTool++
+						}
+						tc := map[string]interface{}{"index": idx, "function": map[string]interface{}{"arguments": args}}
+						if callID != "" {
+							tc["id"] = callID
+							tc["type"] = "function"
+							tc["function"].(map[string]interface{})["name"] = name
+						}
+						chunk(map[string]interface{}{"tool_calls": []map[string]interface{}{tc}}, nil)
+					}
+				}
+			case "response.completed", "response.incomplete":
+				chunk(map[string]interface{}{}, finishReason)
+				fmt.Fprint(pw, "data: [DONE]\n\n")
+				return
+			case "response.failed":
 				chunk(map[string]interface{}{}, "stop")
 				fmt.Fprint(pw, "data: [DONE]\n\n")
 				return
 			}
 		}
+		// Upstream ended without a terminal event; close the stream cleanly.
+		chunk(map[string]interface{}{}, finishReason)
+		fmt.Fprint(pw, "data: [DONE]\n\n")
 	}()
 	return pr
 }
