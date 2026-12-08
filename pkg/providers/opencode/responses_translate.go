@@ -46,7 +46,8 @@ func (p *Provider) fetchModelAPIs() map[string][]apiKind {
 	if err != nil {
 		return nil
 	}
-	p.applyHeaders(httpReq, p.nextKey(), newSessionID())
+	key, orgID := p.authForRequest()
+	p.applyHeaders(httpReq, key, newSessionID(), orgID)
 	resp, err := p.client.Do(httpReq)
 	if err != nil {
 		return nil
@@ -125,7 +126,7 @@ func (p *Provider) doResponses(req *providers.ChatRequest) (io.ReadCloser, bool,
 	}
 	body, _ := json.Marshal(payload)
 
-	key := p.nextKey()
+	key, orgID := p.authForRequest()
 	if key == "" {
 		key = PublicKey
 	}
@@ -135,7 +136,7 @@ func (p *Provider) doResponses(req *providers.ChatRequest) (io.ReadCloser, bool,
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "text/event-stream")
-	p.applyHeaders(httpReq, key, sessionID)
+	p.applyHeaders(httpReq, key, sessionID, orgID)
 
 	resp, err := p.client.Do(httpReq)
 	if err != nil {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha1"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -23,6 +24,7 @@ import (
 	"github.com/ziuus/goroute/pkg/netx"
 	"github.com/ziuus/goroute/pkg/pool"
 	"github.com/ziuus/goroute/pkg/providers"
+	_ "modernc.org/sqlite"
 )
 
 // UserAgent is the value the OpenCode CLI sends (du(n) in the binary):
@@ -221,6 +223,12 @@ type harnessConfig struct {
 	tools  []interface{}
 }
 
+type localOpenCodeCredential struct {
+	access  string
+	orgID   string
+	expires int64 // unix ms; 0 means unknown
+}
+
 type Provider struct {
 	id          string
 	baseURL     string
@@ -231,7 +239,9 @@ type Provider struct {
 	projectID   string
 	headers     map[string]string
 	apiCache    *modelAPIs
-	harness    harnessConfig
+	harness     harnessConfig
+	localCred   localOpenCodeCredential
+	localCredAt time.Time
 	client      *http.Client
 	mu          sync.RWMutex
 }
@@ -375,8 +385,9 @@ func (p *Provider) SetHarness(prompt string, tools []interface{}) {
 }
 
 // loadHarnessFromEnv loads harness config from environment variables:
-//   OPENCODE_HARNESS_PROMPT or OPENCODE_HARNESS_PROMPT_FILE for the developer prompt
-//   OPENCODE_HARNESS_TOOLS_FILE for a JSON array of Responses tool definitions
+//
+//	OPENCODE_HARNESS_PROMPT or OPENCODE_HARNESS_PROMPT_FILE for the developer prompt
+//	OPENCODE_HARNESS_TOOLS_FILE for a JSON array of Responses tool definitions
 func (p *Provider) loadHarnessFromEnv() {
 	prompt := os.Getenv("OPENCODE_HARNESS_PROMPT")
 	if f := os.Getenv("OPENCODE_HARNESS_PROMPT_FILE"); f != "" {
@@ -458,6 +469,74 @@ func (p *Provider) nextKey() string {
 	return k
 }
 
+// authForRequest returns the bearer token and (optionally) org id to use.
+// Precedence: explicitly configured API key(s) win; otherwise fall back to the
+// local OpenCode CLI credential stored in opencode.db (if present/readable).
+// When neither exists, the caller falls back to the free-tier "public" key.
+func (p *Provider) authForRequest() (key, orgID string) {
+	if k := p.nextKey(); k != "" {
+		return k, ""
+	}
+	cred := p.localOpenCodeAuth()
+	return cred.access, cred.orgID
+}
+
+const localOpenCodeCredTTL = 30 * time.Second
+
+func (p *Provider) localOpenCodeAuth() localOpenCodeCredential {
+	p.mu.RLock()
+	cached := p.localCred
+	cachedAt := p.localCredAt
+	p.mu.RUnlock()
+	if cached.access != "" && time.Since(cachedAt) < localOpenCodeCredTTL {
+		return cached
+	}
+	cred := readLocalOpenCodeCredential()
+	p.mu.Lock()
+	p.localCred = cred
+	p.localCredAt = time.Now()
+	p.mu.Unlock()
+	return cred
+}
+
+func readLocalOpenCodeCredential() localOpenCodeCredential {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return localOpenCodeCredential{}
+	}
+	dbPath := filepath.Join(home, ".local", "share", "opencode", "opencode.db")
+	if _, err := os.Stat(dbPath); err != nil {
+		return localOpenCodeCredential{}
+	}
+	db, err := sql.Open("sqlite", "file:"+dbPath+"?mode=ro&_busy_timeout=1000")
+	if err != nil {
+		return localOpenCodeCredential{}
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+
+	row := db.QueryRow(`SELECT value FROM credential WHERE integration_id='opencode' AND active=1 ORDER BY time_updated DESC LIMIT 1`)
+	var raw string
+	if err := row.Scan(&raw); err != nil || strings.TrimSpace(raw) == "" {
+		return localOpenCodeCredential{}
+	}
+	var v struct {
+		Access   string `json:"access"`
+		Expires  int64  `json:"expires"`
+		Metadata struct {
+			OrgID string `json:"orgID"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal([]byte(raw), &v); err != nil {
+		return localOpenCodeCredential{}
+	}
+	// Skip obviously expired tokens (expires is unix ms). If missing, still try.
+	if v.Expires > 0 && time.Now().UnixMilli() > v.Expires {
+		return localOpenCodeCredential{}
+	}
+	return localOpenCodeCredential{access: strings.TrimSpace(v.Access), orgID: strings.TrimSpace(v.Metadata.OrgID), expires: v.Expires}
+}
+
 func (p *Provider) ID() string { return p.id }
 
 func (p *Provider) Type() string { return "opencode" }
@@ -469,7 +548,7 @@ func (p *Provider) IsHealthy() bool { return true }
 // carries the full "ses_..." id (the CLI only strips the prefix when the id
 // matches ^ses_[0-9a-f]{64}$, which ours does not), the session header is
 // lowercase, and W3C/b3 trace context is propagated.
-func (p *Provider) cliHeaders(sessionID string) map[string]string {
+func (p *Provider) cliHeaders(sessionID, orgID string) map[string]string {
 	p.mu.RLock()
 	projectID := p.projectID
 	headers := p.headers
@@ -487,6 +566,8 @@ func (p *Provider) cliHeaders(sessionID string) map[string]string {
 	out["x-opencode-client"] = ClientName
 	if org := p.orgID(); org != "" {
 		out["x-opencode-org-id"] = org
+	} else if orgID != "" {
+		out["x-opencode-org-id"] = orgID
 	}
 	traceID, spanID := newTraceContext()
 	out["traceparent"] = fmt.Sprintf("00-%s-%s-01", traceID, spanID)
@@ -520,12 +601,12 @@ func newTraceContext() (traceID, spanID string) {
 // applyHeaders sets auth plus the CLI headers on a request. The CLI always
 // sends a bearer token; with no configured key it sends the free-tier
 // placeholder "public".
-func (p *Provider) applyHeaders(req *http.Request, key, sessionID string) {
+func (p *Provider) applyHeaders(req *http.Request, key, sessionID, orgID string) {
 	if key == "" {
 		key = PublicKey
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
-	for k, v := range p.cliHeaders(sessionID) {
+	for k, v := range p.cliHeaders(sessionID, orgID) {
 		req.Header.Set(k, v)
 	}
 }
@@ -561,13 +642,16 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 	var lastStatusCode int
 
 	for i := 0; i < attempts; i++ {
-		key := p.nextKey()
+		key, orgID := p.authForRequest()
+		if key == "" {
+			key = PublicKey
+		}
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
 		if err != nil {
 			return nil, false, 0, fmt.Errorf("create request: %w", err)
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
-		p.applyHeaders(httpReq, key, sessionID)
+		p.applyHeaders(httpReq, key, sessionID, orgID)
 
 		resp, err := p.client.Do(httpReq)
 		if err != nil {
@@ -600,7 +684,7 @@ func (p *Provider) SupportsAnthropic() bool { return true }
 // messages endpoint, attaching the same CLI headers as every other call.
 func (p *Provider) AnthropicMessages(ctx context.Context, body []byte, incomingHeaders http.Header) (io.ReadCloser, bool, int, error) {
 	sessionID := newSessionID()
-	key := p.nextKey()
+	key, orgID := p.authForRequest()
 	if key == "" {
 		key = PublicKey
 	}
@@ -617,7 +701,7 @@ func (p *Provider) AnthropicMessages(ctx context.Context, body []byte, incomingH
 	if v := incomingHeaders.Get("anthropic-beta"); v != "" {
 		httpReq.Header.Set("anthropic-beta", v)
 	}
-	p.applyHeaders(httpReq, key, sessionID)
+	p.applyHeaders(httpReq, key, sessionID, orgID)
 
 	resp, err := p.client.Do(httpReq)
 	if err != nil {
@@ -632,7 +716,8 @@ func (p *Provider) Models(ctx context.Context) ([]providers.ModelInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	p.applyHeaders(httpReq, p.nextKey(), newSessionID())
+	key, orgID := p.authForRequest()
+	p.applyHeaders(httpReq, key, newSessionID(), orgID)
 
 	resp, err := p.client.Do(httpReq)
 	if err != nil {
@@ -664,7 +749,8 @@ func (p *Provider) Embeddings(ctx context.Context, req *providers.EmbeddingReque
 		return nil, fmt.Errorf("create embedding request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	p.applyHeaders(httpReq, p.nextKey(), newSessionID())
+	key, orgID := p.authForRequest()
+	p.applyHeaders(httpReq, key, newSessionID(), orgID)
 
 	resp, err := p.client.Do(httpReq)
 	if err != nil {

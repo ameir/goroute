@@ -92,6 +92,10 @@ func TestFreeTierSendsPublicBearer(t *testing.T) {
 	}))
 	defer server.Close()
 
+	// Isolate from any local OpenCode CLI credential DB so the no-key path
+	// exercises the anonymous free-tier placeholder.
+	t.Setenv("HOME", t.TempDir())
+
 	prov := NewProvider("opencode", server.URL, "", nil)
 	req := &providers.ChatRequest{Model: "m", Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}}}
 	body, _, _, err := prov.ChatCompletion(context.Background(), req)
