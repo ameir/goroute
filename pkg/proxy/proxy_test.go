@@ -24,11 +24,15 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		panic(err)
 	}
+	// Any lazy InitDB("") (e.g. from a late async log write after teardown) must
+	// stay inside the temp dir, never the real ~/.goroute/goroute.db.
+	os.Setenv("GOROUTE_DB_PATH", filepath.Join(dir, "lazy-default.db"))
 	db, err := storage.InitDB(filepath.Join(dir, "test.db"))
 	if err != nil {
 		panic(err)
 	}
 	code := m.Run()
+	WaitForLogWrites()
 	db.Close()
 	os.RemoveAll(dir)
 	os.Exit(code)

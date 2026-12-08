@@ -46,6 +46,13 @@ var (
 // InitDB initializes SQLite storage in ~/.goroute/goroute.db
 func InitDB(dbPath string) (*DBStore, error) {
 	if dbPath == "" {
+		// Explicit override for the default/lazy location. Used by tests to
+		// guarantee a late GetDB() can never reopen the real user database.
+		if env := os.Getenv("GOROUTE_DB_PATH"); env != "" {
+			dbPath = env
+		}
+	}
+	if dbPath == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return nil, err

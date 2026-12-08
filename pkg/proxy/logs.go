@@ -47,6 +47,10 @@ var globalLogHub = &LogHub{
 	subscribers: make(map[chan RequestLog]struct{}),
 }
 
+// logWriteWG tracks asynchronous call-log DB writes so tests can drain them
+// before tearing down the (temp) database.
+var logWriteWG sync.WaitGroup
+
 // RecordRequest records a completed request into the ring buffer and notifies SSE subscribers
 func RecordRequest(entry RequestLog) {
 	globalLogHub.mu.Lock()
@@ -65,8 +69,10 @@ func RecordRequest(entry RequestLog) {
 	}
 	globalLogHub.mu.Unlock()
 
-	// Asynchronously record into SQLite persistent store
+	// Asynchronously record into SQLite persistent store.
+	logWriteWG.Add(1)
 	go func(logEntry RequestLog) {
+		defer logWriteWG.Done()
 		db := storage.GetDB()
 		if db != nil {
 			outTok := logEntry.OutputTokens
@@ -92,6 +98,11 @@ func RecordRequest(entry RequestLog) {
 		}
 	}(entry)
 }
+
+// WaitForLogWrites blocks until all asynchronous call-log persistence
+// goroutines have completed. Tests call this before closing the DB so no
+// late write races teardown and reopens the default live database.
+func WaitForLogWrites() { logWriteWG.Wait() }
 
 // GetRecentLogs returns a copy of recent request logs
 func GetRecentLogs() []RequestLog {
