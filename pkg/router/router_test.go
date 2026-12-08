@@ -86,8 +86,8 @@ func TestRouterFailoverCascade(t *testing.T) {
 		t.Errorf("expected response from backup provider, got: %s", string(resp))
 	}
 
-	if primary.callCount != 1 || backup.callCount != 1 {
-		t.Errorf("expected both providers called once (4xx not retried), primary=%d, backup=%d", primary.callCount, backup.callCount)
+	if primary.callCount != 2 || backup.callCount != 1 {
+		t.Errorf("expected primary called twice (initial 429 + one retry) and backup once, primary=%d, backup=%d", primary.callCount, backup.callCount)
 	}
 }
 
@@ -101,8 +101,8 @@ type flakyProvider struct {
 	calls     int
 }
 
-func (m *flakyProvider) ID() string   { return m.id }
-func (m *flakyProvider) Type() string { return "mock" }
+func (m *flakyProvider) ID() string      { return m.id }
+func (m *flakyProvider) Type() string    { return "mock" }
 func (m *flakyProvider) IsHealthy() bool { return true }
 func (m *flakyProvider) Models(ctx context.Context) ([]providers.ModelInfo, error) {
 	return []providers.ModelInfo{{ID: "claude-3-7-sonnet", Object: "model"}}, nil
@@ -155,6 +155,76 @@ func TestRouterTransientRetryBeforeFailover(t *testing.T) {
 	}
 }
 
+func TestRouterRateLimitRetryBeforeFailover(t *testing.T) {
+	// Fails once with 429; router waits 1.5s and retries the same provider once.
+	flaky := &flakyProvider{id: "flaky-429", failCount: 1, failCode: http.StatusTooManyRequests, body: "rate limited"}
+	backup := &mockProvider{id: "backup"}
+
+	r := NewRouter()
+	r.RegisterProvider(flaky)
+	r.RegisterProvider(backup)
+	r.RegisterCombo("retry-429-combo", "failover", []Target{
+		{ProviderID: "flaky-429", Model: "claude-3-7-sonnet"},
+		{ProviderID: "backup", Model: "claude-3-7-sonnet"},
+	})
+
+	start := time.Now()
+	body, _, status, err := r.Execute(context.Background(), &providers.ChatRequest{
+		Model:    "retry-429-combo",
+		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	defer body.Close()
+
+	if status != http.StatusOK {
+		t.Errorf("expected 200 after 429 retry, got %d", status)
+	}
+	if elapsed < rateLimitRetryDelay {
+		t.Errorf("expected at least %s before retry, got %s", rateLimitRetryDelay, elapsed)
+	}
+	resp, _ := io.ReadAll(body)
+	if !strings.Contains(string(resp), "success from flaky-429") {
+		t.Errorf("expected flaky-429 provider to serve after retry, got: %s", string(resp))
+	}
+	if flaky.calls != 2 {
+		t.Errorf("expected flaky-429 provider called twice (initial + one retry), got %d", flaky.calls)
+	}
+	if backup.callCount != 0 {
+		t.Errorf("expected backup NOT called when 429 retry succeeded, got %d", backup.callCount)
+	}
+}
+
+func TestRouterDirectProviderRateLimitRetry(t *testing.T) {
+	flaky := &flakyProvider{id: "direct-429", failCount: 1, failCode: http.StatusTooManyRequests, body: "rate limited"}
+
+	r := NewRouter()
+	r.RegisterProvider(flaky)
+
+	start := time.Now()
+	body, _, status, err := r.Execute(context.Background(), &providers.ChatRequest{
+		Model:    "direct-429/claude-3-7-sonnet",
+		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	defer body.Close()
+
+	if status != http.StatusOK {
+		t.Errorf("expected 200 after direct 429 retry, got %d", status)
+	}
+	if elapsed < rateLimitRetryDelay {
+		t.Errorf("expected at least %s before retry, got %s", rateLimitRetryDelay, elapsed)
+	}
+	if flaky.calls != 2 {
+		t.Errorf("expected direct provider called twice (initial + one retry), got %d", flaky.calls)
+	}
+}
+
 func TestRouterQuotaExhaustedProviderSkipped(t *testing.T) {
 	// Both targets belong to the same provider; the first returns a quota-exhausted
 	// 429. The second same-provider target must be skipped (no double cascade),
@@ -187,9 +257,10 @@ func TestRouterQuotaExhaustedProviderSkipped(t *testing.T) {
 	if !strings.Contains(string(resp), "success from good-prov") {
 		t.Errorf("expected good-prov response, got: %s", string(resp))
 	}
-	// Only the FIRST quota-prov target should be attempted; the second is skipped.
-	if q.calls != 1 {
-		t.Errorf("expected quota-prov called once (second target skipped), got %d", q.calls)
+	// The FIRST quota-prov target gets its initial 429 plus the one retry;
+	// after that final failure the second same-provider target is skipped.
+	if q.calls != 2 {
+		t.Errorf("expected quota-prov called twice (initial + 429 retry; second target skipped), got %d", q.calls)
 	}
 	if good.callCount != 1 {
 		t.Errorf("expected good-prov called once, got %d", good.callCount)
@@ -379,8 +450,6 @@ func TestNestedCombosCycleDetection(t *testing.T) {
 	}
 }
 
-
-
 type schemaEdgeCaseProvider struct {
 	id         string
 	shouldFail bool
@@ -389,8 +458,8 @@ type schemaEdgeCaseProvider struct {
 	lastReq    *providers.ChatRequest
 }
 
-func (m *schemaEdgeCaseProvider) ID() string   { return m.id }
-func (m *schemaEdgeCaseProvider) Type() string { return "mock" }
+func (m *schemaEdgeCaseProvider) ID() string      { return m.id }
+func (m *schemaEdgeCaseProvider) Type() string    { return "mock" }
 func (m *schemaEdgeCaseProvider) IsHealthy() bool { return true }
 func (m *schemaEdgeCaseProvider) Models(ctx context.Context) ([]providers.ModelInfo, error) {
 	return []providers.ModelInfo{{ID: "claude-3-7-sonnet", Object: "model"}}, nil
@@ -484,9 +553,9 @@ func TestRouterFailoverSchemaPreservation(t *testing.T) {
 		t.Errorf("expected status 200, got %d", status)
 	}
 
-	// Verify failover happened
-	if primary.callCount != 1 || backup.callCount != 1 {
-		t.Errorf("expected both providers called once (4xx not retried), primary=%d, backup=%d", primary.callCount, backup.callCount)
+	// Verify failover happened after the primary's one 429 retry.
+	if primary.callCount != 2 || backup.callCount != 1 {
+		t.Errorf("expected primary called twice (initial 429 + one retry) and backup once, primary=%d, backup=%d", primary.callCount, backup.callCount)
 	}
 
 	// Verify schema was preserved
