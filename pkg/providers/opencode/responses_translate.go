@@ -231,7 +231,9 @@ func translateResponsesStream(r io.ReadCloser, model string) io.ReadCloser {
 			case "response.output_item.added":
 				item, _ := ev["item"].(map[string]interface{})
 				if item == nil {
-					if err != nil { break }
+					if err != nil {
+						break
+					}
 					continue
 				}
 				if item["type"] == "function_call" {
@@ -265,7 +267,9 @@ func translateResponsesStream(r io.ReadCloser, model string) io.ReadCloser {
 			case "response.function_call_arguments.delta":
 				d, _ := ev["delta"].(string)
 				if d == "" {
-					if err != nil { break }
+					if err != nil {
+						break
+					}
 					continue
 				}
 				itemID, _ := ev["item_id"].(string)
@@ -316,12 +320,31 @@ func translateResponsesStream(r io.ReadCloser, model string) io.ReadCloser {
 						chunk(map[string]interface{}{"tool_calls": []map[string]interface{}{tc}}, nil)
 					}
 				}
-			case "response.completed", "response.incomplete":
+			case "response.completed":
+				// A completed response is a normal stop unless tool calls were emitted.
+				if finishReason != "tool_calls" {
+					finishReason = "stop"
+				}
+				chunk(map[string]interface{}{}, finishReason)
+				fmt.Fprint(pw, "data: [DONE]\n\n")
+				return
+			case "response.incomplete":
+				// Incomplete usually means max_output_tokens / content filter. Map
+				// token-limit truncation to OpenAI's "length" so clients can tell a
+				// short model answer apart from a hard cutoff.
+				reason := responsesIncompleteReason(ev)
+				if finishReason != "tool_calls" {
+					if reason == "max_output_tokens" || reason == "max_tokens" {
+						finishReason = "length"
+					} else {
+						finishReason = "stop"
+					}
+				}
 				chunk(map[string]interface{}{}, finishReason)
 				fmt.Fprint(pw, "data: [DONE]\n\n")
 				return
 			case "response.failed":
-				chunk(map[string]interface{}{}, "stop")
+				chunk(map[string]interface{}{}, "error")
 				fmt.Fprint(pw, "data: [DONE]\n\n")
 				return
 			}
@@ -353,7 +376,9 @@ func responsesTextFromSSE(r io.Reader) (string, error) {
 		line = strings.TrimRight(line, "\r\n")
 		if !strings.HasPrefix(line, "data:") {
 			if err != nil {
-				if err == io.EOF { return b.String(), nil }
+				if err == io.EOF {
+					return b.String(), nil
+				}
 				return b.String(), err
 			}
 			continue
@@ -361,7 +386,9 @@ func responsesTextFromSSE(r io.Reader) (string, error) {
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if data == "" || data == "[DONE]" {
 			if err != nil {
-				if err == io.EOF { return b.String(), nil }
+				if err == io.EOF {
+					return b.String(), nil
+				}
 				return b.String(), err
 			}
 			continue
@@ -369,7 +396,9 @@ func responsesTextFromSSE(r io.Reader) (string, error) {
 		var ev map[string]interface{}
 		if json.Unmarshal([]byte(data), &ev) != nil {
 			if err != nil {
-				if err == io.EOF { return b.String(), nil }
+				if err == io.EOF {
+					return b.String(), nil
+				}
 				return b.String(), err
 			}
 			continue
@@ -383,8 +412,32 @@ func responsesTextFromSSE(r io.Reader) (string, error) {
 			return b.String(), nil
 		}
 		if err != nil {
-			if err == io.EOF { return b.String(), nil }
+			if err == io.EOF {
+				return b.String(), nil
+			}
 			return b.String(), err
 		}
 	}
+}
+
+// responsesIncompleteReason extracts the truncation reason from a
+// response.incomplete SSE event. The Responses API puts it at
+// response.incomplete_details.reason (e.g. "max_output_tokens").
+func responsesIncompleteReason(ev map[string]interface{}) string {
+	resp, _ := ev["response"].(map[string]interface{})
+	if resp == nil {
+		return ""
+	}
+	if d, ok := resp["incomplete_details"].(map[string]interface{}); ok {
+		if r, _ := d["reason"].(string); r != "" {
+			return r
+		}
+	}
+	if r, _ := resp["status"].(string); r == "incomplete" {
+		// Some variants omit details; treat as length only if output was capped.
+		if n, ok := resp["max_output_tokens"].(float64); ok && n > 0 {
+			return "max_output_tokens"
+		}
+	}
+	return ""
 }
