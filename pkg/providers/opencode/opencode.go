@@ -4,15 +4,18 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
+	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +35,11 @@ const ClientName = "cli"
 
 // ProjectGlobal is the project id the CLI uses when no project is resolved.
 const ProjectGlobal = "global"
+
+// PublicKey is the placeholder credential the CLI uses when no account or API
+// key is configured (the free tier): the provider's key becomes "public" and
+// it is still sent as a bearer token.
+const PublicKey = "public"
 
 // idAlphabet is the character set the CLI's identifier generator samples from.
 const idAlphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
@@ -84,35 +92,128 @@ func newSessionID() string {
 	return "ses_" + ascendingHex(now, genCount) + randomBase62(14)
 }
 
-// affinityKey is the prompt cache key: the CLI strips the "ses_" prefix.
-func affinityKey(sessionID string) string {
-	return strings.TrimPrefix(sessionID, "ses_")
+func sha1Hex(s string) string {
+	sum := sha1.Sum([]byte(s))
+	return hex.EncodeToString(sum[:])
 }
 
-// ProjectID returns a project id for a directory, shaped like the CLI's
-// "prj_" + base62 identifiers.
+// canonicalPath resolves a directory to an absolute, symlink-free path.
+func canonicalPath(dir string) string {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		abs = dir
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved
+	}
+	return filepath.Clean(abs)
+}
+
+// git runs a git command in dir, returning trimmed stdout or "" on failure.
+// A short timeout keeps a hung git process from stalling provider startup.
+func git(dir string, args ...string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+var (
+	scpRemoteRe = regexp.MustCompile(`^(?:[^@/:]+@)?([^/:]+):(.+)$`)
+	gitSuffixRe = regexp.MustCompile(`\.git/?$`)
+)
+
+// normalizeRemote reduces a git remote URL to "host/owner/repo", matching the
+// CLI's normalization: host lowercased, leading slashes and a .git suffix
+// stripped, trailing slashes removed. Returns "" for local/file remotes.
+func normalizeRemote(remote string) string {
+	remote = strings.TrimSpace(remote)
+	if remote == "" {
+		return ""
+	}
+	var host, path string
+	if strings.Contains(remote, "://") {
+		u, err := url.Parse(remote)
+		if err != nil || u.Hostname() == "" || u.Scheme == "file" {
+			return ""
+		}
+		host, path = u.Hostname(), u.Path
+	} else if m := scpRemoteRe.FindStringSubmatch(remote); m != nil {
+		host, path = m[1], m[2]
+	} else {
+		return ""
+	}
+	path = strings.TrimLeft(path, "/")
+	path = gitSuffixRe.ReplaceAllString(path, "")
+	path = strings.TrimRight(path, "/")
+	if host == "" || path == "" {
+		return ""
+	}
+	return strings.ToLower(host) + "/" + path
+}
+
+// gitRemote returns the origin remote URL, falling back to the first remote.
+func gitRemote(dir string) string {
+	if r := git(dir, "remote", "get-url", "origin"); r != "" {
+		return r
+	}
+	if names := git(dir, "remote"); names != "" {
+		first := strings.Fields(names)[0]
+		return git(dir, "remote", "get-url", first)
+	}
+	return ""
+}
+
+// readMarker returns the id stored in the repo's "opencode" marker file.
+func readMarker(root string) string {
+	b, err := os.ReadFile(filepath.Join(root, "opencode"))
+	if err != nil {
+		return ""
+	}
+	id := strings.TrimSpace(string(b))
+	if id == "" || strings.ContainsAny(id, "\x00\x1f\x7f") {
+		return ""
+	}
+	return id
+}
+
+// ProjectID returns the project id the OpenCode CLI would send for a directory.
 //
-// OpenCode itself resolves the id from the git repo (remote URL, an
-// "opencode" marker file, or the root commit) or from a hash of the canonical
-// directory, with the result cached in its SQLite database. The exact hash
-// input is not published, and reverse-engineering it from the bundled binary
-// was inconclusive, so this is a best-effort approximation: a stable SHA-256
-// mapping of the canonical path. It is consistent per directory, which is what
-// the x-opencode-project header needs, but it will not match the CLI's id for
-// the same directory.
+// The CLI resolves it in this order (Project.resolve in the binary):
+//  1. an "opencode" marker file at the repo root, used verbatim;
+//  2. the git remote URL, hashed as sha1("git-remote:host/owner/repo");
+//  3. the root commit hash;
+//  4. otherwise sha1("directory:"+canonicalPath).
+//
+// Steps 1-3 only apply inside a git repository. These values were verified
+// against real project ids from a local OpenCode install.
 func ProjectID(dir string) string {
 	if strings.TrimSpace(dir) == "" {
 		return ProjectGlobal
 	}
-	if abs, err := filepath.Abs(dir); err == nil {
-		dir = abs
+	canonical := canonicalPath(dir)
+
+	if root := git(canonical, "rev-parse", "--show-toplevel"); root != "" {
+		root = canonicalPath(root)
+		if id := readMarker(root); id != "" {
+			return id
+		}
+		if norm := normalizeRemote(gitRemote(root)); norm != "" {
+			return sha1Hex("git-remote:" + norm)
+		}
+		if commits := git(root, "rev-list", "--max-parents=0", "HEAD"); commits != "" {
+			if rootCommit := strings.Fields(commits)[0]; rootCommit != "" {
+				return rootCommit
+			}
+		}
+		return sha1Hex("directory:" + root)
 	}
-	sum := sha256.Sum256([]byte(dir))
-	out := make([]byte, 56)
-	for i := range out {
-		out[i] = idAlphabet[int(sum[i%len(sum)])%len(idAlphabet)]
-	}
-	return "prj_" + string(out)
+
+	return sha1Hex("directory:" + canonical)
 }
 
 type Provider struct {
@@ -123,7 +224,6 @@ type Provider struct {
 	strategy    string
 	counter     uint64
 	projectID   string
-	sessionID   string
 	headers     map[string]string
 	client      *http.Client
 	mu          sync.RWMutex
@@ -185,7 +285,6 @@ func NewProviderWithKeys(id, baseURL string, apiKeys []string, headers map[strin
 		apiKeys:     apiKeys,
 		accountKeys: make(map[string]string),
 		projectID:   ProjectID(wd),
-		sessionID:   newSessionID(),
 		headers:     h,
 		client: &http.Client{
 			// netx applies the configured proxy (global or per-provider) so a
@@ -226,37 +325,67 @@ func (p *Provider) Type() string { return "opencode" }
 func (p *Provider) IsHealthy() bool { return true }
 
 // cliHeaders builds the per-request header set the CLI attaches to inference
-// calls: x-opencode-session-id, x-session-affinity (the cache key), X-Session-Id,
-// User-Agent, x-opencode-project, x-opencode-session and x-opencode-client.
-func (p *Provider) cliHeaders(extra map[string]string) map[string]string {
+// calls for one session. Captured from a real request: every session header
+// carries the full "ses_..." id (the CLI only strips the prefix when the id
+// matches ^ses_[0-9a-f]{64}$, which ours does not), the session header is
+// lowercase, and W3C/b3 trace context is propagated.
+func (p *Provider) cliHeaders(sessionID string) map[string]string {
 	p.mu.RLock()
-	sessionID := p.sessionID
 	projectID := p.projectID
 	headers := p.headers
 	p.mu.RUnlock()
 
-	affinity := affinityKey(sessionID)
-	out := make(map[string]string, len(headers)+6)
+	out := make(map[string]string, len(headers)+9)
 	for k, v := range headers {
 		out[k] = v
 	}
 	out["x-opencode-session-id"] = sessionID
-	out["x-session-affinity"] = affinity
-	out["X-Session-Id"] = affinity
+	out["x-session-affinity"] = sessionID
+	out["x-session-id"] = sessionID
 	out["x-opencode-project"] = projectID
-	out["x-opencode-session"] = affinity
+	out["x-opencode-session"] = sessionID
 	out["x-opencode-client"] = ClientName
-	for k, v := range extra {
-		out[k] = v
+	if org := p.orgID(); org != "" {
+		out["x-opencode-org-id"] = org
 	}
+	traceID, spanID := newTraceContext()
+	out["traceparent"] = fmt.Sprintf("00-%s-%s-01", traceID, spanID)
+	out["b3"] = fmt.Sprintf("%s-%s-1", traceID, spanID)
 	return out
 }
 
-func (p *Provider) applyHeaders(req *http.Request, key string) {
-	if key != "" {
-		req.Header.Set("Authorization", "Bearer "+key)
+// orgID returns the organization id sent as x-opencode-org-id, taken from the
+// caller's headers when configured.
+func (p *Provider) orgID() string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	for k, v := range p.headers {
+		if strings.EqualFold(k, "x-opencode-org-id") {
+			return v
+		}
 	}
-	for k, v := range p.cliHeaders(nil) {
+	return ""
+}
+
+// newTraceContext returns a random 32-hex trace id and 16-hex span id, the
+// shapes the CLI puts in traceparent and b3.
+func newTraceContext() (traceID, spanID string) {
+	t := make([]byte, 16)
+	s := make([]byte, 8)
+	_, _ = rand.Read(t)
+	_, _ = rand.Read(s)
+	return hex.EncodeToString(t), hex.EncodeToString(s)
+}
+
+// applyHeaders sets auth plus the CLI headers on a request. The CLI always
+// sends a bearer token; with no configured key it sends the free-tier
+// placeholder "public".
+func (p *Provider) applyHeaders(req *http.Request, key, sessionID string) {
+	if key == "" {
+		key = PublicKey
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	for k, v := range p.cliHeaders(sessionID) {
 		req.Header.Set(k, v)
 	}
 }
@@ -268,6 +397,7 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 	}
 
 	url := p.baseURL + "/chat/completions"
+	sessionID := newSessionID()
 
 	p.mu.RLock()
 	keyCount := len(p.apiKeys)
@@ -288,7 +418,7 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 			return nil, false, 0, fmt.Errorf("create request: %w", err)
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
-		p.applyHeaders(httpReq, key)
+		p.applyHeaders(httpReq, key, sessionID)
 
 		resp, err := p.client.Do(httpReq)
 		if err != nil {
@@ -317,7 +447,7 @@ func (p *Provider) Models(ctx context.Context) ([]providers.ModelInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	p.applyHeaders(httpReq, p.nextKey())
+	p.applyHeaders(httpReq, p.nextKey(), newSessionID())
 
 	resp, err := p.client.Do(httpReq)
 	if err != nil {
@@ -349,7 +479,7 @@ func (p *Provider) Embeddings(ctx context.Context, req *providers.EmbeddingReque
 		return nil, fmt.Errorf("create embedding request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	p.applyHeaders(httpReq, p.nextKey())
+	p.applyHeaders(httpReq, p.nextKey(), newSessionID())
 
 	resp, err := p.client.Do(httpReq)
 	if err != nil {
