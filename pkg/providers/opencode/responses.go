@@ -32,6 +32,26 @@ func toResponsesInput(messages []providers.ChatMessage) []interface{} {
 	var out []interface{}
 	for _, m := range messages {
 		role := m.Role
+		text := contentText(m.Content)
+
+		// Tool result messages map to function_call_output only (do not also emit
+		// a normal message, which would duplicate/confuse the turn).
+		if role == "tool" || role == "function" {
+			callID := m.ToolCallID
+			if callID == "" {
+				// Some clients use "id" for tool results; be permissive.
+				callID = m.Name
+			}
+			if callID != "" {
+				out = append(out, map[string]interface{}{
+					"type":    "function_call_output",
+					"call_id": callID,
+					"output":  text,
+				})
+			}
+			continue
+		}
+
 		switch role {
 		case "system":
 			role = "developer"
@@ -40,7 +60,6 @@ func toResponsesInput(messages []providers.ChatMessage) []interface{} {
 			role = "user"
 		}
 
-		text := contentText(m.Content)
 		if text != "" || len(m.ToolCalls) == 0 {
 			// The client sends content as typed parts, not a bare string:
 			// input_text for user turns, output_text for assistant turns.
@@ -62,20 +81,62 @@ func toResponsesInput(messages []providers.ChatMessage) []interface{} {
 			fn, _ := tcm["function"].(map[string]interface{})
 			name, _ := fn["name"].(string)
 			args, _ := fn["arguments"].(string)
+			callID := str(tcm["id"])
+			if callID == "" {
+				callID = str(tcm["call_id"])
+			}
 			out = append(out, map[string]interface{}{
 				"type":      "function_call",
-				"call_id":   str(tcm["id"]),
+				"call_id":   callID,
 				"name":      name,
 				"arguments": args,
 			})
 		}
-		if m.Role == "tool" && m.ToolCallID != "" {
-			out = append(out, map[string]interface{}{
-				"type":    "function_call_output",
-				"call_id": m.ToolCallID,
-				"output":  text,
-			})
+	}
+	return repairOrphanToolItems(out)
+}
+
+// repairOrphanToolItems drops function_call items with no matching
+// function_call_output and vice versa. Agent/context compaction can truncate
+// history mid tool-loop; the Responses API rejects orphaned call ids with 400.
+func repairOrphanToolItems(items []interface{}) []interface{} {
+	callIDs := map[string]bool{}
+	outputIDs := map[string]bool{}
+	for _, it := range items {
+		m, ok := it.(map[string]interface{})
+		if !ok {
+			continue
 		}
+		id, _ := m["call_id"].(string)
+		if id == "" {
+			continue
+		}
+		switch m["type"] {
+		case "function_call":
+			callIDs[id] = true
+		case "function_call_output":
+			outputIDs[id] = true
+		}
+	}
+	out := make([]interface{}, 0, len(items))
+	for _, it := range items {
+		m, ok := it.(map[string]interface{})
+		if !ok {
+			out = append(out, it)
+			continue
+		}
+		id, _ := m["call_id"].(string)
+		switch m["type"] {
+		case "function_call":
+			if id == "" || !outputIDs[id] {
+				continue // orphan call with no result
+			}
+		case "function_call_output":
+			if id == "" || !callIDs[id] {
+				continue // orphan output with no call
+			}
+		}
+		out = append(out, it)
 	}
 	return out
 }
