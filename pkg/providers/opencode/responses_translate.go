@@ -192,19 +192,31 @@ func translateResponsesStream(r io.ReadCloser, model string) io.ReadCloser {
 
 		chunk(map[string]interface{}{"role": "assistant"}, nil)
 
-		scanner := bufio.NewScanner(r)
-		scanner.Buffer(make([]byte, 64*1024), 1024*1024)
-		for scanner.Scan() {
-			line := scanner.Text()
+		reader := bufio.NewReaderSize(r, 64*1024)
+		for {
+			line, err := reader.ReadString('\n')
+			if len(line) == 0 && err != nil {
+				break
+			}
+			line = strings.TrimRight(line, "\r\n")
 			if !strings.HasPrefix(line, "data:") {
+				if err != nil {
+					break
+				}
 				continue
 			}
 			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 			if data == "" || data == "[DONE]" {
+				if err != nil {
+					break
+				}
 				continue
 			}
 			var ev map[string]interface{}
 			if json.Unmarshal([]byte(data), &ev) != nil {
+				if err != nil {
+					break
+				}
 				continue
 			}
 			switch ev["type"] {
@@ -219,6 +231,7 @@ func translateResponsesStream(r io.ReadCloser, model string) io.ReadCloser {
 			case "response.output_item.added":
 				item, _ := ev["item"].(map[string]interface{})
 				if item == nil {
+					if err != nil { break }
 					continue
 				}
 				if item["type"] == "function_call" {
@@ -252,6 +265,7 @@ func translateResponsesStream(r io.ReadCloser, model string) io.ReadCloser {
 			case "response.function_call_arguments.delta":
 				d, _ := ev["delta"].(string)
 				if d == "" {
+					if err != nil { break }
 					continue
 				}
 				itemID, _ := ev["item_id"].(string)
@@ -311,6 +325,9 @@ func translateResponsesStream(r io.ReadCloser, model string) io.ReadCloser {
 				fmt.Fprint(pw, "data: [DONE]\n\n")
 				return
 			}
+			if err != nil {
+				break
+			}
 		}
 		// Upstream ended without a terminal event; close the stream cleanly.
 		chunk(map[string]interface{}{}, finishReason)
@@ -323,20 +340,38 @@ func translateResponsesStream(r io.ReadCloser, model string) io.ReadCloser {
 // We always request stream=true upstream (the free-tier gate requires it) and
 // collapse to text for non-streaming callers.
 func responsesTextFromSSE(r io.Reader) (string, error) {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	reader := bufio.NewReaderSize(r, 64*1024)
 	var b strings.Builder
-	for scanner.Scan() {
-		line := scanner.Text()
+	for {
+		line, err := reader.ReadString('\n')
+		if len(line) == 0 && err != nil {
+			if err == io.EOF {
+				return b.String(), nil
+			}
+			return b.String(), err
+		}
+		line = strings.TrimRight(line, "\r\n")
 		if !strings.HasPrefix(line, "data:") {
+			if err != nil {
+				if err == io.EOF { return b.String(), nil }
+				return b.String(), err
+			}
 			continue
 		}
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if data == "" || data == "[DONE]" {
+			if err != nil {
+				if err == io.EOF { return b.String(), nil }
+				return b.String(), err
+			}
 			continue
 		}
 		var ev map[string]interface{}
 		if json.Unmarshal([]byte(data), &ev) != nil {
+			if err != nil {
+				if err == io.EOF { return b.String(), nil }
+				return b.String(), err
+			}
 			continue
 		}
 		switch ev["type"] {
@@ -347,9 +382,9 @@ func responsesTextFromSSE(r io.Reader) (string, error) {
 		case "response.completed", "response.failed", "response.incomplete":
 			return b.String(), nil
 		}
+		if err != nil {
+			if err == io.EOF { return b.String(), nil }
+			return b.String(), err
+		}
 	}
-	if err := scanner.Err(); err != nil {
-		return b.String(), err
-	}
-	return b.String(), nil
 }

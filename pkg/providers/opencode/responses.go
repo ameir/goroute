@@ -252,8 +252,12 @@ func buildResponsesRequest(req *providers.ChatRequest, sessionID string, stream 
 		Temperature:    req.Temperature,
 		TopP:           req.TopP,
 	}
-	if req.MaxTokens != nil {
+	if req.MaxTokens != nil && *req.MaxTokens > 0 {
 		r.MaxOutputTokens = *req.MaxTokens
+	} else {
+		// Match the OpenCode harness default so the model doesn't stop early on
+		// long agent turns.
+		r.MaxOutputTokens = 256000
 	}
 	_, err := json.Marshal(r)
 	return r, err
