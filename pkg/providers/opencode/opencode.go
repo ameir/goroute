@@ -216,6 +216,11 @@ func ProjectID(dir string) string {
 	return sha1Hex("directory:" + canonical)
 }
 
+type harnessConfig struct {
+	prompt string
+	tools  []interface{}
+}
+
 type Provider struct {
 	id          string
 	baseURL     string
@@ -225,6 +230,8 @@ type Provider struct {
 	counter     uint64
 	projectID   string
 	headers     map[string]string
+	apiCache    *modelAPIs
+	harness    harnessConfig
 	client      *http.Client
 	mu          sync.RWMutex
 }
@@ -279,7 +286,7 @@ func NewProviderWithKeys(id, baseURL string, apiKeys []string, headers map[strin
 		}
 	}
 	wd, _ := os.Getwd()
-	return &Provider{
+	p := &Provider{
 		id:          id,
 		baseURL:     baseURL,
 		apiKeys:     apiKeys,
@@ -297,6 +304,139 @@ func NewProviderWithKeys(id, baseURL string, apiKeys []string, headers map[strin
 			Timeout: 0,
 		},
 	}
+	p.loadHarnessFromEnv()
+	// Reserved config-only keys: used to load harness files, never sent upstream.
+	for k := range p.headers {
+		lk := strings.ToLower(k)
+		if lk == "x-goroute-harness-prompt-file" || lk == "x-goroute-harness-tools-file" {
+			delete(p.headers, k)
+		}
+	}
+	return p
+}
+
+// SetHarness configures the harness prompt/tools injected into Responses
+// requests so they match the official OpenCode client shape (needed for the
+// free tier). The prompt is the developer message text; tools is the
+// Responses-API tool list. Either may be empty.
+// RenderHarnessPrompt renders the OpenCode harness prompt template the same way
+// the upstream source does: ${OPENCODE_TOOL_GUIDANCE} is replaced based on the
+// available tool names (shell/write/edit).
+func RenderHarnessPrompt(prompt string, tools []interface{}) string {
+	if prompt == "" || !strings.Contains(prompt, "${OPENCODE_TOOL_GUIDANCE}") {
+		return prompt
+	}
+	names := toolNames(tools)
+	var instructions []string
+	if names["shell"] {
+		instructions = append(instructions,
+			"- Prefer dedicated tools over shell commands; fall back to the shell when a tool cannot do what you need.",
+			"- Do not chain shell commands with separators like `echo \"====\";` or `printf '---'`; the output becomes noisy in a way that makes the user's side of the conversation worse.",
+		)
+	}
+	if names["write"] {
+		instructions = append(instructions,
+			"- Use the write tool to create files or completely replace their content. Prefer using the edit tool for targeted changes.",
+		)
+	}
+	if names["edit"] {
+		instructions = append(instructions,
+			"- Use the edit tool for targeted changes to existing text files. It replaces the exact text in `oldString` with `newString`, and the values must differ. By default, `oldString` must occur exactly once. If it occurs multiple times, include more surrounding context to make it unique or set `replaceAll` to true to replace every occurrence.",
+		)
+	}
+	return strings.ReplaceAll(prompt, "${OPENCODE_TOOL_GUIDANCE}", strings.Join(instructions, "\n"))
+}
+
+func toolNames(tools []interface{}) map[string]bool {
+	out := map[string]bool{}
+	for _, t := range tools {
+		m, ok := t.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if name, _ := m["name"].(string); name != "" {
+			out[name] = true
+			continue
+		}
+		if fn, ok := m["function"].(map[string]interface{}); ok {
+			if name, _ := fn["name"].(string); name != "" {
+				out[name] = true
+			}
+		}
+	}
+	return out
+}
+
+func (p *Provider) SetHarness(prompt string, tools []interface{}) {
+	prompt = RenderHarnessPrompt(strings.TrimSpace(prompt), tools)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.harness = harnessConfig{prompt: prompt, tools: tools}
+}
+
+// loadHarnessFromEnv loads harness config from environment variables:
+//   OPENCODE_HARNESS_PROMPT or OPENCODE_HARNESS_PROMPT_FILE for the developer prompt
+//   OPENCODE_HARNESS_TOOLS_FILE for a JSON array of Responses tool definitions
+func (p *Provider) loadHarnessFromEnv() {
+	prompt := os.Getenv("OPENCODE_HARNESS_PROMPT")
+	if f := os.Getenv("OPENCODE_HARNESS_PROMPT_FILE"); f != "" {
+		if b, err := os.ReadFile(f); err == nil {
+			prompt = string(b)
+		} else {
+			log.Printf("[opencode] failed to read OPENCODE_HARNESS_PROMPT_FILE %s: %v", f, err)
+		}
+	}
+	var tools []interface{}
+	if f := os.Getenv("OPENCODE_HARNESS_TOOLS_FILE"); f != "" {
+		if b, err := os.ReadFile(f); err == nil {
+			if err := json.Unmarshal(b, &tools); err != nil {
+				log.Printf("[opencode] failed to parse OPENCODE_HARNESS_TOOLS_FILE %s: %v", f, err)
+			}
+		} else {
+			log.Printf("[opencode] failed to read OPENCODE_HARNESS_TOOLS_FILE %s: %v", f, err)
+		}
+	}
+
+	// Provider config can pass file paths via reserved headers (stripped below).
+	p.mu.RLock()
+	promptFile := headerValue(p.headers, "x-goroute-harness-prompt-file")
+	toolsFile := headerValue(p.headers, "x-goroute-harness-tools-file")
+	p.mu.RUnlock()
+	if promptFile != "" {
+		if b, err := os.ReadFile(promptFile); err == nil {
+			prompt = string(b)
+		} else {
+			log.Printf("[opencode] failed to read harness prompt file %s: %v", promptFile, err)
+		}
+	}
+	if toolsFile != "" {
+		if b, err := os.ReadFile(toolsFile); err == nil {
+			if err := json.Unmarshal(b, &tools); err != nil {
+				log.Printf("[opencode] failed to parse harness tools file %s: %v", toolsFile, err)
+			}
+		} else {
+			log.Printf("[opencode] failed to read harness tools file %s: %v", toolsFile, err)
+		}
+	}
+
+	if strings.TrimSpace(prompt) != "" || len(tools) > 0 {
+		p.SetHarness(prompt, tools)
+	}
+}
+
+func headerValue(h map[string]string, name string) string {
+	for k, v := range h {
+		if strings.EqualFold(k, name) {
+			return v
+		}
+	}
+	return ""
+}
+
+func (p *Provider) harnessConfig() harnessConfig {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.harness
 }
 
 func (p *Provider) nextKey() string {
@@ -391,6 +531,15 @@ func (p *Provider) applyHeaders(req *http.Request, key, sessionID string) {
 }
 
 func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatRequest) (io.ReadCloser, bool, int, error) {
+	// Pick the wire protocol the model actually exposes. subq and the gpt
+	// family are Responses-only, claude models speak Anthropic messages, and
+	// the rest take chat completions. The mapping comes from the hosted
+	// /models catalog, falling back to name heuristics.
+	kinds := p.kindsFor(req.Model)
+	if hasKind(kinds, apiResponses) && !hasKind(kinds, apiChatCompletions) {
+		return p.doResponses(req)
+	}
+
 	payload, err := json.Marshal(req)
 	if err != nil {
 		return nil, false, 0, fmt.Errorf("marshal request: %w", err)
@@ -440,6 +589,42 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 	}
 
 	return nil, false, lastStatusCode, lastErr
+}
+
+// SupportsAnthropic reports whether the provider can pass Anthropic
+// /v1/messages payloads through natively. The hosted inference endpoint
+// exposes a messages API for the claude models it serves.
+func (p *Provider) SupportsAnthropic() bool { return true }
+
+// AnthropicMessages forwards an Anthropic messages payload to the hosted
+// messages endpoint, attaching the same CLI headers as every other call.
+func (p *Provider) AnthropicMessages(ctx context.Context, body []byte, incomingHeaders http.Header) (io.ReadCloser, bool, int, error) {
+	sessionID := newSessionID()
+	key := p.nextKey()
+	if key == "" {
+		key = PublicKey
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/messages", bytes.NewReader(body))
+	if err != nil {
+		return nil, false, 0, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	if v := incomingHeaders.Get("anthropic-version"); v != "" {
+		httpReq.Header.Set("anthropic-version", v)
+	} else {
+		httpReq.Header.Set("anthropic-version", "2023-06-01")
+	}
+	if v := incomingHeaders.Get("anthropic-beta"); v != "" {
+		httpReq.Header.Set("anthropic-beta", v)
+	}
+	p.applyHeaders(httpReq, key, sessionID)
+
+	resp, err := p.client.Do(httpReq)
+	if err != nil {
+		return nil, false, http.StatusBadGateway, err
+	}
+	isStream := strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream")
+	return resp.Body, isStream, resp.StatusCode, nil
 }
 
 func (p *Provider) Models(ctx context.Context) ([]providers.ModelInfo, error) {

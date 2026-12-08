@@ -1,0 +1,253 @@
+package opencode
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/ziuus/goroute/pkg/providers"
+)
+
+// apiKind is the wire protocol a model exposes on opencode.ai.
+type apiKind string
+
+const (
+	apiResponses       apiKind = "responses"
+	apiChatCompletions apiKind = "chat-completions"
+	apiMessages        apiKind = "messages"
+	apiEmbeddings      apiKind = "embeddings"
+)
+
+// modelAPIs caches the per-model API list from the hosted /models endpoint, so
+// dispatch uses the real metadata instead of guessing from model names.
+type modelAPIs struct {
+	byModel map[string][]apiKind
+	fetched time.Time
+}
+
+const modelAPIsTTL = 10 * time.Minute
+
+// fetchModelAPIs loads and caches the model→APIs mapping. On failure it
+// returns nil and callers fall back to heuristics.
+func (p *Provider) fetchModelAPIs() map[string][]apiKind {
+	p.mu.RLock()
+	c := p.apiCache
+	p.mu.RUnlock()
+	if c != nil && time.Since(c.fetched) < modelAPIsTTL {
+		return c.byModel
+	}
+
+	httpReq, err := http.NewRequest(http.MethodGet, p.baseURL+"/models", nil)
+	if err != nil {
+		return nil
+	}
+	p.applyHeaders(httpReq, p.nextKey(), newSessionID())
+	resp, err := p.client.Do(httpReq)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	var data struct {
+		Data []struct {
+			ID  string                     `json:"id"`
+			API map[string]json.RawMessage `json:"api"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+		return nil
+	}
+	out := make(map[string][]apiKind, len(data.Data))
+	for _, m := range data.Data {
+		for name := range m.API {
+			out[m.ID] = append(out[m.ID], apiKind(name))
+		}
+	}
+	p.mu.Lock()
+	p.apiCache = &modelAPIs{byModel: out, fetched: time.Now()}
+	p.mu.Unlock()
+	return out
+}
+
+// kindsFor returns the APIs a model exposes, falling back to name heuristics
+// when the catalog is unavailable.
+func (p *Provider) kindsFor(model string) []apiKind {
+	if byModel := p.fetchModelAPIs(); byModel != nil {
+		if kinds, ok := byModel[model]; ok && len(kinds) > 0 {
+			return kinds
+		}
+	}
+	return heuristicAPIs(model)
+}
+
+func heuristicAPIs(model string) []apiKind {
+	id := strings.ToLower(model)
+	switch {
+	case strings.Contains(id, "claude"):
+		return []apiKind{apiMessages}
+	case strings.Contains(id, "embedding"):
+		return []apiKind{apiEmbeddings}
+	case strings.HasPrefix(id, "big-pickle"), strings.Contains(id, "mimo"), strings.Contains(id, "deepseek-v4.1-flash"):
+		return []apiKind{apiChatCompletions}
+	default:
+		return []apiKind{apiResponses}
+	}
+}
+
+func hasKind(kinds []apiKind, want apiKind) bool {
+	for _, k := range kinds {
+		if k == want {
+			return true
+		}
+	}
+	return false
+}
+
+// doResponses sends the Responses API payload and translates the SSE stream
+// back into chat-completions chunks (or a single JSON completion when the
+// caller did not ask to stream).
+func (p *Provider) doResponses(req *providers.ChatRequest) (io.ReadCloser, bool, int, error) {
+	sessionID := newSessionID()
+	harness := p.harnessConfig()
+	// Always request an upstream stream: the OpenCode free-tier gate accepts the
+	// streaming Responses shape, and we can still collapse to a single JSON
+	// completion for non-streaming callers.
+	payload, err := buildResponsesRequest(req, sessionID, true, harness)
+	if err != nil {
+		return nil, false, 0, fmt.Errorf("marshal responses request: %w", err)
+	}
+	body, _ := json.Marshal(payload)
+
+	key := p.nextKey()
+	if key == "" {
+		key = PublicKey
+	}
+	httpReq, err := http.NewRequest(http.MethodPost, p.baseURL+"/responses", bytes.NewReader(body))
+	if err != nil {
+		return nil, false, 0, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "text/event-stream")
+	p.applyHeaders(httpReq, key, sessionID)
+
+	resp, err := p.client.Do(httpReq)
+	if err != nil {
+		return nil, false, http.StatusBadGateway, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return resp.Body, false, resp.StatusCode, nil
+	}
+
+	if req.Stream {
+		return translateResponsesStream(resp.Body, req.Model), true, http.StatusOK, nil
+	}
+	defer resp.Body.Close()
+	text, err := responsesTextFromSSE(resp.Body)
+	if err != nil {
+		return nil, false, http.StatusBadGateway, err
+	}
+	created := int(time.Now().Unix())
+	out, _ := json.Marshal(map[string]interface{}{
+		"id":      fmt.Sprintf("chatcmpl-%d", created),
+		"object":  "chat.completion",
+		"created": created,
+		"model":   req.Model,
+		"choices": []map[string]interface{}{{
+			"index":         0,
+			"message":       map[string]interface{}{"role": "assistant", "content": text},
+			"finish_reason": "stop",
+		}},
+	})
+	return io.NopCloser(bytes.NewReader(out)), false, http.StatusOK, nil
+}
+
+// translateResponsesStream rewrites Responses SSE events into chat-completions
+// chunks as they arrive, so a client sees a normal OpenAI stream.
+func translateResponsesStream(r io.ReadCloser, model string) io.ReadCloser {
+	pr, pw := io.Pipe()
+	go func() {
+		defer r.Close()
+		defer pw.Close()
+		created := int(time.Now().Unix())
+		chunk := func(delta map[string]interface{}, finish interface{}) {
+			ev := map[string]interface{}{
+				"id": fmt.Sprintf("chatcmpl-%d", created), "object": "chat.completion.chunk",
+				"created": created, "model": model,
+				"choices": []map[string]interface{}{{"index": 0, "delta": delta, "finish_reason": finish}},
+			}
+			b, _ := json.Marshal(ev)
+			fmt.Fprintf(pw, "data: %s\n\n", b)
+		}
+		chunk(map[string]interface{}{"role": "assistant"}, nil)
+
+		scanner := bufio.NewScanner(r)
+		scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if !strings.HasPrefix(line, "data:") {
+				continue
+			}
+			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if data == "" || data == "[DONE]" {
+				continue
+			}
+			var ev map[string]interface{}
+			if json.Unmarshal([]byte(data), &ev) != nil {
+				continue
+			}
+			switch ev["type"] {
+			case "response.output_text.delta":
+				if d, ok := ev["delta"].(string); ok && d != "" {
+					chunk(map[string]interface{}{"content": d}, nil)
+				}
+			case "response.completed", "response.failed", "response.incomplete":
+				chunk(map[string]interface{}{}, "stop")
+				fmt.Fprint(pw, "data: [DONE]\n\n")
+				return
+			}
+		}
+	}()
+	return pr
+}
+
+// responsesTextFromSSE collects assistant text from a Responses SSE stream.
+// We always request stream=true upstream (the free-tier gate requires it) and
+// collapse to text for non-streaming callers.
+func responsesTextFromSSE(r io.Reader) (string, error) {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	var b strings.Builder
+	for scanner.Scan() {
+		line := scanner.Text()
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "" || data == "[DONE]" {
+			continue
+		}
+		var ev map[string]interface{}
+		if json.Unmarshal([]byte(data), &ev) != nil {
+			continue
+		}
+		switch ev["type"] {
+		case "response.output_text.delta":
+			if d, ok := ev["delta"].(string); ok {
+				b.WriteString(d)
+			}
+		case "response.completed", "response.failed", "response.incomplete":
+			return b.String(), nil
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return b.String(), err
+	}
+	return b.String(), nil
+}

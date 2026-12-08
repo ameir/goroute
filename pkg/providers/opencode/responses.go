@@ -1,0 +1,217 @@
+package opencode
+
+import (
+	"encoding/json"
+	"strings"
+
+	"github.com/ziuus/goroute/pkg/providers"
+)
+
+// responsesRequest is the subset of the Responses API payload the CLI sends
+// that we reproduce: the captured request used model, input, stream,
+// max_output_tokens, store, prompt_cache_key, include and tools.
+type responsesRequest struct {
+	Model           string        `json:"model"`
+	Input           []interface{} `json:"input"`
+	Stream          bool          `json:"stream"`
+	MaxOutputTokens int           `json:"max_output_tokens,omitempty"`
+	Store           bool          `json:"store"`
+	PromptCacheKey  string        `json:"prompt_cache_key,omitempty"`
+	Include         []string      `json:"include,omitempty"`
+	Tools           []interface{} `json:"tools,omitempty"`
+	ToolChoice      interface{}   `json:"tool_choice,omitempty"`
+	Temperature     *float64      `json:"temperature,omitempty"`
+	TopP            *float64      `json:"top_p,omitempty"`
+}
+
+// toResponsesInput converts OpenAI-style chat messages into Responses items.
+// System/developer messages become "message" items with the developer role;
+// user and assistant text become message items; tool calls and results map to
+// function_call / function_call_output items so agent loops keep working.
+func toResponsesInput(messages []providers.ChatMessage) []interface{} {
+	var out []interface{}
+	for _, m := range messages {
+		role := m.Role
+		switch role {
+		case "system":
+			role = "developer"
+		case "developer", "user", "assistant":
+		default:
+			role = "user"
+		}
+
+		text := contentText(m.Content)
+		if text != "" || len(m.ToolCalls) == 0 {
+			// The client sends content as typed parts, not a bare string:
+			// input_text for user turns, output_text for assistant turns.
+			partType := "input_text"
+			if role == "assistant" {
+				partType = "output_text"
+			}
+			out = append(out, map[string]interface{}{
+				"type":    "message",
+				"role":    role,
+				"content": []map[string]interface{}{{"type": partType, "text": text}},
+			})
+		}
+		for _, tc := range m.ToolCalls {
+			tcm, ok := tc.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			fn, _ := tcm["function"].(map[string]interface{})
+			name, _ := fn["name"].(string)
+			args, _ := fn["arguments"].(string)
+			out = append(out, map[string]interface{}{
+				"type":      "function_call",
+				"call_id":   str(tcm["id"]),
+				"name":      name,
+				"arguments": args,
+			})
+		}
+		if m.Role == "tool" && m.ToolCallID != "" {
+			out = append(out, map[string]interface{}{
+				"type":    "function_call_output",
+				"call_id": m.ToolCallID,
+				"output":  text,
+			})
+		}
+	}
+	return out
+}
+
+func str(v interface{}) string {
+	s, _ := v.(string)
+	return s
+}
+
+// contentText flattens a chat message content (string or content-part array)
+// into plain text.
+func contentText(c interface{}) string {
+	switch v := c.(type) {
+	case string:
+		return v
+	case []interface{}:
+		var b strings.Builder
+		for _, part := range v {
+			if pm, ok := part.(map[string]interface{}); ok {
+				if t, ok := pm["text"].(string); ok {
+					b.WriteString(t)
+				}
+			}
+		}
+		return b.String()
+	}
+	return ""
+}
+
+// toResponsesTools converts OpenAI tool definitions
+// {"type":"function","function":{...}} into the flat Responses form
+// {"type":"function","name":...,"description":...,"parameters":...}.
+func toResponsesTools(tools []interface{}) []interface{} {
+	if len(tools) == 0 {
+		return nil
+	}
+	out := make([]interface{}, 0, len(tools))
+	for _, t := range tools {
+		tm, ok := t.(map[string]interface{})
+		if !ok {
+			out = append(out, t)
+			continue
+		}
+		if fn, ok := tm["function"].(map[string]interface{}); ok {
+			flat := map[string]interface{}{"type": "function"}
+			for k, v := range fn {
+				flat[k] = v
+			}
+			out = append(out, flat)
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+func hasDeveloperMessage(items []interface{}) bool {
+	for _, it := range items {
+		m, ok := it.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if m["type"] == "message" {
+			if role, _ := m["role"].(string); role == "developer" || role == "system" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func prependHarnessPrompt(items []interface{}, prompt string) []interface{} {
+	prompt = strings.TrimSpace(prompt)
+	if prompt == "" || hasDeveloperMessage(items) {
+		return items
+	}
+	dev := map[string]interface{}{
+		"type": "message",
+		"role": "developer",
+		"content": []map[string]interface{}{
+			{"type": "input_text", "text": prompt},
+		},
+	}
+	out := make([]interface{}, 0, len(items)+1)
+	out = append(out, dev)
+	out = append(out, items...)
+	return out
+}
+
+// buildResponsesRequest maps a ChatRequest onto the Responses payload. When a
+// harness is configured, it prepends the developer prompt and fills the default
+// tool list if the request carries none. This matches the OpenCode client shape
+// (developer input_text + Responses tool defs + prompt_cache_key) that the free
+// tier expects.
+func buildResponsesRequest(req *providers.ChatRequest, sessionID string, stream bool, harness harnessConfig) (*responsesRequest, error) {
+	input := toResponsesInput(req.Messages)
+	input = prependHarnessPrompt(input, harness.prompt)
+
+	tools := toResponsesTools(req.Tools)
+	if len(tools) == 0 && len(harness.tools) > 0 {
+		tools = harness.tools
+	}
+
+	r := &responsesRequest{
+		Model:          req.Model,
+		Input:          input,
+		Stream:         stream,
+		Store:          false,
+		PromptCacheKey: sessionID,
+		Include:        []string{"reasoning.encrypted_content"},
+		Tools:          tools,
+		ToolChoice:     req.ToolChoice,
+		Temperature:    req.Temperature,
+		TopP:           req.TopP,
+	}
+	if req.MaxTokens != nil {
+		r.MaxOutputTokens = *req.MaxTokens
+	}
+	_, err := json.Marshal(r)
+	return r, err
+}
+
+// BuildResponsesForTest exposes the payload builder to comparison tooling.
+func BuildResponsesForTest(req *providers.ChatRequest, sessionID string, stream bool) ([]byte, error) {
+	r, err := buildResponsesRequest(req, sessionID, stream, harnessConfig{})
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(r)
+}
+
+// BuildResponsesWithHarnessForTest exposes harness injection for tests.
+func BuildResponsesWithHarnessForTest(req *providers.ChatRequest, sessionID string, stream bool, prompt string, tools []interface{}) ([]byte, error) {
+	r, err := buildResponsesRequest(req, sessionID, stream, harnessConfig{prompt: prompt, tools: tools})
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(r)
+}

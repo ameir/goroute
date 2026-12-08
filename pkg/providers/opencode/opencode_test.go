@@ -5,10 +5,19 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/ziuus/goroute/pkg/providers"
+)
+
+var (
+	traceparentRe = regexp.MustCompile(`^00-[0-9a-f]{32}-[0-9a-f]{16}-01$`)
+	b3Re          = regexp.MustCompile(`^[0-9a-f]{32}-[0-9a-f]{16}-1$`)
 )
 
 func TestChatCompletionSendsCLIHeaders(t *testing.T) {
@@ -26,7 +35,6 @@ func TestChatCompletionSendsCLIHeaders(t *testing.T) {
 	defer server.Close()
 
 	prov := NewProvider("opencode", server.URL, "test-secret", nil)
-
 	req := &providers.ChatRequest{
 		Model:    "claude-sonnet-4",
 		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
@@ -56,18 +64,74 @@ func TestChatCompletionSendsCLIHeaders(t *testing.T) {
 	if !strings.HasPrefix(sessionID, "ses_") {
 		t.Errorf("x-opencode-session-id = %q, want ses_ prefix", sessionID)
 	}
-	affinity := strings.TrimPrefix(sessionID, "ses_")
-	if got.Get("x-session-affinity") != affinity {
-		t.Errorf("x-session-affinity = %q, want %q", got.Get("x-session-affinity"), affinity)
+	// Captured behavior: the full session id is echoed in every session header
+	// (the CLI only strips the prefix for ^ses_[0-9a-f]{64}$ ids).
+	for _, h := range []string{"x-session-affinity", "x-session-id", "x-opencode-session"} {
+		if got.Get(h) != sessionID {
+			t.Errorf("%s = %q, want full session id %q", h, got.Get(h), sessionID)
+		}
 	}
-	if got.Get("X-Session-Id") != affinity {
-		t.Errorf("X-Session-Id = %q, want %q", got.Get("X-Session-Id"), affinity)
+	if tp := got.Get("traceparent"); !traceparentRe.MatchString(tp) {
+		t.Errorf("traceparent = %q, want 00-<32 hex>-<16 hex>-01", tp)
 	}
-	if got.Get("x-opencode-session") != affinity {
-		t.Errorf("x-opencode-session = %q, want %q", got.Get("x-opencode-session"), affinity)
+	if b3 := got.Get("b3"); !b3Re.MatchString(b3) {
+		t.Errorf("b3 = %q, want <32 hex>-<16 hex>-1", b3)
 	}
-	if !strings.HasPrefix(got.Get("x-opencode-project"), "prj_") {
-		t.Errorf("x-opencode-project = %q, want prj_ prefix", got.Get("x-opencode-project"))
+	// The project id is a 40-char SHA-1 hex digest (or "global"), matching the CLI.
+	if pid := got.Get("x-opencode-project"); len(pid) != 40 {
+		t.Errorf("x-opencode-project = %q, want a 40-char sha1 hex id", pid)
+	}
+}
+
+func TestFreeTierSendsPublicBearer(t *testing.T) {
+	var got http.Header
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"choices":[]}`))
+	}))
+	defer server.Close()
+
+	prov := NewProvider("opencode", server.URL, "", nil)
+	req := &providers.ChatRequest{Model: "m", Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}}}
+	body, _, _, err := prov.ChatCompletion(context.Background(), req)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	io.Copy(io.Discard, body)
+	body.Close()
+
+	if got.Get("Authorization") != "Bearer public" {
+		t.Errorf("Authorization = %q, want the CLI's free-tier placeholder", got.Get("Authorization"))
+	}
+}
+
+func TestSessionRotatesPerRequest(t *testing.T) {
+	var sessions []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/models") {
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"data":[]}`))
+			return
+		}
+		sessions = append(sessions, r.Header.Get("x-opencode-session-id"))
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"choices":[]}`))
+	}))
+	defer server.Close()
+
+	prov := NewProvider("opencode", server.URL, "k", nil)
+	for i := 0; i < 2; i++ {
+		req := &providers.ChatRequest{Model: "m", Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}}}
+		body, _, _, err := prov.ChatCompletion(context.Background(), req)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		io.Copy(io.Discard, body)
+		body.Close()
+	}
+	if len(sessions) != 2 || sessions[0] == sessions[1] {
+		t.Errorf("expected a fresh session per request, got %v", sessions)
 	}
 }
 
@@ -114,16 +178,54 @@ func TestSessionIDShape(t *testing.T) {
 	}
 }
 
-func TestProjectIDStable(t *testing.T) {
-	a := ProjectID("/tmp/example")
-	b := ProjectID("/tmp/example")
-	if a != b {
-		t.Errorf("project id not stable: %q vs %q", a, b)
+func TestProjectIDDirectoryHash(t *testing.T) {
+	// Verified against a real OpenCode install: sha1("directory:/home/ameir").
+	const dir = "/home/ameir"
+	const want = "9bc0a702784853a77b3b7499f0515e36b80cbe28"
+	if _, err := exec.LookPath("git"); err == nil {
+		if out, err := exec.Command("git", "-C", dir, "rev-parse", "--show-toplevel").Output(); err == nil {
+			t.Skipf("fixture %s is now inside git repo %s", dir, strings.TrimSpace(string(out)))
+		}
 	}
-	if !strings.HasPrefix(a, "prj_") || len(a) != 60 {
-		t.Errorf("project id = %q, want prj_ + 56 chars", a)
+	if got := ProjectID(dir); got != want {
+		t.Errorf("ProjectID(%q) = %q, want %q", dir, got, want)
 	}
-	if ProjectID("") != ProjectGlobal {
-		t.Errorf("empty dir should map to global")
+}
+
+func TestProjectIDGitRemoteHash(t *testing.T) {
+	// Verified against a real OpenCode install: sha1 of the normalized remote.
+	const want = "7a9b3320804e5b87c94b946c759256000239acfb"
+	if got := sha1Hex("git-remote:github.com/ameir/goroute"); got != want {
+		t.Errorf("remote hash = %q, want %q", got, want)
+	}
+}
+
+func TestNormalizeRemote(t *testing.T) {
+	cases := map[string]string{
+		"https://github.com/ameir/goroute.git": "github.com/ameir/goroute",
+		"git@github.com:ameir/goroute.git":     "github.com/ameir/goroute",
+		"ssh://git@GitHub.com/ameir/goroute":   "github.com/ameir/goroute",
+		"https://github.com/ameir/goroute/":    "github.com/ameir/goroute",
+		"file:///home/ameir/Projects/goroute":  "",
+		"/home/ameir/Projects/goroute":         "",
+	}
+	for in, want := range cases {
+		if got := normalizeRemote(in); got != want {
+			t.Errorf("normalizeRemote(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestProjectIDMarkerFileWins(t *testing.T) {
+	dir := t.TempDir()
+	if out, err := exec.Command("git", "-C", dir, "init", "-q").CombinedOutput(); err != nil {
+		t.Skipf("git init unavailable: %v (%s)", err, out)
+	}
+	marker := filepath.Join(dir, "opencode")
+	if err := os.WriteFile(marker, []byte("my-custom-project-id"), 0600); err != nil {
+		t.Fatalf("write marker: %v", err)
+	}
+	if got := ProjectID(dir); got != "my-custom-project-id" {
+		t.Errorf("ProjectID with marker = %q, want marker value", got)
 	}
 }
