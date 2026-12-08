@@ -16,7 +16,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
+	stdsync "sync"
 	"sync/atomic"
 	"time"
 
@@ -220,6 +222,7 @@ func (s *Server) setupRoutes() {
 	s.mux.Post("/api/providers/import-copilot", s.handleImportCopilot)
 	s.mux.Post("/api/providers/import-cursor", s.handleImportCursor)
 	s.mux.Post("/api/providers/test-connection", s.handleTestConnection)
+	s.mux.Post("/api/providers/sync-all-models", s.handleSyncAllProviderModels)
 	s.mux.Post("/api/providers/{id}/sync-models", s.handleSyncModels)
 	s.mux.Post("/api/providers/{id}/test", s.handleTestProvider)
 	s.mux.Post("/api/providers/{id}/accounts/{accId}/test", s.handleTestAccount)
@@ -3955,6 +3958,94 @@ func (s *Server) handleSyncModels(w http.ResponseWriter, r *http.Request) {
 		"combos_deleted":  combosDeleted,
 		"synced_at":       time.Now().UTC().Format(time.RFC3339),
 		"message":         fmt.Sprintf("Synced %d models for %s (%d removed, %d combos modified, %d combos deleted)", savedCount, id, len(removed), combosModified, combosDeleted),
+	})
+}
+
+func (s *Server) handleSyncAllProviderModels(w http.ResponseWriter, r *http.Request) {
+	providerList := s.router.GetAllProviders()
+	sort.Slice(providerList, func(i, j int) bool {
+		return providerList[i].ID() < providerList[j].ID()
+	})
+
+	results := make([]map[string]interface{}, len(providerList))
+	semaphore := make(chan struct{}, 4)
+	var wg stdsync.WaitGroup
+	for i, p := range providerList {
+		wg.Add(1)
+		go func(idx int, providerID string) {
+			defer wg.Done()
+			semaphore <- struct{}{}
+			defer func() { <-semaphore }()
+
+			savedCount, removed, combosModified, combosDeleted, err := s.syncProviderModels(providerID, 15*time.Second)
+			if removed == nil {
+				removed = []string{}
+			}
+			result := map[string]interface{}{
+				"provider":        providerID,
+				"saved_count":     savedCount,
+				"pruned_count":    len(removed),
+				"removed":         removed,
+				"combos_modified": combosModified,
+				"combos_deleted":  combosDeleted,
+			}
+			if err != nil {
+				result["status"] = "error"
+				result["error"] = err.Error()
+			} else {
+				result["status"] = "ok"
+			}
+			results[idx] = result
+		}(i, p.ID())
+	}
+	wg.Wait()
+
+	syncedProviders := 0
+	failedProviders := 0
+	totalSaved := 0
+	totalPruned := 0
+	totalCombosModified := 0
+	totalCombosDeleted := 0
+	for _, result := range results {
+		if result["status"] == "ok" {
+			syncedProviders++
+		} else {
+			failedProviders++
+		}
+		if v, ok := result["saved_count"].(int); ok {
+			totalSaved += v
+		}
+		if v, ok := result["pruned_count"].(int); ok {
+			totalPruned += v
+		}
+		if v, ok := result["combos_modified"].(int); ok {
+			totalCombosModified += v
+		}
+		if v, ok := result["combos_deleted"].(int); ok {
+			totalCombosDeleted += v
+		}
+	}
+
+	status := "ok"
+	if failedProviders > 0 && syncedProviders == 0 {
+		status = "error"
+	} else if failedProviders > 0 {
+		status = "partial"
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"status":           status,
+		"total_providers":  len(providerList),
+		"synced_providers": syncedProviders,
+		"failed_count":     failedProviders,
+		"saved_count":      totalSaved,
+		"pruned_count":     totalPruned,
+		"combos_modified":  totalCombosModified,
+		"combos_deleted":   totalCombosDeleted,
+		"results":          results,
+		"synced_at":        time.Now().UTC().Format(time.RFC3339),
+		"message":          fmt.Sprintf("Synced %d/%d providers (%d models saved, %d removed, %d failed)", syncedProviders, len(providerList), totalSaved, totalPruned, failedProviders),
 	})
 }
 

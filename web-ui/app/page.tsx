@@ -172,6 +172,8 @@ export default function GoRouteDashboard() {
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
   const [catalogFilterProvider, setCatalogFilterProvider] = useState('all');
+  const [catalogSearchQuery, setCatalogSearchQuery] = useState('');
+  const [syncingAll, setSyncingAll] = useState(false);
   const [expandedProvider, setExpandedProvider] = useState<string | null>(null);
   const [inspectingLog, setInspectingLog] = useState<any | null>(null);
   
@@ -856,6 +858,34 @@ wire_api = "responses"`;
       showToast(`Sync error: ${e.message}`);
     } finally {
       setSyncingModels(false);
+    }
+  };
+
+  const syncAllProviders = async () => {
+    if (syncingAll) return;
+    setSyncingAll(true);
+    showToast('Syncing models for all providers...');
+    try {
+      const res = await apiFetch('/api/providers/sync-all-models', {
+        method: 'POST',
+      }).then(r => r.json());
+
+      if (res.status === 'ok' || res.status === 'partial') {
+        const failedCount = res.failed_count ?? res.results?.filter((r: any) => r.status === 'error').length ?? 0;
+        showToast(
+          `Sync complete: ${res.synced_providers ?? 0}/${res.total_providers ?? 0} providers, ${res.saved_count ?? 0} models` +
+            ((res.pruned_count ?? 0) > 0 ? ` · removed ${res.pruned_count} stale` : '') +
+            (failedCount > 0 ? ` · ${failedCount} failed` : '')
+        );
+        fetchAllData();
+      } else {
+        const firstError = res.results?.find((r: any) => r.status === 'error')?.error;
+        showToast(`Sync all failed${firstError ? `: ${firstError}` : ''}`);
+      }
+    } catch (e: any) {
+      showToast(`Sync all failed: ${e.message}`);
+    } finally {
+      setSyncingAll(false);
     }
   };
 
@@ -1608,10 +1638,26 @@ wire_api = "responses"`;
         item.model?.toLowerCase().includes(cleanQuery) ||
         item.provider?.toLowerCase().includes(cleanQuery) ||
         item.id?.toLowerCase().includes(cleanQuery);
+      const matchSearch = !catalogSearchQuery ||
+        item.model?.toLowerCase().includes(catalogSearchQuery.toLowerCase()) ||
+        item.provider?.toLowerCase().includes(catalogSearchQuery.toLowerCase()) ||
+        item.id?.toLowerCase().includes(catalogSearchQuery.toLowerCase());
       const matchProv = catalogFilterProvider === 'all' || item.provider === catalogFilterProvider;
-      return matchQuery && matchProv;
+      return matchQuery && matchSearch && matchProv;
     });
-  }, [catalog, cleanQuery, catalogFilterProvider]);
+  }, [catalog, cleanQuery, catalogSearchQuery, catalogFilterProvider]);
+
+  // Extract unique providers from the configured pool and catalog for filter tabs
+  const catalogProviders = useMemo(() => {
+    const providerIDs = new Set<string>();
+    providers.forEach(provider => {
+      if (provider.id) providerIDs.add(provider.id);
+    });
+    catalog.forEach(item => {
+      if (item.provider) providerIDs.add(item.provider);
+    });
+    return Array.from(providerIDs).sort();
+  }, [providers, catalog]);
 
   const totalSearchResults = useMemo(() => {
     if (!cleanQuery) return 0;
@@ -3332,6 +3378,16 @@ wire_api = "responses"`;
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
+                    onClick={syncAllProviders}
+                    disabled={syncingAll}
+                    className="flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-2xs transition hover:bg-sky-700 disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    <span>Sync All</span>
+                    {syncingAll && <span className="h-3.5 w-3.5 animate-spin border-2 border-white/50 border-t-white rounded-full" />}
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => {
                       setWizardStep(1);
                       setActiveTab('connect-wizard');
@@ -3629,21 +3685,32 @@ wire_api = "responses"`;
                 <p className="text-xs text-slate-500 dark:text-slate-400">Live indexed models stored in SQLite with real-time upstream sync</p>
               </div>
 
-              {/* Provider Filter Tabs */}
-              <div className="flex flex-wrap gap-1 rounded-xl bg-slate-200/60 dark:bg-slate-800/60 p-1 text-xs dark:bg-slate-800/50">
-                {['all', 'antigravity', 'kiro', 'codex', 'openai-compatible', 'agentrouter'].map(prov => (
-                  <button
-                    key={prov}
-                    onClick={() => setCatalogFilterProvider(prov)}
-                    className={`rounded-lg px-2.5 py-1 font-mono transition ${
-                      catalogFilterProvider === prov
-                        ? 'bg-white font-semibold text-slate-900 dark:text-white shadow-xs dark:bg-slate-700 dark:text-white'
-                        : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:text-white dark:hover:text-white'
-                    }`}
-                  >
-                    {prov}
-                  </button>
-                ))}
+              {/* Search Filter */}
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  placeholder="Filter models..."
+                  value={catalogSearchQuery}
+                  onChange={(e) => setCatalogSearchQuery(e.target.value)}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-rose-500/20 w-48"
+                />
+
+                {/* Provider Filter Tabs (from actual catalog data) */}
+                <div className="flex flex-wrap gap-1 rounded-xl bg-slate-200/60 dark:bg-slate-800/60 p-1 text-xs dark:bg-slate-800/50">
+                  {['all', ...catalogProviders].map(prov => (
+                    <button
+                      key={prov}
+                      onClick={() => setCatalogFilterProvider(prov)}
+                      className={`rounded-lg px-2.5 py-1 font-mono transition ${
+                        catalogFilterProvider === prov
+                          ? 'bg-white font-semibold text-slate-900 dark:text-white shadow-xs dark:bg-slate-700 dark:text-white'
+                          : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:text-white dark:hover:text-white'
+                      }`}
+                    >
+                      {prov}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
 
