@@ -1,0 +1,647 @@
+package openai
+
+// Command Code /alpha/generate fallback.
+//
+// The documented /provider/v1/chat/completions endpoint answers 403 for Go-plan
+// accounts (no Provider API access) and 404 for CLI-only models. Command Code's
+// official CLI uses a different endpoint, /alpha/generate, with a bespoke CLI
+// envelope and a distinct SSE event schema. This file rebuilds the request in
+// that CLI shape and translates the alpha event stream back into OpenAI
+// chat-completion chunks, ported from OmniRoute's open-sse/executors/commandCode.ts.
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/ziuus/goroute/pkg/providers"
+)
+
+// commandCodeVersion is the CLI version stamped on /alpha/generate requests.
+const commandCodeVersion = "1.88.0"
+
+// commandCodeMaxOutputTokens is the CLI gateway's max_tokens ceiling.
+const commandCodeMaxOutputTokens = 200_000
+
+func ccRandomUUID() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+// ccSessionID derives the conversation-stable id sent as both x-session-id and
+// the envelope threadId. Same conversation + tenant ⇒ same id.
+func ccSessionID(tenantKey, system string, messages []interface{}) string {
+	firstUser := ""
+	for _, m := range messages {
+		if mm, ok := m.(map[string]interface{}); ok {
+			if r, _ := mm["role"].(string); r == "user" {
+				b, _ := json.Marshal(mm["content"])
+				firstUser = string(b)
+				break
+			}
+		}
+	}
+	prefix := system + "\x00" + firstUser
+	sum := sha256.Sum256([]byte("omniroute:commandcode:prefix\x00" + tenantKey + "\x00" + prefix))
+	d := sum[:16]
+	b := make([]byte, 16)
+	copy(b, d)
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func ccCLIHeaders(apiKey, sessionID string) map[string]string {
+	return map[string]string{
+		"Content-Type":           "application/json",
+		"Authorization":          "Bearer " + apiKey,
+		"x-command-code-version": commandCodeVersion,
+		"x-cli-environment":      "production",
+		"x-cli-surface":          "cli",
+		"x-project-slug":         "pi-cc",
+		"x-taste-learning":       "false",
+		"x-co-flag":              "false",
+		"x-session-id":           sessionID,
+	}
+}
+
+// ccContentText flattens a content value (string or text-part array) to text.
+func ccContentText(content interface{}) string {
+	switch v := content.(type) {
+	case string:
+		return v
+	case []interface{}:
+		var parts []string
+		for _, p := range v {
+			if pm, ok := p.(map[string]interface{}); ok {
+				if t, ok := pm["text"].(string); ok {
+					parts = append(parts, t)
+				}
+			}
+		}
+		return strings.Join(parts, "\n")
+	}
+	return ""
+}
+
+func ccRecordOrEmpty(v interface{}) map[string]interface{} {
+	if m, ok := v.(map[string]interface{}); ok {
+		return m
+	}
+	if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+		var m map[string]interface{}
+		if json.Unmarshal([]byte(s), &m) == nil && m != nil {
+			return m
+		}
+	}
+	return map[string]interface{}{}
+}
+
+func ccArgsString(v interface{}) string {
+	if m, ok := v.(map[string]interface{}); ok {
+		b, _ := json.Marshal(m)
+		return string(b)
+	}
+	if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+		var m map[string]interface{}
+		if json.Unmarshal([]byte(s), &m) == nil {
+			return s
+		}
+	}
+	return "{}"
+}
+
+// ccBuildCLIBody converts an OpenAI chat request into the Command Code CLI
+// envelope. Returns the envelope and the system text (for session hashing).
+func ccBuildCLIBody(model string, req *chatLike) map[string]interface{} {
+	systemParts := []string{}
+	var msgs []interface{}
+
+	// First pass: paired tool-call ids and their names/args.
+	callNames := map[string]string{}
+	callArgs := map[string]string{}
+	callIDs := map[string]bool{}
+	resultIDs := map[string]bool{}
+	for _, m := range req.Messages {
+		role, _ := m["role"].(string)
+		if role == "assistant" {
+			for _, tc := range asArr(m["tool_calls"]) {
+				tcm, _ := tc.(map[string]interface{})
+				id, _ := tcm["id"].(string)
+				if id == "" {
+					continue
+				}
+				callIDs[id] = true
+				fn, _ := tcm["function"].(map[string]interface{})
+				if n, _ := fn["name"].(string); n != "" {
+					callNames[id] = n
+				}
+				callArgs[id] = ccArgsString(fn["arguments"])
+			}
+		} else if role == "tool" {
+			if id, _ := m["tool_call_id"].(string); id != "" {
+				resultIDs[id] = true
+			}
+		}
+	}
+
+	for _, m := range req.Messages {
+		role, _ := m["role"].(string)
+		switch role {
+		case "system", "developer":
+			if t := ccContentText(m["content"]); t != "" {
+				systemParts = append(systemParts, t)
+			}
+		case "user":
+			msgs = append(msgs, map[string]interface{}{"role": "user", "content": ccContentText(m["content"])})
+		case "assistant":
+			var parts []interface{}
+			if t := ccContentText(m["content"]); t != "" {
+				parts = append(parts, map[string]interface{}{"type": "text", "text": t})
+			}
+			for _, tc := range asArr(m["tool_calls"]) {
+				tcm, _ := tc.(map[string]interface{})
+				id, _ := tcm["id"].(string)
+				if id == "" || !resultIDs[id] {
+					continue
+				}
+				fn, _ := tcm["function"].(map[string]interface{})
+				name, _ := fn["name"].(string)
+				if name == "" {
+					name = "unknown"
+				}
+				parts = append(parts, map[string]interface{}{
+					"type":       "tool-call",
+					"toolCallId": id,
+					"toolName":   name,
+					"input":      ccRecordOrEmpty(fn["arguments"]),
+					"arguments":  ccArgsString(fn["arguments"]),
+				})
+			}
+			if len(parts) > 0 {
+				msgs = append(msgs, map[string]interface{}{"role": "assistant", "content": parts})
+			}
+		case "tool":
+			id, _ := m["tool_call_id"].(string)
+			if id == "" || !callIDs[id] {
+				continue
+			}
+			name, _ := m["name"].(string)
+			if name == "" {
+				name = callNames[id]
+			}
+			if name == "" {
+				name = "unknown"
+			}
+			msgs = append(msgs, map[string]interface{}{
+				"role": "tool",
+				"content": []interface{}{map[string]interface{}{
+					"type":       "tool-result",
+					"toolCallId": id,
+					"toolName":   name,
+					"arguments":  callArgsOr(callArgs, id),
+					"output":     map[string]interface{}{"type": "text", "value": ccContentText(m["content"])},
+				}},
+			})
+		}
+	}
+
+	var tools []interface{}
+	for _, t := range req.Tools {
+		tm, _ := t.(map[string]interface{})
+		fn, _ := tm["function"].(map[string]interface{})
+		if fn == nil {
+			fn = tm
+		}
+		name, _ := fn["name"].(string)
+		desc, _ := fn["description"].(string)
+		params := fn["parameters"]
+		if params == nil {
+			params = map[string]interface{}{}
+		}
+		tools = append(tools, map[string]interface{}{
+			"type":         "function",
+			"name":         name,
+			"description":  desc,
+			"input_schema": params,
+		})
+	}
+
+	system := strings.Join(systemParts, "\n\n")
+	params := map[string]interface{}{
+		"model":    model,
+		"messages": msgs,
+		"tools":    tools,
+		"system":   system,
+		"stream":   true,
+	}
+	if req.MaxTokens != nil && *req.MaxTokens > 0 {
+		mt := *req.MaxTokens
+		if mt > commandCodeMaxOutputTokens {
+			mt = commandCodeMaxOutputTokens
+		}
+		params["max_tokens"] = mt
+	}
+
+	return map[string]interface{}{
+		"config": map[string]interface{}{
+			"workingDir":    "/workspace",
+			"date":          time.Now().UTC().Format("2006-01-02"),
+			"environment":   "external",
+			"structure":     []interface{}{},
+			"isGitRepo":     false,
+			"currentBranch": "",
+			"mainBranch":    "",
+			"gitStatus":     "",
+			"recentCommits": []interface{}{},
+		},
+		"memory":         "",
+		"taste":          "",
+		"skills":         "",
+		"permissionMode": "standard",
+		"params":         params,
+	}
+}
+
+func callArgsOr(m map[string]string, id string) string {
+	if v, ok := m[id]; ok {
+		return v
+	}
+	return "{}"
+}
+
+func asArr(v interface{}) []interface{} {
+	if a, ok := v.([]interface{}); ok {
+		return a
+	}
+	return nil
+}
+
+// chatLike is the subset of ChatRequest the CLI body builder needs, so this
+// converter stays decoupled from the providers package types.
+type chatLike struct {
+	Messages  []map[string]interface{}
+	Tools     []interface{}
+	MaxTokens *int
+}
+
+func ccBuildChatLike(req ChatRequestView) *chatLike {
+	cl := &chatLike{MaxTokens: req.MaxTokens}
+	for _, m := range req.Messages {
+		cl.Messages = append(cl.Messages, m)
+	}
+	cl.Tools = req.Tools
+	return cl
+}
+
+// ChatRequestView mirrors the fields of providers.ChatRequest used here.
+type ChatRequestView struct {
+	Messages  []map[string]interface{}
+	Tools     []interface{}
+	MaxTokens *int
+}
+
+// ── Alpha stream translation ────────────────────────────────────────────────
+
+type ccAggState struct {
+	content      strings.Builder
+	reasoning    strings.Builder
+	toolCalls    []map[string]interface{}
+	finishReason string
+	usage        map[string]interface{}
+}
+
+func ccMapFinish(reason interface{}) string {
+	switch reason {
+	case "tool-calls", "tool_calls", "toolUse":
+		return "tool_calls"
+	case "content-filter", "content_filter":
+		return "content_filter"
+	case "length", "max_tokens", "max-tokens", "max_output_tokens":
+		return "length"
+	}
+	return "stop"
+}
+
+func ccChunk(id, model string, delta map[string]interface{}, finish interface{}) []byte {
+	ev := map[string]interface{}{
+		"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model,
+		"choices": []interface{}{map[string]interface{}{"index": 0, "delta": delta, "finish_reason": finish}},
+	}
+	b, _ := json.Marshal(ev)
+	return []byte("data: " + string(b) + "\n\n")
+}
+
+func ccParseLine(line string) map[string]interface{} {
+	s := strings.TrimSpace(line)
+	if s == "" || strings.HasPrefix(s, ":") || strings.HasPrefix(s, "event:") {
+		return nil
+	}
+	s = strings.TrimSpace(strings.TrimPrefix(s, "data:"))
+	if s == "" || s == "[DONE]" {
+		return nil
+	}
+	var m map[string]interface{}
+	if json.Unmarshal([]byte(s), &m) != nil {
+		return nil
+	}
+	return m
+}
+
+func ccUsage(usage map[string]interface{}) map[string]interface{} {
+	if usage == nil {
+		return nil
+	}
+	num := func(keys ...string) (float64, bool) {
+		for _, k := range keys {
+			if f, ok := usage[k].(float64); ok {
+				return f, true
+			}
+		}
+		return 0, false
+	}
+	prompt, _ := num("inputTokens", "input_tokens", "promptTokens", "prompt_tokens")
+	completion, _ := num("outputTokens", "output_tokens", "completionTokens", "completion_tokens")
+	total, ok := num("totalTokens", "total_tokens")
+	if !ok {
+		total = prompt + completion
+	}
+	return map[string]interface{}{
+		"prompt_tokens":     prompt,
+		"completion_tokens": completion,
+		"total_tokens":      total,
+	}
+}
+
+// commandCodeAlpha issues the request to /alpha/generate and returns a
+// translated stream (OpenAI chat chunks) or aggregated JSON.
+func (p *Provider) commandCodeAlpha(ctx context.Context, req *providers.ChatRequest, apiKey, baseURL string) (io.ReadCloser, bool, int, error) {
+	view := ccBuildChatLike(ChatRequestView{
+		Messages:  chatMessagesAsMaps(req.Messages),
+		Tools:     req.Tools,
+		MaxTokens: req.MaxTokens,
+	})
+	envelope := ccBuildCLIBody(req.Model, view)
+	params, _ := envelope["params"].(map[string]interface{})
+	system, _ := params["system"].(string)
+	msgs, _ := params["messages"].([]interface{})
+	sessionID := ccSessionID(apiKey, system, msgs)
+	envelope["threadId"] = sessionID
+
+	body, err := json.Marshal(envelope)
+	if err != nil {
+		return nil, false, 0, err
+	}
+
+	url := ccRoot(baseURL) + "/alpha/generate"
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return nil, false, 0, err
+	}
+	for k, v := range ccCLIHeaders(apiKey, sessionID) {
+		httpReq.Header.Set(k, v)
+	}
+	httpReq.Header.Set("Accept", "text/event-stream")
+
+	resp, err := p.client.Do(httpReq)
+	if err != nil {
+		return nil, false, http.StatusBadGateway, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return resp.Body, false, resp.StatusCode, nil
+	}
+
+	if req.Stream {
+		return ccTranslateStream(resp.Body, req.Model), true, http.StatusOK, nil
+	}
+	defer resp.Body.Close()
+	out, err := ccAggregateJSON(resp.Body, req.Model)
+	if err != nil {
+		return nil, false, http.StatusBadGateway, err
+	}
+	return io.NopCloser(bytes.NewReader(out)), false, http.StatusOK, nil
+}
+
+func chatMessagesAsMaps(msgs []providers.ChatMessage) []map[string]interface{} {
+	out := make([]map[string]interface{}, 0, len(msgs))
+	for _, m := range msgs {
+		mm := map[string]interface{}{"role": m.Role, "content": m.Content}
+		if m.Name != "" {
+			mm["name"] = m.Name
+		}
+		if m.ToolCallID != "" {
+			mm["tool_call_id"] = m.ToolCallID
+		}
+		if len(m.ToolCalls) > 0 {
+			mm["tool_calls"] = m.ToolCalls
+		}
+		out = append(out, mm)
+	}
+	return out
+}
+
+// ccTranslateStream rewrites alpha SSE events into OpenAI chat chunks.
+func ccTranslateStream(r io.ReadCloser, model string) io.ReadCloser {
+	pr, pw := io.Pipe()
+	go func() {
+		defer r.Close()
+		defer pw.Close()
+		id := "chatcmpl-" + ccRandomUUID()
+		sentRole := false
+		sentContent := false
+		var state ccAggState
+		toolIndex := 0
+
+		emit := func(ev map[string]interface{}) {
+			if ev == nil {
+				return
+			}
+			if !sentRole {
+				sentRole = true
+				pw.Write(ccChunk(id, model, map[string]interface{}{"role": "assistant"}, nil))
+			}
+			switch ev["type"] {
+			case "text-delta":
+				if t, _ := ev["text"].(string); t != "" {
+					sentContent = true
+					state.content.WriteString(t)
+					pw.Write(ccChunk(id, model, map[string]interface{}{"content": t}, nil))
+				}
+			case "reasoning-delta":
+				if t, _ := ev["text"].(string); t != "" {
+					state.reasoning.WriteString(t)
+					pw.Write(ccChunk(id, model, map[string]interface{}{"reasoning_content": t}, nil))
+				}
+			case "tool-call":
+				args := ccRecordOrEmpty(firstNonNil(ev["input"], ev["args"], ev["arguments"]))
+				abs, _ := json.Marshal(args)
+				callID, _ := ev["toolCallId"].(string)
+				if callID == "" {
+					callID, _ = ev["id"].(string)
+				}
+				if callID == "" {
+					callID = ccRandomUUID()
+				}
+				name, _ := ev["toolName"].(string)
+				if name == "" {
+					name, _ = ev["name"].(string)
+				}
+				pw.Write(ccChunk(id, model, map[string]interface{}{"tool_calls": []interface{}{map[string]interface{}{
+					"index": toolIndex, "id": callID, "type": "function",
+					"function": map[string]interface{}{"name": name, "arguments": string(abs)},
+				}}}, nil))
+				toolIndex++
+			case "finish":
+				state.finishReason = ccMapFinish(ev["finishReason"])
+				if !sentContent && state.reasoning.Len() > 0 && toolIndex == 0 {
+					pw.Write(ccChunk(id, model, map[string]interface{}{"content": state.reasoning.String()}, nil))
+				}
+				pw.Write(ccChunk(id, model, map[string]interface{}{}, state.finishReason))
+				if u := ccUsage(state.usage); u != nil {
+					b, _ := json.Marshal(map[string]interface{}{
+						"id": id, "object": "chat.completion.chunk", "model": model, "usage": u,
+						"choices": []interface{}{},
+					})
+					pw.Write([]byte("data: " + string(b) + "\n\n"))
+				}
+				pw.Write([]byte("data: [DONE]\n\n"))
+			case "error":
+				msg := "Command Code stream error"
+				if em, ok := ev["error"].(map[string]interface{}); ok {
+					if s, _ := em["message"].(string); s != "" {
+						msg = s
+					}
+				}
+				// Surface as a final chunk with an error-ish finish, then close.
+				pw.Write(ccChunk(id, model, map[string]interface{}{}, "error"))
+				_ = msg
+				pw.Write([]byte("data: [DONE]\n\n"))
+			}
+			if u := ev["usage"]; u != nil {
+				if um, ok := u.(map[string]interface{}); ok {
+					state.usage = um
+				}
+			}
+		}
+
+		reader := bufio.NewReaderSize(r, 64*1024)
+		for {
+			line, err := reader.ReadString('\n')
+			if len(line) > 0 {
+				emit(ccParseLine(line))
+			}
+			if err != nil {
+				break
+			}
+		}
+		if !sentRole {
+			pw.Write(ccChunk(id, model, map[string]interface{}{"role": "assistant"}, nil))
+		}
+		if state.content.Len() == 0 && !sentContent && state.reasoning.Len() > 0 && toolIndex == 0 {
+			pw.Write(ccChunk(id, model, map[string]interface{}{"content": state.reasoning.String()}, nil))
+		}
+		finish := state.finishReason
+		if finish == "" {
+			finish = "stop"
+		}
+		pw.Write(ccChunk(id, model, map[string]interface{}{}, finish))
+		pw.Write([]byte("data: [DONE]\n\n"))
+	}()
+	return pr
+}
+
+func firstNonNil(vals ...interface{}) interface{} {
+	for _, v := range vals {
+		if v != nil {
+			return v
+		}
+	}
+	return nil
+}
+
+// ccRoot strips the documented /provider/v1 (or /provider) suffix so the CLI
+// /alpha path is built from the API root.
+func ccRoot(baseURL string) string {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	base = strings.TrimSuffix(base, "/provider/v1")
+	base = strings.TrimSuffix(base, "/provider")
+	if base == "" {
+		return "https://api.commandcode.ai"
+	}
+	return base
+}
+
+// ccAggregateJSON collects the alpha stream into one chat-completion JSON body.
+func ccAggregateJSON(r io.Reader, model string) ([]byte, error) {
+	var state ccAggState
+	reader := bufio.NewReaderSize(r, 64*1024)
+	for {
+		line, err := reader.ReadString('\n')
+		if len(line) > 0 {
+			if ev := ccParseLine(line); ev != nil {
+				switch ev["type"] {
+				case "text-delta":
+					if t, _ := ev["text"].(string); t != "" {
+						state.content.WriteString(t)
+					}
+				case "reasoning-delta":
+					if t, _ := ev["text"].(string); t != "" {
+						state.reasoning.WriteString(t)
+					}
+				case "tool-call":
+					args := ccRecordOrEmpty(firstNonNil(ev["input"], ev["args"], ev["arguments"]))
+					abs, _ := json.Marshal(args)
+					callID, _ := ev["toolCallId"].(string)
+					name, _ := ev["toolName"].(string)
+					state.toolCalls = append(state.toolCalls, map[string]interface{}{
+						"id": callID, "type": "function",
+						"function": map[string]interface{}{"name": name, "arguments": string(abs)},
+					})
+				case "finish":
+					state.finishReason = ccMapFinish(ev["finishReason"])
+				}
+				if u, ok := ev["usage"].(map[string]interface{}); ok {
+					state.usage = u
+				}
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	content := state.content.String()
+	msg := map[string]interface{}{"role": "assistant", "content": content}
+	if content == "" && state.reasoning.Len() > 0 && len(state.toolCalls) == 0 {
+		msg["content"] = state.reasoning.String()
+	}
+	if state.reasoning.Len() > 0 {
+		msg["reasoning_content"] = state.reasoning.String()
+	}
+	if len(state.toolCalls) > 0 {
+		msg["tool_calls"] = state.toolCalls
+	}
+	finish := state.finishReason
+	if finish == "" {
+		finish = "stop"
+	}
+	payload := map[string]interface{}{
+		"id": "chatcmpl-" + ccRandomUUID(), "object": "chat.completion", "created": time.Now().Unix(),
+		"model":   model,
+		"choices": []interface{}{map[string]interface{}{"index": 0, "message": msg, "finish_reason": finish}},
+	}
+	if u := ccUsage(state.usage); u != nil {
+		payload["usage"] = u
+	}
+	return json.Marshal(payload)
+}

@@ -323,6 +323,14 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 		}
 
 		if resp.StatusCode == 429 || resp.StatusCode == 402 || resp.StatusCode == 401 || resp.StatusCode == 403 || resp.StatusCode >= 500 {
+			// Command Code Go-plan accounts (and CLI-only models) answer 403/404
+			// on the documented chat endpoint; fall back to the /alpha/generate
+			// CLI endpoint which serves them.
+			if (resp.StatusCode == 403 || resp.StatusCode == 404) && isCommandCodeProvider(p.id) && key != "" {
+				io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
+				resp.Body.Close()
+				return p.commandCodeAlpha(ctx, req, key, p.baseURL)
+			}
 			if attempts > 1 && i+1 < attempts {
 				log.Printf("[openai] Provider %s key hit %d, failing over to next key (%d/%d)", p.id, resp.StatusCode, i+1, attempts)
 				resp.Body.Close()
@@ -339,6 +347,12 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 
 func (p *Provider) SupportsAnthropic() bool {
 	return p.id == "agentrouter" || strings.Contains(p.baseURL, "agentrouter.org")
+}
+
+// isCommandCodeProvider reports whether the provider id is Command Code, whose
+// Go-plan/CLI-only requests need the /alpha/generate fallback.
+func isCommandCodeProvider(id string) bool {
+	return id == "commandcode" || id == "command-code" || id == "cmd"
 }
 
 func (p *Provider) AnthropicMessages(ctx context.Context, body []byte, incomingHeaders http.Header) (io.ReadCloser, bool, int, error) {
