@@ -18,6 +18,7 @@ type responsesRequest struct {
 	Store           bool          `json:"store"`
 	PromptCacheKey  string        `json:"prompt_cache_key,omitempty"`
 	Include         []string      `json:"include,omitempty"`
+	Instructions    string        `json:"instructions,omitempty"`
 	Tools           []interface{} `json:"tools,omitempty"`
 	ToolChoice      interface{}   `json:"tool_choice,omitempty"`
 	Temperature     *float64      `json:"temperature,omitempty"`
@@ -228,9 +229,7 @@ func prependHarnessPrompt(items []interface{}, prompt string) []interface{} {
 
 // buildResponsesRequest maps a ChatRequest onto the Responses payload. When a
 // harness is configured, it prepends the developer prompt and fills the default
-// tool list if the request carries none. This matches the OpenCode client shape
-// (developer input_text + Responses tool defs + prompt_cache_key) that the free
-// tier expects.
+// tool list if the request carries none.
 func buildResponsesRequest(req *providers.ChatRequest, sessionID string, stream bool, harness harnessConfig) (*responsesRequest, error) {
 	input := toResponsesInput(req.Messages)
 	input = prependHarnessPrompt(input, harness.prompt)

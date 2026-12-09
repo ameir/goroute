@@ -225,7 +225,9 @@ type harnessConfig struct {
 
 type localOpenCodeCredential struct {
 	access  string
+	refresh string
 	orgID   string
+	server  string
 	expires int64 // unix ms; 0 means unknown
 }
 
@@ -471,17 +473,38 @@ func (p *Provider) nextKey() string {
 
 // authForRequest returns the bearer token and (optionally) org id to use.
 // Precedence: explicitly configured API key(s) win; otherwise fall back to the
-// local OpenCode CLI credential stored in opencode.db (if present/readable).
-// When neither exists, the caller falls back to the free-tier "public" key.
+// local OpenCode CLI credential stored in opencode.db (if present/readable),
+// refreshing it when it is near expiry. When neither exists, the caller falls
+// back to the free-tier "public" key.
 func (p *Provider) authForRequest() (key, orgID string) {
 	if k := p.nextKey(); k != "" {
 		return k, ""
 	}
 	cred := p.localOpenCodeAuth()
+	if cred.nearExpiry() && cred.refresh != "" {
+		if refreshed, ok := p.refreshLocalCredential(cred); ok {
+			cred = refreshed
+		}
+	}
 	return cred.access, cred.orgID
 }
 
+// localOpenCodeCredTTL bounds how long a credential read from opencode.db is
+// cached in memory before the file is re-read.
 const localOpenCodeCredTTL = 30 * time.Second
+
+// credRefreshAhead is how close to expiry a credential is refreshed, mirroring
+// the OpenCode CLI's 30s refresh-ahead window.
+const credRefreshAhead = 30 * time.Second
+
+// nearExpiry reports whether the credential is expired or falls within the
+// refresh-ahead window.
+func (c localOpenCodeCredential) nearExpiry() bool {
+	if c.expires <= 0 {
+		return false // unknown expiry: use as-is
+	}
+	return time.Now().UnixMilli() >= c.expires-credRefreshAhead.Milliseconds()
+}
 
 func (p *Provider) localOpenCodeAuth() localOpenCodeCredential {
 	p.mu.RLock()
@@ -497,6 +520,71 @@ func (p *Provider) localOpenCodeAuth() localOpenCodeCredential {
 	p.localCredAt = time.Now()
 	p.mu.Unlock()
 	return cred
+}
+
+// refreshLocalCredential exchanges the stored refresh token for a fresh access
+// token at the OpenCode Console, matching the CLI's flow:
+//
+//	POST {server}/auth/device/token  (form)
+//	  grant_type=refresh_token, refresh_token=<rt>, client_id=opencode-cli
+//
+// The rotation is cached in memory. This is a best-effort refresh: on any
+// failure the caller keeps the (possibly stale) credential so the request
+// surfaces a clear upstream 401 instead of silently going keyless.
+func (p *Provider) refreshLocalCredential(prev localOpenCodeCredential) (localOpenCodeCredential, bool) {
+	server := strings.TrimSpace(prev.server)
+	if server == "" {
+		server = defaultOpenCodeConsoleServer
+	}
+	form := url.Values{}
+	form.Set("grant_type", "refresh_token")
+	form.Set("refresh_token", prev.refresh)
+	form.Set("client_id", opencodeCLIClientID)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(server, "/")+"/auth/device/token", strings.NewReader(form.Encode()))
+	if err != nil {
+		return prev, false
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	resp, err := p.client.Do(req)
+	if err != nil {
+		log.Printf("[opencode] credential refresh failed: %v", err)
+		return prev, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		log.Printf("[opencode] credential refresh refused (%d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return prev, false
+	}
+	var tok struct {
+		Access    string `json:"access_token"`
+		Refresh   string `json:"refresh_token"`
+		ExpiresIn int64  `json:"expires_in"`
+		OrgID     string `json:"org_id"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&tok); err != nil || strings.TrimSpace(tok.Access) == "" {
+		return prev, false
+	}
+	next := prev
+	next.access = strings.TrimSpace(tok.Access)
+	if tok.Refresh != "" {
+		next.refresh = strings.TrimSpace(tok.Refresh)
+	}
+	if tok.ExpiresIn > 0 {
+		next.expires = time.Now().UnixMilli() + tok.ExpiresIn*1000
+	}
+	if tok.OrgID != "" {
+		next.orgID = strings.TrimSpace(tok.OrgID)
+	}
+	p.mu.Lock()
+	p.localCred = next
+	p.localCredAt = time.Now()
+	p.mu.Unlock()
+	return next, true
 }
 
 func readLocalOpenCodeCredential() localOpenCodeCredential {
@@ -522,19 +610,29 @@ func readLocalOpenCodeCredential() localOpenCodeCredential {
 	}
 	var v struct {
 		Access   string `json:"access"`
+		Refresh  string `json:"refresh"`
 		Expires  int64  `json:"expires"`
 		Metadata struct {
-			OrgID string `json:"orgID"`
+			OrgID  string `json:"orgID"`
+			Server string `json:"server"`
 		} `json:"metadata"`
 	}
 	if err := json.Unmarshal([]byte(raw), &v); err != nil {
 		return localOpenCodeCredential{}
 	}
 	// Skip obviously expired tokens (expires is unix ms). If missing, still try.
-	if v.Expires > 0 && time.Now().UnixMilli() > v.Expires {
+	// Keep an expired token when a refresh token is available: authForRequest
+	// exchanges it rather than silently falling back to the keyless free lane.
+	if v.Expires > 0 && time.Now().UnixMilli() > v.Expires && strings.TrimSpace(v.Refresh) == "" {
 		return localOpenCodeCredential{}
 	}
-	return localOpenCodeCredential{access: strings.TrimSpace(v.Access), orgID: strings.TrimSpace(v.Metadata.OrgID), expires: v.Expires}
+	return localOpenCodeCredential{
+		access:  strings.TrimSpace(v.Access),
+		refresh: strings.TrimSpace(v.Refresh),
+		orgID:   strings.TrimSpace(v.Metadata.OrgID),
+		server:  strings.TrimSpace(v.Metadata.Server),
+		expires: v.Expires,
+	}
 }
 
 func (p *Provider) ID() string { return p.id }
@@ -611,6 +709,82 @@ func (p *Provider) applyHeaders(req *http.Request, key, sessionID, orgID string)
 	}
 }
 
+// FreeLaneBaseURL is the inference surface the free tier serves, matching the
+// real OpenCode CLI (captured live: free models use /inference/openai/v1).
+const FreeLaneBaseURL = "https://opencode.ai/inference/openai/v1"
+
+// defaultOpenCodeConsoleServer is the Console host that issues OAuth session
+// tokens and serves the refresh endpoint, matching the OpenCode CLI.
+const defaultOpenCodeConsoleServer = "https://opencode.ai/console"
+
+// opencodeCLIClientID is the OAuth client id the CLI uses for the device/refresh
+// grant (see packages/core/src/plugin/provider/opencode.ts).
+const opencodeCLIClientID = "opencode-cli"
+
+// freeLaneModels are non-suffix models the free tier serves; IsFreeModel covers
+// the rotating "-free"-suffixed ids, these are the exceptions with different
+// names.
+var freeLaneModels = map[string]bool{
+	"big-pickle":  true,
+	"union-alpha": true,
+}
+
+// IsFreeModel reports whether a model id belongs to the free tier. OpenCode's
+// free ids all carry the "-free" suffix (e.g. "mimo-v2.6-flash-free"), plus a
+// few non-suffixed stealth models handled by isFreeLaneModel.
+func IsFreeModel(model string) bool {
+	clean := model
+	if i := strings.Index(clean, "("); i >= 0 {
+		clean = strings.TrimSpace(clean[:i])
+	}
+	if i := strings.LastIndex(clean, "/"); i >= 0 {
+		clean = clean[i+1:]
+	}
+	return strings.HasSuffix(strings.ToLower(clean), "-free")
+}
+
+// isFreeLaneModel reports whether a request should use the free-tier surface and
+// anonymous credential. The real OpenCode CLI serves free models (cost 0) on the
+// same /inference/openai/v1 surface, authenticated as Bearer public when signed
+// out. Free models are the rotating "-free" ids plus a couple of non-suffixed
+// free models.
+func isFreeLaneModel(model string) bool {
+	if IsFreeModel(model) {
+		return true
+	}
+	base := model
+	if i := strings.LastIndex(base, "/"); i >= 0 {
+		base = base[i+1:]
+	}
+	return freeLaneModels[base]
+}
+
+// freeLaneBaseURL resolves the base URL for a free-tier request. The real
+// OpenCode CLI serves free models on the same `/inference/openai/v1` surface as
+// keyed requests (captured live), so an inference base is kept as-is; only a
+// legacy `/zen` base is moved to the inference surface.
+func (p *Provider) freeLaneBaseURL() string {
+	p.mu.RLock()
+	base := p.baseURL
+	p.mu.RUnlock()
+	switch {
+	case strings.Contains(base, "/zen"):
+		return FreeLaneBaseURL
+	case strings.Contains(base, "/inference/"):
+		return base
+	default:
+		return base
+	}
+}
+
+// freeLaneBodyOrMarshal marshals a chat request unchanged. The real OpenCode CLI
+// sends the caller's own body with `Authorization: Bearer public`; it does not
+// inject tools, an <env> marker, or force streaming. We match that, so the body
+// is just the request as-is.
+func freeLaneBodyOrMarshal(req *providers.ChatRequest, freeLane bool, claude bool) ([]byte, error) {
+	return json.Marshal(req)
+}
+
 func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatRequest) (io.ReadCloser, bool, int, error) {
 	// Pick the wire protocol the model actually exposes. subq and the gpt
 	// family are Responses-only, claude models speak Anthropic messages, and
@@ -621,12 +795,17 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 		return p.doResponses(req)
 	}
 
+	freeLane := isFreeLaneModel(req.Model)
 	payload, err := json.Marshal(req)
 	if err != nil {
 		return nil, false, 0, fmt.Errorf("marshal request: %w", err)
 	}
 
-	url := p.baseURL + "/chat/completions"
+	base := p.baseURL
+	if freeLane {
+		base = p.freeLaneBaseURL()
+	}
+	url := base + "/chat/completions"
 	sessionID := newSessionID()
 
 	p.mu.RLock()
@@ -651,6 +830,9 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 			return nil, false, 0, fmt.Errorf("create request: %w", err)
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
+		// Signed out, the CLI sends Bearer public; a keyed credential replaces it.
+		// Either way the identity headers are identical (applyHeaders defaults to
+		// PublicKey when the key is empty).
 		p.applyHeaders(httpReq, key, sessionID, orgID)
 
 		resp, err := p.client.Do(httpReq)
@@ -688,7 +870,22 @@ func (p *Provider) AnthropicMessages(ctx context.Context, body []byte, incomingH
 	if key == "" {
 		key = PublicKey
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/messages", bytes.NewReader(body))
+	// Best-effort free-tier detection from the raw body model; Anthropic bodies
+	// carry the model inline. The CLI sends the caller's own body, so the free
+	// lane only changes the base URL and the auth (Bearer public).
+	freeLane := false
+	var probe map[string]interface{}
+	if json.Unmarshal(body, &probe) == nil {
+		if m, _ := probe["model"].(string); m != "" {
+			freeLane = isFreeLaneModel(m)
+		}
+	}
+	reqBody := body
+	base := p.baseURL
+	if freeLane {
+		base = p.freeLaneBaseURL()
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/messages", bytes.NewReader(reqBody))
 	if err != nil {
 		return nil, false, 0, err
 	}

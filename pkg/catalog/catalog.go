@@ -55,12 +55,12 @@ var Registry = []CatalogEntry{
 	},
 	{
 		ID:          "opencode",
-		Name:        "OpenCode (Hosted)",
+		Name:        "OpenCode Free",
 		Type:        "opencode",
 		Category:    "oauth",
 		BaseURL:     "https://opencode.ai/inference/openai/v1",
 		AuthType:    "apikey",
-		Description: "Hosted OpenCode inference (opencode.ai). Sends the same client headers as the OpenCode CLI (x-opencode-client, x-opencode-project, session affinity). Use an OpenCode Console API key.",
+		Description: "OpenCode Free on opencode.ai. No API key needed: the anonymous free lane presents Bearer public with the OpenCode CLI client identity (x-opencode-client, session affinity). Works keyless on a fresh IP subject to OpenCode's per-IP daily free limit. Paste an OpenCode Console key to use the keyed paid lane instead.",
 	},
 	// ─── Frontier Labs ────────────────────────────────────────────────────────
 	{

@@ -118,9 +118,9 @@ func hasKind(kinds []apiKind, want apiKind) bool {
 func (p *Provider) doResponses(req *providers.ChatRequest) (io.ReadCloser, bool, int, error) {
 	sessionID := newSessionID()
 	harness := p.harnessConfig()
-	// Always request an upstream stream: the OpenCode free-tier gate accepts the
-	// streaming Responses shape, and we can still collapse to a single JSON
-	// completion for non-streaming callers.
+	freeLane := isFreeLaneModel(req.Model)
+	// Always request an upstream stream: the Responses surface streams, and we
+	// can still collapse to a single JSON completion for non-streaming callers.
 	payload, err := buildResponsesRequest(req, sessionID, true, harness)
 	if err != nil {
 		return nil, false, 0, fmt.Errorf("marshal responses request: %w", err)
@@ -131,7 +131,11 @@ func (p *Provider) doResponses(req *providers.ChatRequest) (io.ReadCloser, bool,
 	if key == "" {
 		key = PublicKey
 	}
-	httpReq, err := http.NewRequest(http.MethodPost, p.baseURL+"/responses", bytes.NewReader(body))
+	base := p.baseURL
+	if freeLane {
+		base = p.freeLaneBaseURL()
+	}
+	httpReq, err := http.NewRequest(http.MethodPost, base+"/responses", bytes.NewReader(body))
 	if err != nil {
 		return nil, false, 0, err
 	}
