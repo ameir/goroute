@@ -16,15 +16,15 @@ import (
 // WorkOS tokens with Cline to obtain a Cline API token.
 // Reference: cline/cline ClineAuthProvider + pi-cline.
 const (
-	ClineAPIBase          = "https://api.cline.bot"
-	ClineProviderBase     = ClineAPIBase + "/api/v1"
-	ClineWorkOSBase       = "https://api.workos.com"
-	ClineWorkOSClientID   = "client_01K3A541FN8TA3EPPHTD2325AR"
-	ClineDeviceAuthURL    = ClineWorkOSBase + "/user_management/authorize/device"
-	ClineDeviceTokenURL   = ClineWorkOSBase + "/user_management/authenticate"
-	ClineRegisterURL      = ClineAPIBase + "/api/v1/auth/register"
-	ClineUserAgent        = "goroute-cline-provider"
-	ClineDeviceGrantType  = "urn:ietf:params:oauth:grant-type:device_code"
+	ClineAPIBase         = "https://api.cline.bot"
+	ClineProviderBase    = ClineAPIBase + "/api/v1"
+	ClineWorkOSBase      = "https://api.workos.com"
+	ClineWorkOSClientID  = "client_01K3A541FN8TA3EPPHTD2325AR"
+	ClineDeviceAuthURL   = ClineWorkOSBase + "/user_management/authorize/device"
+	ClineDeviceTokenURL  = ClineWorkOSBase + "/user_management/authenticate"
+	ClineRegisterURL     = ClineAPIBase + "/api/v1/auth/register"
+	ClineUserAgent       = "goroute-cline-provider"
+	ClineDeviceGrantType = "urn:ietf:params:oauth:grant-type:device_code"
 )
 
 // ClineDeviceCode is the WorkOS device-authorization response.
