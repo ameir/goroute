@@ -2,6 +2,7 @@ package openai
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -68,6 +69,23 @@ func TestCommandCodeAlphaFallback(t *testing.T) {
 	}
 	if !strings.Contains(got, "data: [DONE]") {
 		t.Errorf("missing [DONE]: %s", got)
+	}
+}
+
+// TestCommandCodeAlphaEnvelopeNoTools verifies a tool-less request serializes
+// params.tools as [] (not null), which the gateway rejects.
+func TestCommandCodeAlphaEnvelopeNoTools(t *testing.T) {
+	envelope := ccBuildCLIBody("m", &chatLike{})
+	params, _ := envelope["params"].(map[string]interface{})
+	if params["tools"] == nil {
+		t.Fatalf("params.tools is nil, want []")
+	}
+	if _, ok := params["tools"].([]interface{}); !ok {
+		t.Fatalf("params.tools = %T, want []interface{}", params["tools"])
+	}
+	b, _ := json.Marshal(params["tools"])
+	if string(b) != "[]" {
+		t.Errorf("params.tools marshals to %s, want []", b)
 	}
 }
 

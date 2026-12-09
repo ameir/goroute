@@ -126,7 +126,7 @@ func ccArgsString(v interface{}) string {
 // envelope. Returns the envelope and the system text (for session hashing).
 func ccBuildCLIBody(model string, req *chatLike) map[string]interface{} {
 	systemParts := []string{}
-	var msgs []interface{}
+	var msgs = make([]interface{}, 0, len(req.Messages))
 
 	// First pass: paired tool-call ids and their names/args.
 	callNames := map[string]string{}
@@ -217,7 +217,7 @@ func ccBuildCLIBody(model string, req *chatLike) map[string]interface{} {
 		}
 	}
 
-	var tools []interface{}
+	var tools = make([]interface{}, 0, len(req.Tools))
 	for _, t := range req.Tools {
 		tm, _ := t.(map[string]interface{})
 		fn, _ := tm["function"].(map[string]interface{})
