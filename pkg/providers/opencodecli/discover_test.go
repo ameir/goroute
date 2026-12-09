@@ -400,3 +400,91 @@ func TestChatCompletionExplicitServer(t *testing.T) {
 		t.Fatalf("unexpected body: %s", data)
 	}
 }
+
+// TestExtractErrorShapes pins error extraction for the shapes the local
+// service actually returns: assistant free-limit errors (with status) and
+// idle/failed no-route errors (without status).
+func TestExtractErrorShapes(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		code int
+		msg  string
+	}{
+		{
+			"assistant free-limit with status",
+			`{"data":[{"id":"m1","type":"assistant","content":[],"finish":"error","error":{"type":"provider.free-limit","message":"Free usage limit reached. Connect a provider or subscribe","status":429}}]}`,
+			429, "Free usage limit reached",
+		},
+		{
+			"idle failed free-limit without status",
+			`{"data":[{"id":"m2","type":"idle","outcome":"failed","error":{"type":"provider.free-limit","message":"Free usage limit reached."}}]}`,
+			429, "Free usage limit reached",
+		},
+		{
+			"idle failed no-route",
+			`{"data":[{"id":"m3","type":"idle","outcome":"failed","error":{"type":"provider.no-route","message":"Model unavailable: opencode-cli/opencode/hy4-flash-free"}}]}`,
+			404, "Model unavailable",
+		},
+		{
+			"no error",
+			`{"data":[{"id":"m4","type":"assistant","content":[{"type":"text","text":"ok"}]}]}`,
+			0, "",
+		},
+	}
+	for _, tc := range cases {
+		code, msg := extractError(json.RawMessage(tc.raw))
+		if code != tc.code {
+			t.Errorf("%s: code=%d want %d (msg=%q)", tc.name, code, tc.code, msg)
+			continue
+		}
+		if tc.msg != "" && !strings.Contains(msg, tc.msg) {
+			t.Errorf("%s: msg=%q want containing %q", tc.name, msg, tc.msg)
+		}
+	}
+}
+
+// TestChatCompletionPrefixedModelStripsSelfPrefix: the router passes the
+// full client spec ("opencode-cli/opencode/<id>") through for this provider
+// type; the session model selection must strip the self prefix so the
+// service receives providerID "opencode" and the bare model id.
+func TestChatCompletionPrefixedModelStripsSelfPrefix(t *testing.T) {
+	var modelBody map[string]interface{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/session", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": "sess-1"})
+	})
+	mux.HandleFunc("/api/session/sess-1/model", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&modelBody)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("/api/session/sess-1/prompt", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	mux.HandleFunc("/api/experimental/session/sess-1/wait", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	})
+	mux.HandleFunc("/api/session/sess-1/message", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]any{{
+				"type":    "assistant",
+				"time":    map[string]any{"created": 1.0},
+				"content": []map[string]any{{"type": "text", "text": "ok"}},
+			}},
+		})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	p := New("opencode-cli", srv.URL, "", nil)
+	body, _, status, err := p.ChatCompletion(context.Background(), &providers.ChatRequest{
+		Model:    "opencode-cli/opencode/hy4-flash-free",
+		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("ChatCompletion: %v (status %d)", err, status)
+	}
+	body.Close()
+	m, _ := modelBody["model"].(map[string]interface{})
+	if m["providerID"] != "opencode" || m["id"] != "hy4-flash-free" {
+		t.Fatalf("model selection=%v, want providerID=opencode id=hy4-flash-free", m)
+	}
+}

@@ -262,8 +262,23 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 		return nil, false, http.StatusBadGateway, fmt.Errorf("opencode: session id missing")
 	}
 
-	// 2. Select the model (providerID/id split on first slash).
-	providerID, modelID := splitModel(req.Model)
+	// 2. Select the model (providerID/id split on first slash). The router
+	// passes the full client model spec through for this provider type, so
+	// strip our own routing prefix first: "opencode-cli/opencode/<id>"
+	// must select provider "opencode" with id "<id>", not provider
+	// "opencode-cli" with id "opencode/<id>" (which the service accepts
+	// with 204 but then fails every prompt with provider.no-route).
+	modelSpec := req.Model
+	for _, pre := range []string{p.id + "/", "opencode-cli/"} {
+		if pre == "/" {
+			continue
+		}
+		if strings.HasPrefix(modelSpec, pre) {
+			modelSpec = strings.TrimPrefix(modelSpec, pre)
+			break
+		}
+	}
+	providerID, modelID := splitModel(modelSpec)
 	if providerID != "" && modelID != "" {
 		_, _ = p.do(ctx, http.MethodPost, "/api/session/"+sessionID+"/model",
 			map[string]interface{}{"model": map[string]interface{}{"providerID": providerID, "id": modelID}}, nil)
@@ -424,18 +439,30 @@ func extractError(raw json.RawMessage) (int, string) {
 		if !ok {
 			continue
 		}
-		// Check multiple message types that might contain errors
+		// Check multiple message types that might contain errors. "idle"
+		// carries session-level failures (e.g. provider.no-route when the
+		// selected model is unavailable) with no assistant message at all.
 		msgType, _ := em["type"].(string)
-		if msgType != "assistant" && msgType != "system" && msgType != "error" {
+		if msgType != "assistant" && msgType != "system" && msgType != "error" && msgType != "idle" {
 			continue
 		}
 		// Try standard error field
 		if errObj, ok := em["error"].(map[string]interface{}); ok {
 			st := 502
+			msg, _ := errObj["message"].(string)
 			if f, ok := errObj["status"].(float64); ok && int(f) >= 400 {
 				st = int(f)
+			} else {
+				// No explicit status: map well-known error types.
+				etype, _ := errObj["type"].(string)
+				lower := strings.ToLower(etype + " " + msg)
+				switch {
+				case strings.Contains(lower, "free-limit") || strings.Contains(lower, "free usage limit") || strings.Contains(lower, "freeusagelimit"):
+					st = 429
+				case strings.Contains(lower, "no-route") || strings.Contains(lower, "model unavailable"):
+					st = 404
+				}
 			}
-			msg, _ := errObj["message"].(string)
 			if msg == "" {
 				msg = "assistant turn failed"
 			}

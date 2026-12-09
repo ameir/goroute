@@ -621,6 +621,13 @@ func ccTranslateStream(r io.ReadCloser, model string, next func(contentSoFar str
 						keys = append(keys, k)
 					}
 					log.Printf("[cc-alpha] model=%s type=%q finishReason=%v keys=%v", model, typ, ev["finishReason"], keys)
+					if typ == "finish" || typ == "finish-step" || typ == "provider-metadata" {
+						raw, _ := json.Marshal(ev)
+						if len(raw) > 1500 {
+							raw = raw[:1500]
+						}
+						log.Printf("[cc-alpha] payload %s", string(raw))
+					}
 				}
 			}
 			if !sentRole {
