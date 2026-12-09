@@ -4105,6 +4105,12 @@ func (s *Server) handleTestConnection(w http.ResponseWriter, r *http.Request) {
 		key = req.RefreshToken
 	}
 
+	// Command Code uses the generic openai type but needs its own probe (Go-plan
+	// accounts 403 on the documented chat endpoint). Dispatch on the provider id.
+	if req.Provider == "commandcode" || req.Provider == "command-code" || req.Provider == "cmd" {
+		pType = "commandcode"
+	}
+
 	switch pType {
 	case "antigravity":
 		if req.RefreshToken == "" {
@@ -4129,6 +4135,24 @@ func (s *Server) handleTestConnection(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			models = []string{"claude-3-7-sonnet-20250219", "claude-3-5-sonnet-20241022", "claude-3-5-haiku-20241022"}
+		}
+	case "commandcode":
+		// Command Code needs its own probe: Go-plan accounts get 403 on the
+		// documented chat endpoint, so a valid key would fail the generic test.
+		// CommandCodeValidate falls back to the /alpha/generate CLI endpoint.
+		if key == "" {
+			testErr = fmt.Errorf("API key is required for Command Code")
+			break
+		}
+		baseURL := req.BaseURL
+		if baseURL == "" {
+			baseURL = "https://api.commandcode.ai"
+		}
+		testErr = oauth.CommandCodeValidate(ctx, baseURL, key, req.Headers)
+		if testErr == nil {
+			if discovered, _ := openai.FetchModelsDirect(ctx, strings.TrimRight(baseURL, "/")+"/provider/v1", key, req.Headers); len(discovered) > 0 {
+				models = discovered
+			}
 		}
 	default:
 		baseURL := req.BaseURL
