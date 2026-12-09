@@ -170,6 +170,14 @@ func (s *Server) setupRoutes() {
 	// existing local installs keep working without configuration.
 	s.mux.Use(s.authMiddleware)
 
+	// Inference calls made from the dashboard's own browser (e.g. the
+	// Interactive Prompt Studio) carry the session as an ambient cookie. The
+	// /v1 lane bypasses the CSRF-protected dashboard middleware, so surface that
+	// cookie as X-Session-Token here; the inference key-gate then accepts a
+	// valid session as an alternative to a virtual API key. A caller that already
+	// presented an explicit token (Authorization / X-Session-Token) is untouched.
+	s.mux.Use(bounceDashboardSession)
+
 	// Enable CORS for web apps & IDE extensions
 	s.mux.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1890,15 +1898,22 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if km := s.keyManager(); km != nil && km.RequiresKey() {
 		ok, vk, errMsg := km.ValidateRequest(r, chatReq.Model)
 		if !ok {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusUnauthorized)
-			json.NewEncoder(w).Encode(map[string]interface{}{
-				"error": map[string]interface{}{
-					"message": errMsg,
-					"type":    "invalid_request_error",
-				},
-			})
-			return
+			// A logged-in dashboard session is accepted in place of a virtual
+			// key, so first-party browser calls (Interactive Prompt Studio) work
+			// from any host without handing the browser an API key. The session
+			// must arrive as an explicit header (bounceDashboardSession promotes
+			// the cookie), never as ambient cookie authority on this lane.
+			if sessErr := validateStudioSession(r); sessErr != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				json.NewEncoder(w).Encode(map[string]interface{}{
+					"error": map[string]interface{}{
+						"message": errMsg,
+						"type":    "invalid_request_error",
+					},
+				})
+				return
+			}
 		}
 		activeKey = vk
 	}
@@ -4244,6 +4259,12 @@ func (s *Server) handlePlaygroundChat(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 	resp, _, code, err := prov.ChatCompletion(ctx, chatReq)
+	writePlaygroundResult(w, resp, code, err, start)
+}
+
+// writePlaygroundResult reads a provider response and writes the Studio JSON
+// envelope. Shared by the provider-scoped and prompt-based Studio endpoints.
+func writePlaygroundResult(w http.ResponseWriter, resp io.ReadCloser, code int, err error, start time.Time) {
 	duration := time.Since(start).Milliseconds()
 	if err != nil || code >= 400 {
 		errMsg := "error"
@@ -4286,6 +4307,40 @@ func (s *Server) handlePlaygroundChat(w http.ResponseWriter, r *http.Request) {
 		"duration_ms": duration,
 		"tokens":      parsed.Usage.TotalTokens,
 	})
+}
+
+// bounceDashboardSession surfaces the dashboard session cookie as an
+// X-Session-Token header on the inference lane. That lane bypasses the
+// CSRF-protected dashboard middleware (a cookie on a raw /v1 POST would be
+// ambient authority a cross-site form could ride on), so inference accepts the
+// session only when it travels as an explicit header — which this promotes it
+// to. A request that already carries an explicit Authorization bearer or
+// X-Session-Token is left alone so it cannot be shadowed by an ambient cookie.
+func bounceDashboardSession(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isInferencePath(r.URL.Path) && r.Header.Get("X-Session-Token") == "" {
+			if auth := r.Header.Get("Authorization"); auth == "" || !strings.HasPrefix(strings.TrimSpace(strings.TrimPrefix(auth, "Bearer ")), "sk-goroute-") {
+				if c, err := r.Cookie(SessionCookieName); err == nil && c.Value != "" {
+					r.Header.Set("X-Session-Token", c.Value)
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isInferencePath(path string) bool {
+	p := strings.ToLower(path)
+	for _, prefix := range []string{"/v1/", "/v1beta/", "/chat/", "/api/v1/", "/api/v1beta/"} {
+		if strings.HasPrefix(p, prefix) {
+			return true
+		}
+	}
+	switch p {
+	case "/v1", "/chat/completions", "/messages":
+		return true
+	}
+	return false
 }
 
 func (s *Server) handleExposeClaude(w http.ResponseWriter, r *http.Request) {

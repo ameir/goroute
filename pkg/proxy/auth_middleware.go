@@ -166,6 +166,21 @@ func isMutatingMethod(method string) bool {
 	return true
 }
 
+// validateStudioSession reports whether the inference request carries a valid
+// dashboard session as an explicit X-Session-Token header. It is used to accept
+// a logged-in dashboard browser on the virtual-key-guarded inference lane (see
+// bounceDashboardSession). Only an explicit header is honored — never the
+// ambient cookie directly — so the /v1 lane keeps the same anti-CSRF posture as
+// the rest of the dashboard.
+func validateStudioSession(r *http.Request) error {
+	token := strings.TrimSpace(r.Header.Get("X-Session-Token"))
+	if token == "" {
+		return auth.ErrSessionNotFound
+	}
+	_, err := auth.GetStore().ValidateSession(token)
+	return err
+}
+
 func writeAuthError(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
