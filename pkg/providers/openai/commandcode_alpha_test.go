@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ziuus/goroute/pkg/providers"
@@ -308,5 +309,163 @@ func TestCommandCodeAlphaSingleDoneAfterFinish(t *testing.T) {
 	}
 	if n := strings.Count(got, `"finish_reason":"stop"`); n != 1 {
 		t.Fatalf("stop finish count=%d, want 1: %s", n, got)
+	}
+}
+
+// TestCCShouldContinueNarration pins the narration-stop heuristic: short
+// action announcements with no tool calls continue; completed answers and
+// long reports do not.
+func TestCCShouldContinueNarration(t *testing.T) {
+	cases := []struct {
+		text string
+		want bool
+	}{
+		{"Verifying Salam's two should-fixes and the OPS-06 range nit myself now.", true},
+		{"Spot-checking the remaining cited lines the verdict didn't cover.", true},
+		{"Now systematically verifying every citation the verdict claimed, starting with the ones it may have skimmed.", true},
+		{"Resuming — verifying the two should-fixes against the code.", true},
+		{"Both should-fixes verified true. Spot-checking the remaining cited lines the verdict didn't cover.", true},
+		{"Initial pass complete — now verifying synchronization claims against callers.", true},
+		{"I'll verify those lines now.", true},
+		{"Let me check the remaining citations:", true},
+		{"models.dart:2915 is indeed the `DiscussionPrompt` comment. Now confirming the doc sides — what MODERATION_SYSTEM.md/VIRAL…/OPERATIONAL_REVIEW actually say.", true},
+		{"Should-fix #1 citations check out (`moderation_service.go:84`). Done.", false},
+		{"My pending verification just got cut off by the verdict landing. Verifying Salam's two should-fixes and the OPS-06 range nit myself now.", true},
+		{"Done — verified true.", false},
+		{"Verification complete.", false},
+		{"Each composite exhibits a divisor strictly between 1 and itself, so is not prime.", false},
+		{"The primes never terminate.", false},
+		{"Final answer: Day 14.", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := ccShouldContinueNarration(tc.text, 0); got != tc.want {
+			t.Errorf("ccShouldContinueNarration(%q)=%v want %v", tc.text, got, tc.want)
+		}
+	}
+	// Tool calls already made: never continue.
+	if ccShouldContinueNarration("Verifying the lines now.", 1) {
+		t.Error("toolCalls>0 must not continue")
+	}
+	// Long reports: never continue, even with a gerund ending.
+	long := strings.Repeat("This section explains the behavior in detail. ", 120) + "Now verifying the final claim."
+	if ccShouldContinueNarration(long, 0) {
+		t.Error("long report must not continue")
+	}
+}
+
+// alphaSeqServer plays back per-call alpha SSE bodies and counts calls.
+func alphaSeqServer(t *testing.T, bodies []string, calls *int) *httptest.Server {
+	t.Helper()
+	var mu sync.Mutex
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/provider/v1/chat/completions" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		mu.Lock()
+		n := *calls
+		*calls++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n < len(bodies) {
+			io.WriteString(w, bodies[n])
+		}
+	}))
+}
+
+func alphaToolsChat(t *testing.T, server *httptest.Server) string {
+	t.Helper()
+	prov := NewProvider("commandcode", server.URL+"/provider/v1", "cc_key", nil)
+	req := &providers.ChatRequest{
+		Model:    "meta/muse-ember-1.1:free",
+		Stream:   true,
+		Messages: []providers.ChatMessage{{Role: "user", Content: "verify the lines"}},
+		Tools: []interface{}{map[string]interface{}{
+			"type":     "function",
+			"function": map[string]interface{}{"name": "read", "parameters": map[string]interface{}{"type": "object"}},
+		}},
+	}
+	body, _, _, err := prov.ChatCompletion(context.Background(), req)
+	if err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	defer body.Close()
+	out, _ := io.ReadAll(body)
+	return string(out)
+}
+
+// TestCommandCodeAlphaNarrationContinuation: a tools-enabled turn that stops
+// after announcing an action (no tool calls) is continued in the same
+// stream; the intermediate finish is suppressed (single finish + [DONE]).
+func TestCommandCodeAlphaNarrationContinuation(t *testing.T) {
+	calls := 0
+	server := alphaSeqServer(t, []string{
+		"data: {\"type\":\"text-delta\",\"text\":\"Verifying the cited lines now.\"}\n\n" +
+			"data: {\"type\":\"finish\",\"finishReason\":\"stop\"}\n\n",
+		"data: {\"type\":\"tool-call\",\"toolCallId\":\"call_1\",\"toolName\":\"read\",\"input\":{\"path\":\"x.go\"}}\n\n" +
+			"data: {\"type\":\"finish\",\"finishReason\":\"tool-calls\"}\n\n",
+	}, &calls)
+	defer server.Close()
+
+	got := alphaToolsChat(t, server)
+	if calls != 2 {
+		t.Fatalf("alpha calls=%d, want 2 (initial + 1 continuation)", calls)
+	}
+	if !strings.Contains(got, "Verifying the cited lines now.") {
+		t.Fatalf("narration missing: %s", got)
+	}
+	if !strings.Contains(got, `"tool_calls"`) {
+		t.Fatalf("continued tool call missing: %s", got)
+	}
+	if strings.Contains(got, `"finish_reason":"stop"`) {
+		t.Fatalf("intermediate stop leaked: %s", got)
+	}
+	if n := strings.Count(got, "data: [DONE]"); n != 1 {
+		t.Fatalf("[DONE] count=%d, want 1: %s", n, got)
+	}
+	if n := strings.Count(got, `"finish_reason":"tool_calls"`); n != 1 {
+		t.Fatalf("tool_calls finish count=%d, want 1: %s", n, got)
+	}
+}
+
+// TestCommandCodeAlphaNoContinueOnFinalAnswer: a completed answer (no
+// action-announcing ending) is not continued.
+func TestCommandCodeAlphaNoContinueOnFinalAnswer(t *testing.T) {
+	calls := 0
+	server := alphaSeqServer(t, []string{
+		"data: {\"type\":\"text-delta\",\"text\":\"Both should-fixes verified true. The verdict stands as written.\"}\n\n" +
+			"data: {\"type\":\"finish\",\"finishReason\":\"stop\"}\n\n",
+	}, &calls)
+	defer server.Close()
+
+	got := alphaToolsChat(t, server)
+	if calls != 1 {
+		t.Fatalf("alpha calls=%d, want 1 (no continuation for final answer)", calls)
+	}
+	if n := strings.Count(got, "data: [DONE]"); n != 1 {
+		t.Fatalf("[DONE] count=%d, want 1: %s", n, got)
+	}
+}
+
+// TestCommandCodeAlphaContinuationBounded: a model that keeps narrating
+// without tool calls is continued at most ccMaxContinuations times, then
+// the stream finishes normally with a single [DONE].
+func TestCommandCodeAlphaContinuationBounded(t *testing.T) {
+	calls := 0
+	narrate := "data: {\"type\":\"text-delta\",\"text\":\"Verifying the next lines now.\"}\n\n" +
+		"data: {\"type\":\"finish\",\"finishReason\":\"stop\"}\n\n"
+	server := alphaSeqServer(t, []string{narrate, narrate, narrate, narrate}, &calls)
+	defer server.Close()
+
+	got := alphaToolsChat(t, server)
+	if calls != 1+ccMaxContinuations {
+		t.Fatalf("alpha calls=%d, want %d (initial + bounded continuations)", calls, 1+ccMaxContinuations)
+	}
+	if n := strings.Count(got, "data: [DONE]"); n != 1 {
+		t.Fatalf("[DONE] count=%d, want 1: %s", n, got)
+	}
+	if n := strings.Count(got, `"finish_reason":"stop"`); n != 1 {
+		t.Fatalf("final stop count=%d, want 1: %s", n, got)
 	}
 }

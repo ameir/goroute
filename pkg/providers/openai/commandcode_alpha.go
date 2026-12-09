@@ -20,6 +20,8 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -28,6 +30,11 @@ import (
 
 // commandCodeVersion is the CLI version stamped on /alpha/generate requests.
 const commandCodeVersion = "1.88.0"
+
+// ccAlphaDebug enables per-event alpha stream logging (non-delta events:
+// start/tool-call/finish/error/unknown types with raw finishReason). Off by
+// default; set GOROUTE_CC_ALPHA_DEBUG=1 when diagnosing stream translation.
+var ccAlphaDebug = os.Getenv("GOROUTE_CC_ALPHA_DEBUG") != ""
 
 // commandCodeMaxOutputTokens is the CLI gateway's max_tokens ceiling.
 const commandCodeMaxOutputTokens = 200_000
@@ -412,6 +419,23 @@ func ccUsage(usage map[string]interface{}) map[string]interface{} {
 	}
 }
 
+// ccDoAlpha posts one /alpha/generate request with the CLI envelope.
+func (p *Provider) ccDoAlpha(ctx context.Context, envelope map[string]interface{}, apiKey, sessionID, baseURL string) (*http.Response, error) {
+	body, err := json.Marshal(envelope)
+	if err != nil {
+		return nil, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, ccRoot(baseURL)+"/alpha/generate", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range ccCLIHeaders(apiKey, sessionID) {
+		httpReq.Header.Set(k, v)
+	}
+	httpReq.Header.Set("Accept", "text/event-stream")
+	return p.client.Do(httpReq)
+}
+
 // commandCodeAlpha issues the request to /alpha/generate and returns a
 // translated stream (OpenAI chat chunks) or aggregated JSON.
 func (p *Provider) commandCodeAlpha(ctx context.Context, req *providers.ChatRequest, apiKey, baseURL string) (io.ReadCloser, bool, int, error) {
@@ -430,22 +454,7 @@ func (p *Provider) commandCodeAlpha(ctx context.Context, req *providers.ChatRequ
 	sessionID := ccSessionID(apiKey, system, msgs)
 	envelope["threadId"] = sessionID
 
-	body, err := json.Marshal(envelope)
-	if err != nil {
-		return nil, false, 0, err
-	}
-
-	url := ccRoot(baseURL) + "/alpha/generate"
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return nil, false, 0, err
-	}
-	for k, v := range ccCLIHeaders(apiKey, sessionID) {
-		httpReq.Header.Set(k, v)
-	}
-	httpReq.Header.Set("Accept", "text/event-stream")
-
-	resp, err := p.client.Do(httpReq)
+	resp, err := p.ccDoAlpha(ctx, envelope, apiKey, sessionID, baseURL)
 	if err != nil {
 		return nil, false, http.StatusBadGateway, err
 	}
@@ -454,7 +463,47 @@ func (p *Provider) commandCodeAlpha(ctx context.Context, req *providers.ChatRequ
 	}
 
 	if req.Stream {
-		return ccTranslateStream(resp.Body, req.Model), true, http.StatusOK, nil
+		// Narration-stop continuation: Muse models sometimes end a
+		// tools-enabled turn with an action announcement ("Verifying X
+		// now.") and finish=stop without emitting any tool call, leaving
+		// the client idle mid-task. When that happens, seamlessly continue
+		// generation in the same stream (see ccTranslateStream).
+		var next func(contentSoFar string) (io.ReadCloser, error)
+		if len(req.Tools) > 0 {
+			next = func(contentSoFar string) (io.ReadCloser, error) {
+				log.Printf("[cc-alpha] narration-stop continuation for %s (%d chars, no tool calls)", req.Model, len(contentSoFar))
+				contReq := *req
+				msgs := append(append([]providers.ChatMessage{}, req.Messages...),
+					providers.ChatMessage{Role: "assistant", Content: contentSoFar},
+					providers.ChatMessage{Role: "user", Content: "Continue the task you just announced. Execute it now using tool calls; do not merely narrate. If the announced work is already complete, give a brief final summary and stop."})
+				contReq.Messages = msgs
+				view2 := ccBuildChatLike(ChatRequestView{
+					Messages:            chatMessagesAsMaps(msgs),
+					Tools:               contReq.Tools,
+					MaxTokens:           contReq.MaxTokens,
+					MaxCompletionTokens: contReq.MaxCompletionTokens,
+					ReasoningEffort:     contReq.ReasoningEffort,
+					Thinking:            contReq.Thinking,
+				})
+				env2 := ccBuildCLIBody(contReq.Model, view2)
+				params2, _ := env2["params"].(map[string]interface{})
+				system2, _ := params2["system"].(string)
+				msgs2, _ := params2["messages"].([]interface{})
+				sid2 := ccSessionID(apiKey, system2, msgs2)
+				env2["threadId"] = sid2
+				resp2, err := p.ccDoAlpha(ctx, env2, apiKey, sid2, baseURL)
+				if err != nil {
+					return nil, err
+				}
+				if resp2.StatusCode < 200 || resp2.StatusCode >= 300 {
+					io.Copy(io.Discard, io.LimitReader(resp2.Body, 512))
+					resp2.Body.Close()
+					return nil, fmt.Errorf("alpha continuation status %d", resp2.StatusCode)
+				}
+				return resp2.Body, nil
+			}
+		}
+		return ccTranslateStream(resp.Body, req.Model, next), true, http.StatusOK, nil
 	}
 	defer resp.Body.Close()
 	out, err := ccAggregateJSON(resp.Body, req.Model)
@@ -482,21 +531,80 @@ func chatMessagesAsMaps(msgs []providers.ChatMessage) []map[string]interface{} {
 	return out
 }
 
-// ccTranslateStream rewrites alpha SSE events into OpenAI chat chunks.
-func ccTranslateStream(r io.ReadCloser, model string) io.ReadCloser {
+// ccMaxContinuations bounds narration-stop continuations per response.
+const ccMaxContinuations = 2
+
+var ccNarrationRE = regexp.MustCompile(`(?i)\b(verifying|checking|spot-checking|inspecting|reading|running|searching|extracting|confirming|validating|reviewing|resuming|continuing|proceeding)\b|\b(i'll|i will|let me)\b|\bnow\s*:?\s*$|:\s*$`)
+
+// ccShouldContinueNarration reports whether a finished alpha response looks
+// like action narration that stopped without tool calls ("Verifying X now.",
+// "Spot-checking the remaining lines...") rather than a completed answer.
+// Only short responses qualify: long reports that happen to end with a
+// gerund are treated as complete.
+func ccShouldContinueNarration(text string, toolCalls int) bool {
+	if toolCalls > 0 {
+		return false
+	}
+	text = strings.TrimSpace(text)
+	if text == "" || len(text) > 3000 {
+		return false
+	}
+	last := ccLastSentence(text)
+	last = strings.TrimRight(last, " \t.!?…")
+	return ccNarrationRE.MatchString(strings.TrimSpace(last))
+}
+
+// ccLastSentence returns the final sentence of s. A terminator only counts
+// as a sentence boundary when followed by whitespace or end-of-text, so
+// periods inside file names (MODERATION_SYSTEM.md, models.dart:2915) do not
+// truncate the sentence.
+func ccLastSentence(s string) string {
+	r := []rune(s)
+	last := 0
+	for i, ch := range r {
+		boundary := false
+		if ch == '\n' {
+			boundary = true
+		} else if ch == '.' || ch == '!' || ch == '?' {
+			if i+1 >= len(r) || r[i+1] == ' ' || r[i+1] == '\t' || r[i+1] == '\n' {
+				boundary = true
+			}
+		}
+		// Only advance when a non-terminator remainder exists, so a final
+		// terminator does not yield an empty last sentence.
+		if boundary && strings.TrimRight(string(r[i+1:]), " \t\r\n.!?…") != "" {
+			last = i + 1
+		}
+	}
+	return strings.TrimSpace(string(r[last:]))
+}
+
+// ccTranslateStream rewrites alpha SSE events into OpenAI chat chunks. When
+// next is non-nil, a tools-enabled response that stops after an action
+// announcement with zero tool calls is continued (up to ccMaxContinuations
+// times) by streaming a follow-up alpha response into the same client
+// stream; the intermediate finish is suppressed.
+func ccTranslateStream(r io.ReadCloser, model string, next func(contentSoFar string) (io.ReadCloser, error)) io.ReadCloser {
 	pr, pw := io.Pipe()
 	go func() {
-		defer r.Close()
 		defer pw.Close()
 		id := "chatcmpl-" + ccRandomUUID()
 		sentRole := false
 		sentContent := false
-		done := false // finish/error emitted: ignore everything after (OmniRoute closes on finish)
+		done := false // final finish/error emitted
+		segDone := false
+		segment := 0
 		var state ccAggState
 		toolIndex := 0
+		effText := func() string {
+			if state.content.Len() > 0 {
+				return state.content.String()
+			}
+			return state.reasoning.String()
+		}
 
 		emit := func(ev map[string]interface{}) {
-			if ev == nil || done {
+			if ev == nil || segDone {
 				return
 			}
 			// Capture usage before the switch so a usage payload riding on
@@ -504,6 +612,15 @@ func ccTranslateStream(r io.ReadCloser, model string) io.ReadCloser {
 			if u := ev["usage"]; u != nil {
 				if um, ok := u.(map[string]interface{}); ok {
 					state.usage = um
+				}
+			}
+			if ccAlphaDebug {
+				if typ, _ := ev["type"].(string); typ != "text-delta" && typ != "reasoning-delta" {
+					keys := make([]string, 0, len(ev))
+					for k := range ev {
+						keys = append(keys, k)
+					}
+					log.Printf("[cc-alpha] model=%s type=%q finishReason=%v keys=%v", model, typ, ev["finishReason"], keys)
 				}
 			}
 			if !sentRole {
@@ -543,19 +660,7 @@ func ccTranslateStream(r io.ReadCloser, model string) io.ReadCloser {
 				toolIndex++
 			case "finish":
 				state.finishReason = ccMapFinish(ev["finishReason"])
-				if !sentContent && state.reasoning.Len() > 0 && toolIndex == 0 {
-					pw.Write(ccChunk(id, model, map[string]interface{}{"content": state.reasoning.String()}, nil))
-				}
-				pw.Write(ccChunk(id, model, map[string]interface{}{}, state.finishReason))
-				if u := ccUsage(state.usage); u != nil {
-					b, _ := json.Marshal(map[string]interface{}{
-						"id": id, "object": "chat.completion.chunk", "model": model, "usage": u,
-						"choices": []interface{}{},
-					})
-					pw.Write([]byte("data: " + string(b) + "\n\n"))
-				}
-				pw.Write([]byte("data: [DONE]\n\n"))
-				done = true
+				segDone = true
 			case "error":
 				msg := "Command Code stream error"
 				if em, ok := ev["error"].(map[string]interface{}); ok {
@@ -564,23 +669,45 @@ func ccTranslateStream(r io.ReadCloser, model string) io.ReadCloser {
 					}
 				}
 				log.Printf("[openai] commandcode alpha stream error for %s: %s", model, msg)
-				// Surface as a final chunk with an error finish, then close.
 				pw.Write(ccChunk(id, model, map[string]interface{}{}, "error"))
 				pw.Write([]byte("data: [DONE]\n\n"))
 				done = true
+				segDone = true
 			}
 		}
 
-		reader := bufio.NewReaderSize(r, 64*1024)
+		cur := r
 		for {
-			line, err := reader.ReadString('\n')
-			if len(line) > 0 {
-				emit(ccParseLine(line))
+			segDone = false
+			state.usage = nil
+			reader := bufio.NewReaderSize(cur, 64*1024)
+			for {
+				line, err := reader.ReadString('\n')
+				if len(line) > 0 {
+					emit(ccParseLine(line))
+				}
+				if segDone || err != nil {
+					break
+				}
 			}
-			if done || err != nil {
+			cur.Close()
+			if done {
 				break
 			}
+			if segDone && next != nil && segment < ccMaxContinuations &&
+				state.finishReason == "stop" && toolIndex == 0 && ccShouldContinueNarration(effText(), toolIndex) {
+				nr, err := next(effText())
+				if err == nil {
+					cur = nr
+					segment++
+					state.finishReason = ""
+					continue
+				}
+				log.Printf("[cc-alpha] continuation for %s failed: %v", model, err)
+			}
+			break
 		}
+
 		if !done {
 			if !sentRole {
 				pw.Write(ccChunk(id, model, map[string]interface{}{"role": "assistant"}, nil))
@@ -602,6 +729,13 @@ func ccTranslateStream(r io.ReadCloser, model string) io.ReadCloser {
 				}
 			}
 			pw.Write(ccChunk(id, model, map[string]interface{}{}, finish))
+			if u := ccUsage(state.usage); u != nil {
+				b, _ := json.Marshal(map[string]interface{}{
+					"id": id, "object": "chat.completion.chunk", "model": model, "usage": u,
+					"choices": []interface{}{},
+				})
+				pw.Write([]byte("data: " + string(b) + "\n\n"))
+			}
 			pw.Write([]byte("data: [DONE]\n\n"))
 		}
 	}()
