@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -30,6 +31,10 @@ const commandCodeVersion = "1.88.0"
 
 // commandCodeMaxOutputTokens is the CLI gateway's max_tokens ceiling.
 const commandCodeMaxOutputTokens = 200_000
+
+// Muse budget floor lives in providers.MuseMinOutputTokens (applied
+// globally in the translator sanitizer) and is re-applied here so direct
+// provider calls that bypass the sanitizer are covered too.
 
 func ccRandomUUID() string {
 	b := make([]byte, 16)
@@ -251,7 +256,19 @@ func ccBuildCLIBody(model string, req *chatLike) map[string]interface{} {
 		if mt > commandCodeMaxOutputTokens {
 			mt = commandCodeMaxOutputTokens
 		}
+		if providers.IsMuseModel(model) && mt < providers.MuseMinOutputTokens {
+			mt = providers.MuseMinOutputTokens
+		}
 		params["max_tokens"] = mt
+	}
+	// Reasoning controls pass through to the alpha params (OmniRoute parity:
+	// COMMAND_CODE_PASSTHROUGH_FIELDS). Without this the gateway default
+	// effort applies and hidden reasoning can burn an outsized budget.
+	if req.ReasoningEffort != "" {
+		params["reasoning_effort"] = req.ReasoningEffort
+	}
+	if req.Thinking != nil {
+		params["thinking"] = req.Thinking
 	}
 
 	return map[string]interface{}{
@@ -291,13 +308,21 @@ func asArr(v interface{}) []interface{} {
 // chatLike is the subset of ChatRequest the CLI body builder needs, so this
 // converter stays decoupled from the providers package types.
 type chatLike struct {
-	Messages  []map[string]interface{}
-	Tools     []interface{}
-	MaxTokens *int
+	Messages        []map[string]interface{}
+	Tools           []interface{}
+	MaxTokens       *int
+	ReasoningEffort string
+	Thinking        interface{}
 }
 
 func ccBuildChatLike(req ChatRequestView) *chatLike {
-	cl := &chatLike{MaxTokens: req.MaxTokens}
+	cl := &chatLike{MaxTokens: req.MaxTokens, ReasoningEffort: req.ReasoningEffort, Thinking: req.Thinking}
+	// Clients send max_tokens or max_completion_tokens; normalize here too
+	// (the translator does the same on the router path) so direct provider
+	// calls don't silently drop the client's budget.
+	if cl.MaxTokens == nil && req.MaxCompletionTokens != nil {
+		cl.MaxTokens = req.MaxCompletionTokens
+	}
 	for _, m := range req.Messages {
 		cl.Messages = append(cl.Messages, m)
 	}
@@ -307,9 +332,12 @@ func ccBuildChatLike(req ChatRequestView) *chatLike {
 
 // ChatRequestView mirrors the fields of providers.ChatRequest used here.
 type ChatRequestView struct {
-	Messages  []map[string]interface{}
-	Tools     []interface{}
-	MaxTokens *int
+	Messages            []map[string]interface{}
+	Tools               []interface{}
+	MaxTokens           *int
+	MaxCompletionTokens *int
+	ReasoningEffort     string
+	Thinking            interface{}
 }
 
 // ── Alpha stream translation ────────────────────────────────────────────────
@@ -388,9 +416,12 @@ func ccUsage(usage map[string]interface{}) map[string]interface{} {
 // translated stream (OpenAI chat chunks) or aggregated JSON.
 func (p *Provider) commandCodeAlpha(ctx context.Context, req *providers.ChatRequest, apiKey, baseURL string) (io.ReadCloser, bool, int, error) {
 	view := ccBuildChatLike(ChatRequestView{
-		Messages:  chatMessagesAsMaps(req.Messages),
-		Tools:     req.Tools,
-		MaxTokens: req.MaxTokens,
+		Messages:            chatMessagesAsMaps(req.Messages),
+		Tools:               req.Tools,
+		MaxTokens:           req.MaxTokens,
+		MaxCompletionTokens: req.MaxCompletionTokens,
+		ReasoningEffort:     req.ReasoningEffort,
+		Thinking:            req.Thinking,
 	})
 	envelope := ccBuildCLIBody(req.Model, view)
 	params, _ := envelope["params"].(map[string]interface{})
@@ -460,12 +491,20 @@ func ccTranslateStream(r io.ReadCloser, model string) io.ReadCloser {
 		id := "chatcmpl-" + ccRandomUUID()
 		sentRole := false
 		sentContent := false
+		done := false // finish/error emitted: ignore everything after (OmniRoute closes on finish)
 		var state ccAggState
 		toolIndex := 0
 
 		emit := func(ev map[string]interface{}) {
-			if ev == nil {
+			if ev == nil || done {
 				return
+			}
+			// Capture usage before the switch so a usage payload riding on
+			// the finish event itself is included in the usage chunk.
+			if u := ev["usage"]; u != nil {
+				if um, ok := u.(map[string]interface{}); ok {
+					state.usage = um
+				}
 			}
 			if !sentRole {
 				sentRole = true
@@ -516,6 +555,7 @@ func ccTranslateStream(r io.ReadCloser, model string) io.ReadCloser {
 					pw.Write([]byte("data: " + string(b) + "\n\n"))
 				}
 				pw.Write([]byte("data: [DONE]\n\n"))
+				done = true
 			case "error":
 				msg := "Command Code stream error"
 				if em, ok := ev["error"].(map[string]interface{}); ok {
@@ -523,15 +563,11 @@ func ccTranslateStream(r io.ReadCloser, model string) io.ReadCloser {
 						msg = s
 					}
 				}
-				// Surface as a final chunk with an error-ish finish, then close.
+				log.Printf("[openai] commandcode alpha stream error for %s: %s", model, msg)
+				// Surface as a final chunk with an error finish, then close.
 				pw.Write(ccChunk(id, model, map[string]interface{}{}, "error"))
-				_ = msg
 				pw.Write([]byte("data: [DONE]\n\n"))
-			}
-			if u := ev["usage"]; u != nil {
-				if um, ok := u.(map[string]interface{}); ok {
-					state.usage = um
-				}
+				done = true
 			}
 		}
 
@@ -541,22 +577,33 @@ func ccTranslateStream(r io.ReadCloser, model string) io.ReadCloser {
 			if len(line) > 0 {
 				emit(ccParseLine(line))
 			}
-			if err != nil {
+			if done || err != nil {
 				break
 			}
 		}
-		if !sentRole {
-			pw.Write(ccChunk(id, model, map[string]interface{}{"role": "assistant"}, nil))
+		if !done {
+			if !sentRole {
+				pw.Write(ccChunk(id, model, map[string]interface{}{"role": "assistant"}, nil))
+			}
+			if state.content.Len() == 0 && !sentContent && state.reasoning.Len() > 0 && toolIndex == 0 {
+				pw.Write(ccChunk(id, model, map[string]interface{}{"content": state.reasoning.String()}, nil))
+			}
+			finish := state.finishReason
+			if finish == "" {
+				// No finish event arrived. If output was already sent the
+				// upstream stream was cut — surface that instead of faking a
+				// clean stop (OmniRoute STREAM_CUT parity). A stream that
+				// never sent output keeps the legacy empty stop.
+				if state.content.Len() > 0 || state.reasoning.Len() > 0 || toolIndex > 0 {
+					log.Printf("[openai] commandcode alpha stream cut for %s: ended before finish event after %d content chars", model, state.content.Len())
+					finish = "error"
+				} else {
+					finish = "stop"
+				}
+			}
+			pw.Write(ccChunk(id, model, map[string]interface{}{}, finish))
+			pw.Write([]byte("data: [DONE]\n\n"))
 		}
-		if state.content.Len() == 0 && !sentContent && state.reasoning.Len() > 0 && toolIndex == 0 {
-			pw.Write(ccChunk(id, model, map[string]interface{}{"content": state.reasoning.String()}, nil))
-		}
-		finish := state.finishReason
-		if finish == "" {
-			finish = "stop"
-		}
-		pw.Write(ccChunk(id, model, map[string]interface{}{}, finish))
-		pw.Write([]byte("data: [DONE]\n\n"))
 	}()
 	return pr
 }
@@ -633,7 +680,12 @@ func ccAggregateJSON(r io.Reader, model string) ([]byte, error) {
 	}
 	finish := state.finishReason
 	if finish == "" {
-		finish = "stop"
+		if state.content.Len() > 0 || state.reasoning.Len() > 0 || len(state.toolCalls) > 0 {
+			log.Printf("[openai] commandcode alpha stream cut for %s: ended before finish event after %d content chars", model, state.content.Len())
+			finish = "error"
+		} else {
+			finish = "stop"
+		}
 	}
 	payload := map[string]interface{}{
 		"id": "chatcmpl-" + ccRandomUUID(), "object": "chat.completion", "created": time.Now().Unix(),

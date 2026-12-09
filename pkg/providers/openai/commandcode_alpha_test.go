@@ -142,3 +142,171 @@ func TestCommandCodeAlphaNonStream(t *testing.T) {
 		t.Errorf("aggregated content missing: %s", out)
 	}
 }
+
+func ccIntPtr(v int) *int { return &v }
+
+func ccParams(t *testing.T, model string, cl *chatLike) map[string]interface{} {
+	t.Helper()
+	env := ccBuildCLIBody(model, cl)
+	params, _ := env["params"].(map[string]interface{})
+	if params == nil {
+		t.Fatal("envelope params missing")
+	}
+	return params
+}
+
+// TestCCMuseFloorRaisesSmallBudget: Muse models run a hidden server-side
+// reasoning phase that eats a small caller budget (observed ~6.7k reasoning
+// tokens), so an explicit small max_tokens is floored.
+func TestCCMuseFloorRaisesSmallBudget(t *testing.T) {
+	for _, model := range []string{"meta/muse-ember-1.1:free", "muse-spark-1.3-contributor", "cmd/meta/muse-ember-1.1-free"} {
+		params := ccParams(t, model, &chatLike{MaxTokens: ccIntPtr(1024)})
+		if got := params["max_tokens"]; got != providers.MuseMinOutputTokens {
+			t.Errorf("%s: max_tokens=%v, want floored %d", model, got, providers.MuseMinOutputTokens)
+		}
+	}
+	// Budgets at/above the floor are untouched.
+	params := ccParams(t, "meta/muse-ember-1.1:free", &chatLike{MaxTokens: ccIntPtr(20000)})
+	if got := params["max_tokens"]; got != 20000 {
+		t.Errorf("above-floor budget changed: got %v, want 20000", got)
+	}
+}
+
+// TestCCNonMuseBudgetUnchanged: the floor is Muse-scoped; other models keep
+// the caller's explicit budget (tests/probes legitimately send tiny ones).
+func TestCCNonMuseBudgetUnchanged(t *testing.T) {
+	params := ccParams(t, "deepseek/deepseek-v4-flash", &chatLike{MaxTokens: ccIntPtr(1024)})
+	if got := params["max_tokens"]; got != 1024 {
+		t.Fatalf("non-muse max_tokens=%v, want 1024", got)
+	}
+}
+
+// TestCCMuseNoBudgetStaysAbsent: no caller budget ⇒ no synthesized budget
+// (the gateway default applies), even for Muse models.
+func TestCCMuseNoBudgetStaysAbsent(t *testing.T) {
+	params := ccParams(t, "meta/muse-ember-1.1:free", &chatLike{})
+	if _, ok := params["max_tokens"]; ok {
+		t.Fatalf("max_tokens synthesized: %v", params["max_tokens"])
+	}
+}
+
+// TestCCMaxCompletionTokensMapped: the newer OpenAI spelling normalizes into
+// the budget the alpha envelope actually sends.
+func TestCCMaxCompletionTokensMapped(t *testing.T) {
+	cl := ccBuildChatLike(ChatRequestView{MaxCompletionTokens: ccIntPtr(2048)})
+	if cl.MaxTokens == nil || *cl.MaxTokens != 2048 {
+		t.Fatalf("chatLike.MaxTokens=%v, want 2048", cl.MaxTokens)
+	}
+	params := ccParams(t, "deepseek/deepseek-v4-flash", cl)
+	if got := params["max_tokens"]; got != 2048 {
+		t.Fatalf("params max_tokens=%v, want 2048", got)
+	}
+	// Explicit max_tokens wins over max_completion_tokens.
+	cl2 := ccBuildChatLike(ChatRequestView{MaxTokens: ccIntPtr(512), MaxCompletionTokens: ccIntPtr(2048)})
+	if cl2.MaxTokens == nil || *cl2.MaxTokens != 512 {
+		t.Fatalf("chatLike.MaxTokens=%v, want 512 (max_tokens wins)", cl2.MaxTokens)
+	}
+}
+
+// TestCCReasoningPassthrough: reasoning controls reach the alpha params so
+// the gateway default effort doesn't silently apply.
+func TestCCReasoningPassthrough(t *testing.T) {
+	cl := &chatLike{ReasoningEffort: "high", Thinking: map[string]interface{}{"type": "enabled", "budget_tokens": 4096}}
+	params := ccParams(t, "deepseek/deepseek-v4-flash", cl)
+	if params["reasoning_effort"] != "high" {
+		t.Fatalf("reasoning_effort=%v, want high", params["reasoning_effort"])
+	}
+	if _, ok := params["thinking"].(map[string]interface{}); !ok {
+		t.Fatalf("thinking passthrough missing: %v", params["thinking"])
+	}
+}
+
+// alphaTestServer returns a fake Command Code whose alpha endpoint plays the
+// given raw SSE bodies in order.
+func alphaTestServer(t *testing.T, alphaBodies ...string) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/provider/v1/chat/completions" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, b := range alphaBodies {
+			io.WriteString(w, b)
+		}
+	}))
+}
+
+func alphaStreamChat(t *testing.T, server *httptest.Server) string {
+	t.Helper()
+	prov := NewProvider("commandcode", server.URL+"/provider/v1", "cc_key", nil)
+	req := &providers.ChatRequest{
+		Model:    "meta/muse-ember-1.1:free",
+		Stream:   true,
+		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+	}
+	body, _, _, err := prov.ChatCompletion(context.Background(), req)
+	if err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	defer body.Close()
+	out, _ := io.ReadAll(body)
+	return string(out)
+}
+
+// TestCommandCodeAlphaStreamCut: EOF before a finish event after output was
+// sent is a cut — surfaced as finish_reason=error (not a fake stop), with
+// exactly one [DONE].
+func TestCommandCodeAlphaStreamCut(t *testing.T) {
+	server := alphaTestServer(t, "data: {\"type\":\"text-delta\",\"text\":\"partial\"}\n\n")
+	defer server.Close()
+	got := alphaStreamChat(t, server)
+	if !strings.Contains(got, `"content":"partial"`) {
+		t.Fatalf("partial content missing: %s", got)
+	}
+	if !strings.Contains(got, `"finish_reason":"error"`) {
+		t.Fatalf("cut not surfaced as error finish: %s", got)
+	}
+	if n := strings.Count(got, "data: [DONE]"); n != 1 {
+		t.Fatalf("[DONE] count=%d, want 1: %s", n, got)
+	}
+}
+
+// TestCommandCodeAlphaErrorEvent: an alpha error event ends the stream with
+// an error finish and a single [DONE].
+func TestCommandCodeAlphaErrorEvent(t *testing.T) {
+	server := alphaTestServer(t,
+		"data: {\"type\":\"text-delta\",\"text\":\"hi\"}\n\n",
+		"data: {\"type\":\"error\",\"error\":{\"message\":\"boom\"}}\n\n",
+		"data: {\"type\":\"text-delta\",\"text\":\"late\"}\n\n",
+	)
+	defer server.Close()
+	got := alphaStreamChat(t, server)
+	if !strings.Contains(got, `"finish_reason":"error"`) {
+		t.Fatalf("error finish missing: %s", got)
+	}
+	if strings.Contains(got, `"content":"late"`) {
+		t.Fatalf("deltas after error leaked through: %s", got)
+	}
+	if n := strings.Count(got, "data: [DONE]"); n != 1 {
+		t.Fatalf("[DONE] count=%d, want 1: %s", n, got)
+	}
+}
+
+// TestCommandCodeAlphaSingleDoneAfterFinish: events after finish (e.g.
+// provider-metadata) must not produce a second finish/DONE pair.
+func TestCommandCodeAlphaSingleDoneAfterFinish(t *testing.T) {
+	server := alphaTestServer(t,
+		"data: {\"type\":\"text-delta\",\"text\":\"done\"}\n\n",
+		"data: {\"type\":\"finish\",\"finishReason\":\"stop\"}\n\n",
+		"data: {\"type\":\"provider-metadata\",\"providerMetadata\":{}}\n\n",
+	)
+	defer server.Close()
+	got := alphaStreamChat(t, server)
+	if n := strings.Count(got, "data: [DONE]"); n != 1 {
+		t.Fatalf("[DONE] count=%d, want 1: %s", n, got)
+	}
+	if n := strings.Count(got, `"finish_reason":"stop"`); n != 1 {
+		t.Fatalf("stop finish count=%d, want 1: %s", n, got)
+	}
+}

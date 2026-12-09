@@ -45,9 +45,21 @@ func SanitizeChatRequest(providerID, providerType string, req *providers.ChatReq
 		}
 	}
 
-	// 2. MaxTokens sanity checks
+	// 2. MaxTokens sanity checks (and max_completion_tokens normalization:
+	// clients send either spelling; downstream providers accept max_tokens).
+	if req.MaxTokens == nil && req.MaxCompletionTokens != nil {
+		req.MaxTokens = req.MaxCompletionTokens
+	}
+	req.MaxCompletionTokens = nil
 	if req.MaxTokens != nil && *req.MaxTokens <= 0 {
 		req.MaxTokens = nil
+	}
+	// Muse floor (all providers): hidden server-side reasoning eats a
+	// small explicit budget before any visible output; raise it so the
+	// answer isn't truncated at birth. No budget sent ⇒ none synthesized.
+	if req.MaxTokens != nil && *req.MaxTokens < providers.MuseMinOutputTokens && providers.IsMuseModel(req.Model) {
+		floored := providers.MuseMinOutputTokens
+		req.MaxTokens = &floored
 	}
 
 	// 3. Tools sanitation
