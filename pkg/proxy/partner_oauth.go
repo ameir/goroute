@@ -288,11 +288,11 @@ func (s *Server) handleCommandCodePoll(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		json.NewEncoder(w).Encode(map[string]interface{}{
-			"status":    "ok",
-			"approved":  true,
-			"provider":  "commandcode",
-			"userName":  cb.UserName,
-			"keyName":   cb.KeyName,
+			"status":   "ok",
+			"approved": true,
+			"provider": "commandcode",
+			"userName": cb.UserName,
+			"keyName":  cb.KeyName,
 		})
 	case "failed":
 		json.NewEncoder(w).Encode(map[string]interface{}{"status": "failed", "approved": false, "error": flow.Err().Error()})
@@ -327,10 +327,10 @@ func (s *Server) handleCommandCodeManual(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"status":    "ok",
-		"approved":  true,
-		"provider":  "commandcode",
-		"userName":  cb.UserName,
-		"keyName":   cb.KeyName,
+		"status":   "ok",
+		"approved": true,
+		"provider": "commandcode",
+		"userName": cb.UserName,
+		"keyName":  cb.KeyName,
 	})
 }
