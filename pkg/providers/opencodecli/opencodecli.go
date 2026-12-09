@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ziuus/goroute/pkg/providers"
@@ -17,60 +19,95 @@ import (
 // Provider talks to a local OpenCode (v2) background service's session API and
 // translates OpenAI Chat Completions to/from it. It is intentionally separate
 // from any hosted "opencode go" provider.
+//
+// When constructed with the legacy default URL (or blank), the provider runs
+// in fully automatic local mode: it discovers the service via the CLI's
+// registration file, reads the current password, and starts the service via
+// `opencode service start` when the CLI is installed but nothing is running.
+// No user input is required. An explicit non-legacy URL pins the endpoint
+// (password still auto-resolved unless a key is configured).
 type Provider struct {
-	id       string
-	baseURL  string
-	apiKey   string // basic-auth password (username defaults to "opencode")
-	headers  map[string]string
-	client   *http.Client
+	id          string
+	explicitURL string
+	explicitKey string
+	headers     map[string]string
+	client      *http.Client
+
+	mu       sync.Mutex
+	cliOK    bool
+	disabled bool
+	regSeen  bool
 	healthy  bool
 }
 
-// New creates the provider. baseURL defaults to the standard opencode serve port.
+// New creates the provider. baseURL/key may be blank (auto mode) or the
+// legacy default (also auto mode); anything else pins the endpoint.
 func New(id, baseURL, apiKey string, headers map[string]string) *Provider {
-	if strings.TrimSpace(baseURL) == "" {
-		baseURL = "http://127.0.0.1:4096"
-	}
-	baseURL = strings.TrimSuffix(baseURL, "/")
+	baseURL = strings.TrimSuffix(strings.TrimSpace(baseURL), "/")
+	apiKey = strings.TrimSpace(apiKey)
 	h := map[string]string{}
 	for k, v := range headers {
 		h[k] = v
 	}
-	return &Provider{
+	p := &Provider{
 		id:      id,
-		baseURL: baseURL,
-		apiKey:  apiKey,
 		headers: h,
 		client:  &http.Client{Timeout: 10 * time.Minute},
 		healthy: true,
 	}
+	if baseURL != "" && baseURL != LegacyDefaultURL {
+		p.explicitURL = baseURL
+		p.explicitKey = apiKey
+	}
+	p.refreshAvailability()
+	return p
 }
 
 func (p *Provider) ID() string   { return p.id }
 func (p *Provider) Type() string { return "opencode-cli" }
-func (p *Provider) IsHealthy() bool { return p.healthy }
+
+// IsHealthy reports whether this provider can serve requests. In auto mode
+// that means: the CLI is installed (so the service can be started on demand)
+// or a service registration exists. A `disabled: true` service config with
+// no registration is unhealthy. Health is a cached snapshot refreshed on
+// construction and on every endpoint resolution.
+func (p *Provider) IsHealthy() bool {
+	if p.explicitURL != "" {
+		return true
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.disabled && !p.regSeen {
+		return false
+	}
+	return p.cliOK || p.regSeen
+}
 
 // SetStrategy is a no-op (single local endpoint); present for interface parity.
 func (p *Provider) SetStrategy(string) {}
 
-func (p *Provider) auth(req *http.Request) {
-	if p.apiKey == "" {
-		return
+func basicAuthHeader(apiKey string) string {
+	if apiKey == "" {
+		return ""
 	}
-	user, pass := "opencode", p.apiKey
-	if i := strings.Index(p.apiKey, ":"); i > 0 {
-		user, pass = p.apiKey[:i], p.apiKey[i+1:]
+	user, pass := "opencode", apiKey
+	if i := strings.Index(apiKey, ":"); i > 0 {
+		user, pass = apiKey[:i], apiKey[i+1:]
 	}
-	req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(user+":"+pass)))
+	return "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))
 }
 
 func (p *Provider) do(ctx context.Context, method, path string, body interface{}, out interface{}) (int, error) {
+	baseURL, apiKey, err := p.endpoint(ctx)
+	if err != nil {
+		return 0, err
+	}
 	var rdr io.Reader
 	if body != nil {
 		b, _ := json.Marshal(body)
 		rdr = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, p.baseURL+path, rdr)
+	req, err := http.NewRequestWithContext(ctx, method, baseURL+path, rdr)
 	if err != nil {
 		return 0, err
 	}
@@ -78,7 +115,9 @@ func (p *Provider) do(ctx context.Context, method, path string, body interface{}
 	for k, v := range p.headers {
 		req.Header.Set(k, v)
 	}
-	p.auth(req)
+	if h := basicAuthHeader(apiKey); h != "" {
+		req.Header.Set("Authorization", h)
+	}
 	resp, err := p.client.Do(req)
 	if err != nil {
 		return 0, err
@@ -128,6 +167,8 @@ func (p *Provider) Models(ctx context.Context) ([]providers.ModelInfo, error) {
 		if len(out) > 0 {
 			return out, nil
 		}
+	} else if err != nil {
+		return nil, err
 	}
 	return nil, fmt.Errorf("opencode: no models found")
 }
@@ -264,9 +305,10 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 	after := int64(0)
 	var waitRaw json.RawMessage
 	waitCode, _ := p.do(ctx, http.MethodPost, "/api/experimental/session/"+sessionID+"/wait", map[string]interface{}{}, &waitRaw)
-	fmt.Printf("[opencode-cli DEBUG] /wait response for %s: status=%d body=%s\n", req.Model, waitCode, string(waitRaw))
+	if waitCode >= 400 {
+		log.Printf("[opencode-cli] /wait for %s: status=%d body=%s", req.Model, waitCode, string(waitRaw))
+	}
 	if st, emsg := extractError(waitRaw); st != 0 {
-		fmt.Printf("[opencode-cli DEBUG] extractError from /wait: status=%d msg=%s\n", st, emsg)
 		return nil, false, st, fmt.Errorf("opencode: %s", emsg)
 	}
 
@@ -280,11 +322,10 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 		var msgRaw json.RawMessage
 		msgCode, _ := p.do(ctx, http.MethodGet, "/api/session/"+sessionID+"/message?order=asc&limit=200", nil, &msgRaw)
 		pollCount++
-		if pollCount <= 5 || pollCount%10 == 0 {
-			fmt.Printf("[opencode-cli DEBUG] poll %d for %s: status=%d raw message response: %s\n", pollCount, req.Model, msgCode, string(msgRaw))
+		if pollCount == 1 || pollCount%10 == 0 {
+			log.Printf("[opencode-cli] poll %d for %s: status=%d", pollCount, req.Model, msgCode)
 		}
 		if st, emsg := extractError(msgRaw); st != 0 {
-			fmt.Printf("[opencode-cli DEBUG] extractError found: status=%d msg=%s\n", st, emsg)
 			return nil, false, st, fmt.Errorf("opencode: %s", emsg)
 		}
 		text = extractReply(msgRaw, after)
@@ -292,7 +333,6 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 			break
 		}
 		if time.Now().After(deadline) {
-			fmt.Printf("[opencode-cli DEBUG] timeout after %d polls for %s\n", pollCount, req.Model)
 			return nil, false, http.StatusBadGateway, fmt.Errorf("opencode: empty reply from %s", req.Model)
 		}
 		time.Sleep(300 * time.Millisecond)

@@ -4154,6 +4154,21 @@ func (s *Server) handleTestConnection(w http.ResponseWriter, r *http.Request) {
 				models = discovered
 			}
 		}
+	case "opencode-cli", "opencode-local":
+		// Fully automatic: no key/URL input required. The provider discovers
+		// the local service (registration file) and starts it via
+		// `opencode service start` if the CLI is installed but stopped.
+		// Explicit base_url/api_key still pin the endpoint when provided.
+		tctx, tcancel := context.WithTimeout(context.WithoutCancel(ctx), 130*time.Second)
+		defer tcancel()
+		probe := opencodecli.New(req.Provider, req.BaseURL, key, req.Headers)
+		if discovered, terr := probe.Models(tctx); terr != nil {
+			testErr = terr
+		} else {
+			for _, m := range discovered {
+				models = append(models, m.ID)
+			}
+		}
 	default:
 		baseURL := req.BaseURL
 		if baseURL == "" {
@@ -4724,25 +4739,15 @@ func (s *Server) Reload() error {
 			}
 			s.router.RegisterProvider(prov)
 		case "opencode-cli", "opencode-local":
-			baseURL := pCfg.BaseURL
-			// Auto-detect when blank or left at the stale default port; the v2
-			// background service uses a random port (e.g. 49374), not 4096.
-			if baseURL == "" || baseURL == "http://127.0.0.1:4096" {
-				if u := detectOpenCodeURL(); u != "" {
-					baseURL = u
-				}
-			}
-			if baseURL == "" {
-				baseURL = "http://127.0.0.1:4096"
-			}
+			// Fully automatic: blank or legacy 4096 URL means auto-discovery
+			// mode in the provider (registration file + password + auto-start
+			// via `opencode service start` on demand). No user input needed.
+			// Explicit non-legacy URL/key in config still pin the endpoint.
 			apiKey := pCfg.APIKey
 			if len(pCfg.Accounts) > 0 && pCfg.Accounts[0].APIKey != "" {
 				apiKey = pCfg.Accounts[0].APIKey
 			}
-			if apiKey == "" {
-				apiKey = readOpenCodePassword()
-			}
-			prov := opencodecli.New(pCfg.ID, baseURL, apiKey, pCfg.Headers)
+			prov := opencodecli.New(pCfg.ID, pCfg.BaseURL, apiKey, pCfg.Headers)
 			if pCfg.Strategy != "" {
 				prov.SetStrategy(pCfg.Strategy)
 			}
@@ -6082,44 +6087,6 @@ func isQuotaExhaustion(statusCode int, errMsg string) bool {
 			strings.Contains(m, "exhaust")
 	}
 	return false
-}
-
-// detectOpenCodeURL resolves the local OpenCode v2 background service URL via
-// `opencode service status` (matches opencode-chat.sh). Returns "" if unavailable.
-func detectOpenCodeURL() string {
-	out, err := exec.Command("opencode", "service", "status").Output()
-	if err != nil {
-		return ""
-	}
-	for _, line := range strings.Split(string(out), "\n") {
-		if i := strings.Index(line, "http"); i >= 0 {
-			fields := strings.Fields(line[i:])
-			if len(fields) > 0 {
-				return strings.TrimRight(fields[0], "/")
-			}
-		}
-	}
-	return ""
-}
-
-// readOpenCodePassword reads the v2 background service basic-auth password from
-// ~/.config/opencode/service.json (or $XDG_CONFIG_HOME), matching opencode-chat.sh.
-func readOpenCodePassword() string {
-	cfg := filepath.Join(os.Getenv("HOME"), ".config", "opencode", "service.json")
-	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
-		cfg = filepath.Join(xdg, "opencode", "service.json")
-	}
-	data, err := os.ReadFile(cfg)
-	if err != nil {
-		return ""
-	}
-	var m struct {
-		Password string `json:"password"`
-	}
-	if json.Unmarshal(data, &m) != nil {
-		return ""
-	}
-	return m.Password
 }
 
 func maskAPIKey(k string) string {

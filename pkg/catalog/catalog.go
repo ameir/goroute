@@ -49,9 +49,9 @@ var Registry = []CatalogEntry{
 		Name:        "OpenCode Local",
 		Type:        "opencode-cli",
 		Category:    "local",
-		BaseURL:     "http://127.0.0.1:4096",
-		AuthType:    "api_key",
-		Description: "Local OpenCode (opencode serve) session API. Translates OpenAI Chat Completions to /session/:id/message. Optional basic-auth password (OPENCODE_SERVER_PASSWORD). Not the hosted OpenCode Go provider.",
+		BaseURL:     "",
+		AuthType:    "none",
+		Description: "Fully automatic local OpenCode. If the opencode CLI is installed, GoRoute discovers the background service from its registration file, reads the current password, and starts the service (`opencode service start`) when needed — no Base URL or API key input required. Leave both blank; set them only to pin a specific endpoint. Respects `disabled: true` in the OpenCode service config. Not the hosted OpenCode Free provider.",
 	},
 	{
 		ID:          "opencode",
