@@ -212,13 +212,34 @@ func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleAuthSetPassword creates or rotates an account password. When accounts
-// already exist the caller must be logged in; when none exist this is the
-// bootstrap path and is allowed from loopback only.
+// handleAuthSetPassword has two disjoint modes:
+//
+//   - Bootstrap: when no account exists yet it creates the first account and
+//     is allowed from loopback only. There is no password to prove yet, and
+//     /api/auth/change-credentials cannot serve this case (it needs a
+//     session), so this loopback-only creation path is kept.
+//   - Rotation: when accounts exist the caller must be authenticated (the
+//     route is not auth-exempt, and this handler re-resolves the session so a
+//     loopback-bypass pass-through without a token is still refused), the
+//     target username must be the caller's own account, and the current
+//     password is required and verified via auth.ChangeCredentials, which
+//     also revokes every session for the account. A signed-in user therefore
+//     cannot set another account's password: previously this handler accepted
+//     any body.Username from any authenticated caller with no current-password
+//     check, so one signed-in account could take over every other account.
+//
+// The legacy body field "password" carries the new password ("newPassword"
+// and an optional "confirmPassword" are accepted as aliases matching
+// /api/auth/change-credentials). The local CLI (`goroute auth passwd`) does
+// not use this endpoint; it writes the store directly as the out-of-band
+// lockout recovery and legitimately needs no current password.
 func (s *Server) handleAuthSetPassword(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
+		Username        string `json:"username"`
+		Password        string `json:"password"`
+		NewPassword     string `json:"newPassword"`
+		ConfirmPassword string `json:"confirmPassword"`
+		CurrentPassword string `json:"currentPassword"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeAuthError(w, http.StatusBadRequest, "invalid request body")
@@ -226,24 +247,115 @@ func (s *Server) handleAuthSetPassword(w http.ResponseWriter, r *http.Request) {
 	}
 
 	store := auth.GetStore()
-	if !store.HasUsers() && !isLoopbackRequest(r) {
-		writeAuthError(w, http.StatusForbidden, "first account must be created from the local machine")
-		return
-	}
 
-	if err := store.SetPassword(body.Username, body.Password); err != nil {
-		if errors.Is(err, auth.ErrWeakPassword) {
-			writeAuthError(w, http.StatusBadRequest, err.Error())
+	// Bootstrap mode: no accounts yet, loopback only.
+	if !store.HasUsers() {
+		if !isLoopbackRequest(r) {
+			writeAuthError(w, http.StatusForbidden, "first account must be created from the local machine")
 			return
 		}
-		writeAuthError(w, http.StatusBadRequest, err.Error())
+		newPassword := body.Password
+		if newPassword == "" {
+			newPassword = body.NewPassword
+		}
+		if strings.TrimSpace(body.Username) == "" {
+			writeAuthError(w, http.StatusBadRequest, "username is required")
+			return
+		}
+		if err := store.SetPassword(body.Username, newPassword); err != nil {
+			if errors.Is(err, auth.ErrWeakPassword) {
+				writeAuthError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			writeAuthError(w, http.StatusInternalServerError, "could not set password")
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"success":  true,
+			"username": strings.TrimSpace(body.Username),
+		})
 		return
 	}
 
+	// Rotation mode: caller's own account only, current password required.
+	token, _ := presentedToken(r)
+	sess, err := store.ValidateSession(token)
+	if err != nil {
+		writeAuthError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+
+	target := strings.TrimSpace(body.Username)
+	if target == "" {
+		target = sess.Username
+	}
+	if target != sess.Username {
+		// Generic credentials error: do not confirm whether the named
+		// account exists.
+		writeAuthError(w, http.StatusUnauthorized, "invalid username or password")
+		return
+	}
+
+	newPassword := body.Password
+	if newPassword == "" {
+		newPassword = body.NewPassword
+	}
+	if body.CurrentPassword == "" {
+		writeAuthError(w, http.StatusBadRequest, "current password is required")
+		return
+	}
+	if body.ConfirmPassword != "" && body.ConfirmPassword != newPassword {
+		writeAuthError(w, http.StatusBadRequest, "new password and confirmation do not match")
+		return
+	}
+	if newPassword == "" {
+		writeAuthError(w, http.StatusBadRequest, "new password is required")
+		return
+	}
+
+	addr := r.RemoteAddr
+	if !loginAllowed(addr) {
+		writeAuthError(w, http.StatusTooManyRequests, "too many failed login attempts; try again later")
+		return
+	}
+
+	username, err := store.ChangeCredentials(sess.Username, body.CurrentPassword, "", newPassword)
+	if err != nil {
+		switch {
+		case errors.Is(err, auth.ErrInvalidCredentials):
+			recordLoginFailure(addr)
+			writeAuthError(w, http.StatusUnauthorized, "current password is incorrect")
+		case errors.Is(err, auth.ErrUsernameTaken):
+			writeAuthError(w, http.StatusUnauthorized, "invalid username or password")
+		case errors.Is(err, auth.ErrWeakPassword), errors.Is(err, auth.ErrInvalidUsername), errors.Is(err, auth.ErrNoCredentialChange):
+			writeAuthError(w, http.StatusBadRequest, err.Error())
+		default:
+			writeAuthError(w, http.StatusInternalServerError, "could not update credentials")
+		}
+		return
+	}
+	clearLoginFailures(addr)
+
+	// Sessions were revoked by the store; drop the cookie and any persisted
+	// CLI token so no stale credential lingers.
+	clearPersistedSessionToken()
+	http.SetCookie(w, &http.Cookie{
+		Name:     SessionCookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   -1,
+	})
+
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"success":  true,
-		"username": strings.TrimSpace(body.Username),
+		"success":        true,
+		"username":       username,
+		"sessionRevoked": true,
 	})
 }
 
@@ -290,13 +402,25 @@ func (s *Server) handleAuthChangeCredentials(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	// Reuse the login throttle for current-password attempts so a stolen
+	// session is not an unthrottled password oracle (loginAllowed/
+	// recordLoginFailure, keyed by client address exactly like login).
+	addr := r.RemoteAddr
+	if !loginAllowed(addr) {
+		writeAuthError(w, http.StatusTooManyRequests, "too many failed login attempts; try again later")
+		return
+	}
+
 	username, err := store.ChangeCredentials(sess.Username, body.CurrentPassword, body.NewUsername, body.NewPassword)
 	if err != nil {
 		switch {
 		case errors.Is(err, auth.ErrInvalidCredentials):
+			recordLoginFailure(addr)
 			writeAuthError(w, http.StatusUnauthorized, "current password is incorrect")
 		case errors.Is(err, auth.ErrUsernameTaken):
-			writeAuthError(w, http.StatusConflict, err.Error())
+			// Generic credentials error (login's anti-enumeration stance):
+			// do not confirm that the requested name exists.
+			writeAuthError(w, http.StatusUnauthorized, "invalid username or password")
 		case errors.Is(err, auth.ErrWeakPassword), errors.Is(err, auth.ErrInvalidUsername), errors.Is(err, auth.ErrNoCredentialChange):
 			writeAuthError(w, http.StatusBadRequest, err.Error())
 		default:
@@ -304,6 +428,7 @@ func (s *Server) handleAuthChangeCredentials(w http.ResponseWriter, r *http.Requ
 		}
 		return
 	}
+	clearLoginFailures(addr)
 
 	// Sessions were revoked by the store; drop the cookie and any persisted
 	// CLI token so no stale credential lingers.
@@ -342,7 +467,9 @@ func (s *Server) handleAuthDeleteUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := store.DeleteUser(username); err != nil {
-		writeAuthError(w, http.StatusNotFound, err.Error())
+		// Generic message: do not echo the requested name back as a
+		// not-found confirmation.
+		writeAuthError(w, http.StatusNotFound, "account not found")
 		return
 	}
 

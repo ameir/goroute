@@ -117,8 +117,12 @@ Examples:
 				username = strings.TrimSpace(args[0])
 			}
 
-			_, storePath := defaultPaths()
-			if _, err := storage.InitDB(storePath); err != nil {
+			// Auth accounts live in the default SQLite DB (goroute.db, or
+			// $GOROUTE_DB_PATH), which is what the running gateway reads via
+			// storage.GetDB(). InitDB("") selects exactly that; the vault.json
+			// path from defaultPaths is the encrypted-secrets JSON file and
+			// must not be used here.
+			if _, err := storage.InitDB(""); err != nil {
 				return fmt.Errorf("open local database: %w", err)
 			}
 			store := auth.GetStore()
@@ -186,8 +190,8 @@ func NewAuthWhoamiCmd() *cobra.Command {
 		Use:   "whoami",
 		Short: "Show the dashboard accounts and current login state",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, storePath := defaultPaths()
-			if _, err := storage.InitDB(storePath); err != nil {
+			// Same default DB as `auth passwd` and the gateway (see there).
+			if _, err := storage.InitDB(""); err != nil {
 				return fmt.Errorf("open local database: %w", err)
 			}
 			store := auth.GetStore()

@@ -239,7 +239,7 @@ func TestChangeCredentialsRequiresAuthAndCSRF(t *testing.T) {
 	}
 }
 
-func TestChangeCredentialsUsernameTakenConflict(t *testing.T) {
+func TestChangeCredentialsUsernameTakenReturnsGenericCredentialsError(t *testing.T) {
 	srv, store := newAuthTestServer(t)
 	if err := store.SetPassword("admin", "correct-horse-battery"); err != nil {
 		t.Fatalf("SetPassword admin: %v", err)
@@ -267,7 +267,30 @@ func TestChangeCredentialsUsernameTakenConflict(t *testing.T) {
 		"currentPassword": "correct-horse-battery",
 		"newUsername":     "alice",
 	})
-	if w.Code != http.StatusConflict {
-		t.Fatalf("rename to taken username = %d, want 409: %s", w.Code, w.Body.String())
+	// Anti-enumeration: same generic credentials error as login, never a
+	// taken-name confirmation.
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("rename to taken username = %d, want 401: %s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "already taken") {
+		t.Fatalf("rename to taken username leaked existence: %s", w.Body.String())
+	}
+	var errBody map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &errBody); err != nil {
+		t.Fatalf("decode taken-name error: %v", err)
+	}
+	if errBody["error"] != "invalid username or password" {
+		t.Fatalf("taken-name error = %v, want generic credentials error", errBody["error"])
+	}
+	// Both accounts are untouched by the rejected rename.
+	if w := doJSON(t, h, http.MethodPost, "/api/auth/login", map[string]string{
+		"username": "admin", "password": "correct-horse-battery",
+	}); w.Code != http.StatusOK {
+		t.Fatalf("admin login after rejected rename = %d, want 200", w.Code)
+	}
+	if w := doJSON(t, h, http.MethodPost, "/api/auth/login", map[string]string{
+		"username": "alice", "password": "another-good-password",
+	}); w.Code != http.StatusOK {
+		t.Fatalf("alice login after rejected rename = %d, want 200", w.Code)
 	}
 }

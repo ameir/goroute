@@ -47,6 +47,8 @@ export default function AccountSettingsPanel({
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
+  const formDisabled = submitting || signingOut;
   const signOutTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -89,6 +91,7 @@ export default function AccountSettingsPanel({
     }
 
     setSubmitting(true);
+    let succeeded = false;
     try {
       const res = await apiFetch('/api/auth/change-credentials', {
         method: 'POST',
@@ -115,11 +118,17 @@ export default function AccountSettingsPanel({
       );
       showToast('Credentials updated. Please sign in again.');
       // Brief pause so the success state is readable before the login gate.
+      // Keep the form disabled for the whole pause: the session is already
+      // revoked server-side, so a second submit could only fail confusingly.
+      succeeded = true;
+      setSigningOut(true);
       signOutTimer.current = setTimeout(() => onCredentialsChanged(effectiveUsername), 1500);
     } catch {
       setError('Could not reach the gateway. Is it still running?');
     } finally {
-      setSubmitting(false);
+      if (!succeeded) {
+        setSubmitting(false);
+      }
     }
   }
 
@@ -156,6 +165,7 @@ export default function AccountSettingsPanel({
                 value={newUsername}
                 onChange={(e) => setNewUsername(e.target.value)}
                 autoComplete="username"
+                disabled={formDisabled}
                 className={passwordInputClass}
               />
             </label>
@@ -168,6 +178,7 @@ export default function AccountSettingsPanel({
                 value={currentPassword}
                 onChange={(e) => setCurrentPassword(e.target.value)}
                 autoComplete="current-password"
+                disabled={formDisabled}
                 className={passwordInputClass}
               />
             </label>
@@ -182,6 +193,7 @@ export default function AccountSettingsPanel({
                 onChange={(e) => setNewPassword(e.target.value)}
                 autoComplete="new-password"
                 placeholder={`At least ${MIN_PASSWORD_LENGTH} characters`}
+                disabled={formDisabled}
                 className={passwordInputClass}
               />
             </label>
@@ -194,6 +206,7 @@ export default function AccountSettingsPanel({
                 value={confirmPassword}
                 onChange={(e) => setConfirmPassword(e.target.value)}
                 autoComplete="new-password"
+                disabled={formDisabled}
                 className={passwordInputClass}
               />
             </label>
@@ -203,7 +216,7 @@ export default function AccountSettingsPanel({
             <button
               type="button"
               onClick={() => void handleSubmit()}
-              disabled={submitting || !currentPassword}
+              disabled={formDisabled || !currentPassword}
               className="flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
             >
               {submitting ? (
@@ -216,6 +229,7 @@ export default function AccountSettingsPanel({
             <button
               type="button"
               onClick={() => setShowPasswords((v) => !v)}
+              disabled={formDisabled}
               className="flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-600 dark:border-slate-700 dark:text-slate-300"
             >
               {showPasswords ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
@@ -224,13 +238,21 @@ export default function AccountSettingsPanel({
           </div>
 
           {error && (
-            <div className="flex items-start gap-2 rounded-lg border border-rose-500/20 bg-rose-500/10 px-3 py-2.5 text-xs text-rose-600 dark:text-rose-400">
+            <div
+              role="alert"
+              aria-live="assertive"
+              className="flex items-start gap-2 rounded-lg border border-rose-500/20 bg-rose-500/10 px-3 py-2.5 text-xs text-rose-600 dark:text-rose-400"
+            >
               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
               <span>{error}</span>
             </div>
           )}
           {success && (
-            <div className="flex items-start gap-2 rounded-lg border border-emerald-500/20 bg-emerald-500/10 px-3 py-2.5 text-xs text-emerald-600 dark:text-emerald-400">
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex items-start gap-2 rounded-lg border border-emerald-500/20 bg-emerald-500/10 px-3 py-2.5 text-xs text-emerald-600 dark:text-emerald-400"
+            >
               <Check className="mt-0.5 h-3.5 w-3.5 shrink-0" />
               <span>{success}</span>
             </div>
