@@ -2,6 +2,8 @@ package opencode
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +21,243 @@ var (
 	traceparentRe = regexp.MustCompile(`^00-[0-9a-f]{32}-[0-9a-f]{16}-01$`)
 	b3Re          = regexp.MustCompile(`^[0-9a-f]{32}-[0-9a-f]{16}-1$`)
 )
+
+func TestFreeChatBareNonStreamCollapsesSSE(t *testing.T) {
+	var upstreamBody map[string]interface{}
+	var upstreamStream bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/models":
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"data":[{"id":"hy4-flash-free","api":{"chat-completions":{}}}]}`))
+			return
+		case "/chat/completions":
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &upstreamBody)
+			upstreamStream, _ = upstreamBody["stream"].(bool)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+			chunks := []string{
+				`{"id":"chatcmpl-up","object":"chat.completion.chunk","created":1700000000,"model":"hy4-flash-free","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}`,
+				`{"id":"chatcmpl-up","object":"chat.completion.chunk","created":1700000000,"model":"hy4-flash-free","choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":null}]}`,
+				`{"id":"chatcmpl-up","object":"chat.completion.chunk","created":1700000000,"model":"hy4-flash-free","choices":[{"index":0,"delta":{"content":" world"},"finish_reason":null}]}`,
+				`{"id":"chatcmpl-up","object":"chat.completion.chunk","created":1700000000,"model":"hy4-flash-free","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+			}
+			for _, c := range chunks {
+				fmt.Fprintf(w, "data: %s\n\n", c)
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+			fmt.Fprint(w, "data: [DONE]\n\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	t.Setenv("HOME", t.TempDir()) // no local CLI credential -> Bearer public
+
+	prov := NewProvider("opencode", server.URL, "", nil)
+	prov.SetHarness("SYS_PROMPT", []interface{}{
+		map[string]interface{}{"type": "function", "name": "edit", "description": "d", "parameters": map[string]interface{}{"type": "object"}},
+	})
+
+	req := &providers.ChatRequest{
+		Model:    "hy4-flash-free",
+		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+		// Stream deliberately false: the gate still requires upstream stream.
+	}
+	body, isStream, statusCode, err := prov.ChatCompletion(context.Background(), req)
+	if err != nil {
+		t.Fatalf("ChatCompletion error: %v", err)
+	}
+	defer body.Close()
+	if statusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", statusCode)
+	}
+	if isStream {
+		t.Fatalf("non-streaming caller must receive a collapsed JSON body, not a stream")
+	}
+
+	// Upstream saw the gate-shaped body.
+	if !upstreamStream {
+		t.Errorf("upstream stream = false, want true forced for the free-tier gate")
+	}
+	msgs, _ := upstreamBody["messages"].([]interface{})
+	if len(msgs) != 2 {
+		t.Fatalf("upstream messages len = %d, want 2", len(msgs))
+	}
+	first := msgs[0].(map[string]interface{})
+	if first["role"] != "system" || first["content"] != "SYS_PROMPT" {
+		t.Errorf("upstream first message = %v, want harness system", first)
+	}
+	if _, ok := upstreamBody["tools"].([]interface{}); !ok {
+		t.Errorf("upstream tools missing or wrong type: %#v", upstreamBody["tools"])
+	}
+
+	raw, err := io.ReadAll(body)
+	if err != nil {
+		t.Fatalf("read collapsed body: %v", err)
+	}
+	var out map[string]interface{}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("collapsed body not JSON: %v\n%s", err, raw)
+	}
+	if out["object"] != "chat.completion" {
+		t.Errorf("object = %v, want chat.completion", out["object"])
+	}
+	choices := out["choices"].([]interface{})
+	ch := choices[0].(map[string]interface{})
+	if ch["finish_reason"] != "stop" {
+		t.Errorf("finish_reason = %v, want stop", ch["finish_reason"])
+	}
+	msg := ch["message"].(map[string]interface{})
+	if msg["content"] != "Hello world" {
+		t.Errorf("content = %v, want Hello world", msg["content"])
+	}
+}
+
+func TestFreeChatStreamCallerPassesThrough(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/models":
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"data":[{"id":"big-pickle","api":{"chat-completions":{}}}]}`))
+		case "/chat/completions":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n")
+			fmt.Fprint(w, "data: [DONE]\n\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	t.Setenv("HOME", t.TempDir())
+
+	prov := NewProvider("opencode", server.URL, "", nil)
+	prov.SetHarness("SYS", []interface{}{
+		map[string]interface{}{"type": "function", "name": "edit"},
+	})
+
+	req := &providers.ChatRequest{
+		Model:    "big-pickle",
+		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+		Stream:   true,
+	}
+	body, isStream, statusCode, err := prov.ChatCompletion(context.Background(), req)
+	if err != nil {
+		t.Fatalf("ChatCompletion error: %v", err)
+	}
+	defer body.Close()
+	if statusCode != http.StatusOK {
+		t.Fatalf("status = %d", statusCode)
+	}
+	if !isStream {
+		t.Fatalf("streaming caller must get the upstream SSE stream passed through")
+	}
+	raw, _ := io.ReadAll(body)
+	if !strings.Contains(string(raw), "data:") {
+		t.Errorf("expected raw SSE passthrough, got %q", raw)
+	}
+}
+
+func TestNonFreeChatRequestNotInjected(t *testing.T) {
+	var upstreamBody map[string]interface{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/models":
+			// Empty catalog: heuristicAPIs maps "mimo" to chat-completions.
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"data":[]}`))
+		case "/chat/completions":
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &upstreamBody)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(`{"id":"chatcmpl-paid","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	t.Setenv("HOME", t.TempDir())
+
+	prov := NewProvider("opencode", server.URL, "paid-key", nil)
+	prov.SetHarness("SYS", []interface{}{
+		map[string]interface{}{"type": "function", "name": "edit"},
+	})
+
+	// "mimo-v2.6" heuristically speaks chat-completions but is not free lane
+	// (no -free suffix, not in freeLaneModels).
+	req := &providers.ChatRequest{
+		Model:    "mimo-v2.6",
+		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+	}
+	body, isStream, statusCode, err := prov.ChatCompletion(context.Background(), req)
+	if err != nil {
+		t.Fatalf("ChatCompletion error: %v", err)
+	}
+	defer body.Close()
+	if statusCode != http.StatusOK || isStream {
+		t.Fatalf("status=%d isStream=%v, want 200/false", statusCode, isStream)
+	}
+	if upstreamBody["stream"] != nil {
+		t.Errorf("paid request stream field = %v, want omitted/false", upstreamBody["stream"])
+	}
+	msgs, _ := upstreamBody["messages"].([]interface{})
+	if len(msgs) != 1 || msgs[0].(map[string]interface{})["role"] != "user" {
+		t.Errorf("paid request messages must be untouched, got %v", upstreamBody["messages"])
+	}
+	if _, ok := upstreamBody["tools"]; ok {
+		t.Errorf("paid request must not have harness tools injected: %v", upstreamBody["tools"])
+	}
+}
+
+func TestChatCompletionFromSSEToolCalls(t *testing.T) {
+	sse := strings.Join([]string{
+		`data: {"id":"c1","created":1700000000,"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"edit","arguments":"{\"a\":"}}]},"finish_reason":null}]}`,
+		`data: {"id":"c1","created":1700000000,"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]},"finish_reason":null}]}`,
+		`data: {"id":"c1","created":1700000000,"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}`,
+		`data: [DONE]`,
+	}, "\n\n") + "\n\n"
+
+	out, err := chatCompletionFromSSE(strings.NewReader(sse), "hy4-flash-free")
+	if err != nil {
+		t.Fatalf("chatCompletionFromSSE: %v", err)
+	}
+	var got map[string]interface{}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("not JSON: %v", err)
+	}
+	if got["object"] != "chat.completion" {
+		t.Errorf("object = %v", got["object"])
+	}
+	ch := got["choices"].([]interface{})[0].(map[string]interface{})
+	if ch["finish_reason"] != "tool_calls" {
+		t.Errorf("finish_reason = %v, want tool_calls", ch["finish_reason"])
+	}
+	msg := ch["message"].(map[string]interface{})
+	tcs, ok := msg["tool_calls"].([]interface{})
+	if !ok || len(tcs) != 1 {
+		t.Fatalf("tool_calls = %#v, want one call", msg["tool_calls"])
+	}
+	tc := tcs[0].(map[string]interface{})
+	if tc["id"] != "call_1" {
+		t.Errorf("id = %v", tc["id"])
+	}
+	fn := tc["function"].(map[string]interface{})
+	if fn["name"] != "edit" || fn["arguments"] != `{"a":1}` {
+		t.Errorf("function = %#v, want edit with merged args", fn)
+	}
+	if _, ok := got["usage"]; !ok {
+		t.Errorf("usage dropped from collapsed body")
+	}
+}
 
 func TestChatCompletionSendsCLIHeaders(t *testing.T) {
 	var got http.Header

@@ -327,10 +327,11 @@ func NewProviderWithKeys(id, baseURL string, apiKeys []string, headers map[strin
 	return p
 }
 
-// SetHarness configures the harness prompt/tools injected into Responses
-// requests so they match the official OpenCode client shape (needed for the
-// free tier). The prompt is the developer message text; tools is the
-// Responses-API tool list. Either may be empty.
+// SetHarness configures the harness prompt/tools injected into upstream
+// requests (both the Responses surface and free-lane chat-completions) so they
+// match the official OpenCode client shape (needed for the free tier). The
+// prompt is the developer message text; tools is the Responses-API tool list.
+// Either may be empty.
 // RenderHarnessPrompt renders the OpenCode harness prompt template the same way
 // the upstream source does: ${OPENCODE_TOOL_GUIDANCE} is replaced based on the
 // available tool names (shell/write/edit).
@@ -777,14 +778,6 @@ func (p *Provider) freeLaneBaseURL() string {
 	}
 }
 
-// freeLaneBodyOrMarshal marshals a chat request unchanged. The real OpenCode CLI
-// sends the caller's own body with `Authorization: Bearer public`; it does not
-// inject tools, an <env> marker, or force streaming. We match that, so the body
-// is just the request as-is.
-func freeLaneBodyOrMarshal(req *providers.ChatRequest, freeLane bool, claude bool) ([]byte, error) {
-	return json.Marshal(req)
-}
-
 func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatRequest) (io.ReadCloser, bool, int, error) {
 	// Pick the wire protocol the model actually exposes. subq and the gpt
 	// family are Responses-only, claude models speak Anthropic messages, and
@@ -796,7 +789,17 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 	}
 
 	freeLane := isFreeLaneModel(req.Model)
-	payload, err := json.Marshal(req)
+	upstreamReq := req
+	var payload []byte
+	var err error
+	if freeLane {
+		// The free-tier gate only passes the CLI-shaped harness body (system
+		// prompt + tools + upstream stream); mirror doResponses for chat.
+		upstreamReq = buildFreeLaneChatRequest(req, p.harnessConfig())
+		payload, err = json.Marshal(upstreamReq)
+	} else {
+		payload, err = json.Marshal(req)
+	}
 	if err != nil {
 		return nil, false, 0, fmt.Errorf("marshal request: %w", err)
 	}
@@ -851,6 +854,16 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 		}
 
 		isStream := strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream")
+		if freeLane && isStream && !req.Stream {
+			// Upstream must stream to pass the free-tier gate; collapse it back
+			// into a single JSON completion for the non-streaming caller.
+			defer resp.Body.Close()
+			consolidated, err := chatCompletionFromSSE(resp.Body, req.Model)
+			if err != nil {
+				return nil, false, http.StatusBadGateway, err
+			}
+			return io.NopCloser(bytes.NewReader(consolidated)), false, resp.StatusCode, nil
+		}
 		return resp.Body, isStream, resp.StatusCode, nil
 	}
 

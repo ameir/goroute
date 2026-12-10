@@ -1,6 +1,7 @@
 package opencode
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -41,21 +42,175 @@ func TestIsFreeLaneModel(t *testing.T) {
 	}
 }
 
-// TestFreeLaneBodyUnchanged confirms the free lane sends the caller's own body
-// (matching the real CLI), with no injected tools or <env> marker.
-func TestFreeLaneBodyUnchanged(t *testing.T) {
+// TestFreeLaneChatHarnessInjection confirms free chat models get the
+// CLI-shaped gate body: harness system prompt first, harness tools filled,
+// and upstream stream forced true, while caller system/tools are preserved.
+func TestFreeLaneChatHarnessInjection(t *testing.T) {
+	harness := harnessConfig{
+		prompt: "HARNESS_PROMPT",
+		tools: []interface{}{
+			map[string]interface{}{
+				"type":        "function",
+				"name":        "edit",
+				"description": "Edit a file",
+				"parameters":  map[string]interface{}{"type": "object"},
+			},
+		},
+	}
+
+	t.Run("bare user request is shaped", func(t *testing.T) {
+		req := &providers.ChatRequest{
+			Model:    "hy4-flash-free",
+			Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+		}
+		got := buildFreeLaneChatRequest(req, harness)
+		if !got.Stream {
+			t.Errorf("upstream stream must be forced true for the free-tier gate")
+		}
+		if len(got.Messages) != 2 {
+			t.Fatalf("messages len = %d, want 2 (harness + user)", len(got.Messages))
+		}
+		if got.Messages[0].Role != "system" || got.Messages[0].Content != "HARNESS_PROMPT" {
+			t.Errorf("first message = %+v, want harness system prompt", got.Messages[0])
+		}
+		if got.Messages[1].Role != "user" {
+			t.Errorf("second message role = %q, want user", got.Messages[1].Role)
+		}
+		if len(got.Tools) != 1 {
+			t.Fatalf("tools len = %d, want 1", len(got.Tools))
+		}
+		tm := got.Tools[0].(map[string]interface{})
+		fn, _ := tm["function"].(map[string]interface{})
+		if tm["type"] != "function" || fn["name"] != "edit" || fn["description"] != "Edit a file" {
+			t.Errorf("tool not converted to chat form: %#v", tm)
+		}
+		// Original request must not be mutated.
+		if req.Stream || len(req.Messages) != 1 || len(req.Tools) != 0 {
+			t.Errorf("buildFreeLaneChatRequest mutated the caller request: %+v", req)
+		}
+	})
+
+	t.Run("caller system and tools are preserved", func(t *testing.T) {
+		callerTools := []interface{}{
+			map[string]interface{}{
+				"type": "function",
+				"function": map[string]interface{}{
+					"name": "mine", "description": "caller tool",
+				},
+			},
+		}
+		req := &providers.ChatRequest{
+			Model: "big-pickle",
+			Messages: []providers.ChatMessage{
+				{Role: "system", Content: "MY SYSTEM"},
+				{Role: "user", Content: "hi"},
+			},
+			Tools: callerTools,
+		}
+		got := buildFreeLaneChatRequest(req, harness)
+		// The gate requires the harness prompt even with a caller system message,
+		// so it is prepended and the caller's message kept right after it.
+		if len(got.Messages) != 3 {
+			t.Fatalf("messages len = %d, want 3 (harness + caller system + user)", len(got.Messages))
+		}
+		if got.Messages[0].Role != "system" || got.Messages[0].Content != "HARNESS_PROMPT" {
+			t.Errorf("first message = %+v, want harness system prompt", got.Messages[0])
+		}
+		if got.Messages[1].Content != "MY SYSTEM" {
+			t.Errorf("caller system message must be preserved, got %+v", got.Messages)
+		}
+		if len(got.Tools) != 1 {
+			t.Fatalf("caller tools must be preserved, got %d", len(got.Tools))
+		}
+		fn := got.Tools[0].(map[string]interface{})["function"].(map[string]interface{})
+		if fn["name"] != "mine" {
+			t.Errorf("harness tools must not replace caller tools, got %v", fn["name"])
+		}
+	})
+
+	t.Run("forwarded harness prompt is not duplicated", func(t *testing.T) {
+		req := &providers.ChatRequest{
+			Model: "hy4-flash-free",
+			Messages: []providers.ChatMessage{
+				{Role: "system", Content: "HARNESS_PROMPT"},
+				{Role: "user", Content: "hi"},
+			},
+		}
+		got := buildFreeLaneChatRequest(req, harness)
+		if len(got.Messages) != 2 || got.Messages[0].Content != "HARNESS_PROMPT" {
+			t.Errorf("harness prompt already present must not be prepended again: %+v", got.Messages)
+		}
+	})
+
+	t.Run("empty harness is a stream-only copy", func(t *testing.T) {
+		req := &providers.ChatRequest{
+			Model:    "hy4-flash-free",
+			Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+		}
+		got := buildFreeLaneChatRequest(req, harnessConfig{})
+		if !got.Stream || len(got.Messages) != 1 || len(got.Tools) != 0 {
+			t.Errorf("unexpected shaping with empty harness: %+v", got)
+		}
+	})
+}
+
+// TestFreeLaneChatPayloadMarshal verifies the marshaled upstream body carries
+// the harness system message, chat-format tools and stream=true.
+func TestFreeLaneChatPayloadMarshal(t *testing.T) {
+	harness := harnessConfig{
+		prompt: "P",
+		tools: []interface{}{
+			map[string]interface{}{"type": "function", "name": "shell", "parameters": map[string]interface{}{}},
+		},
+	}
 	req := &providers.ChatRequest{
-		Model:    "big-pickle",
+		Model:    "opencode/hy4-flash-free",
 		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
 	}
-	payload, err := freeLaneBodyOrMarshal(req, true, false)
+	payload, err := freeLaneChatPayload(req, harness)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	got := string(payload)
-	want := `{"model":"big-pickle","messages":[{"role":"user","content":"hi"}]}`
-	if got != want {
-		t.Errorf("free-lane body = %s, want the caller body unchanged %s", got, want)
+	var body map[string]interface{}
+	if err := json.Unmarshal(payload, &body); err != nil {
+		t.Fatalf("payload not valid JSON: %v", err)
+	}
+	if body["stream"] != true {
+		t.Errorf("stream = %v, want true", body["stream"])
+	}
+	msgs := body["messages"].([]interface{})
+	first := msgs[0].(map[string]interface{})
+	if first["role"] != "system" || first["content"] != "P" {
+		t.Errorf("first message = %v, want harness system", first)
+	}
+	tools := body["tools"].([]interface{})
+	tm := tools[0].(map[string]interface{})
+	if tm["type"] != "function" {
+		t.Errorf("tool type = %v, want function", tm["type"])
+	}
+	fn := tm["function"].(map[string]interface{})
+	if fn["name"] != "shell" {
+		t.Errorf("tool name = %v, want shell", fn["name"])
+	}
+}
+
+// TestNonFreeChatRequestNotShaped documents that injection is free-lane only:
+// the ChatCompletion path marshals the original request for paid models.
+func TestNonFreeChatRequestNotShaped(t *testing.T) {
+	if isFreeLaneModel("gpt-5.5") {
+		t.Fatal("gpt-5.5 must not be classified free lane")
+	}
+	req := &providers.ChatRequest{
+		Model:    "gpt-5.5",
+		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+	}
+	payload, err := json.Marshal(req)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	want := `{"model":"gpt-5.5","messages":[{"role":"user","content":"hi"}]}`
+	if string(payload) != want {
+		t.Errorf("paid body = %s, want unchanged %s", payload, want)
 	}
 }
 
