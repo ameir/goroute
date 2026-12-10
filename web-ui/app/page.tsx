@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import LoginScreen from './LoginScreen';
 import ProxySettingsPanel from './ProxySettingsPanel';
+import AccountSettingsPanel from './AccountSettingsPanel';
 import ConfigTransferPanel from './ConfigTransferPanel';
 import ApiKeysPanel from './ApiKeysPanel';
 import {
@@ -154,6 +155,9 @@ export default function GoRouteDashboard() {
   const [authChecked, setAuthChecked] = useState(false);
   const [authRequired, setAuthRequired] = useState(false);
   const [currentUser, setCurrentUser] = useState<string | null>(null);
+  // Notice shown on the sign-in screen, e.g. after a credential change signs
+  // every session out. Cleared on the next successful sign-in.
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
   const csrfTokenRef = useRef<string>('');
 
   const [activeTab, setActiveTab] = useState<'overview' | 'providers' | 'connect-wizard' | 'combos' | 'catalog' | 'quota' | 'traffic' | 'fleet' | 'settings' | 'apikeys' | 'playground'>('overview');
@@ -291,6 +295,16 @@ export default function GoRouteDashboard() {
     csrfTokenRef.current = session.csrfToken;
     setCurrentUser(session.username);
     setAuthRequired(false);
+    setAuthNotice(null);
+  };
+
+  // A credential change revokes every session server-side, including this
+  // one, so drop local auth state and return to the sign-in screen.
+  const handleCredentialsChanged = (username: string) => {
+    csrfTokenRef.current = '';
+    setCurrentUser(null);
+    setAuthRequired(true);
+    setAuthNotice(`Credentials updated for "${username}". Please sign in again with your new credentials.`);
   };
 
   const handleLogout = async () => {
@@ -1679,7 +1693,7 @@ wire_api = "responses"`;
   if (authRequired) {
     return (
       <div className={`min-h-screen ${darkMode ? 'dark bg-[#0B0F17] text-slate-100' : 'bg-slate-50 text-slate-900'}`}>
-        <LoginScreen onSuccess={handleLoginSuccess} />
+        <LoginScreen onSuccess={handleLoginSuccess} notice={authNotice} />
       </div>
     );
   }
@@ -4207,6 +4221,13 @@ wire_api = "responses"`;
                 <p className="text-xs text-slate-500 dark:text-slate-400">Configure global model aliases, thinking token budgets, proactive refresh, and database backups</p>
               </div>
             </div>
+
+            <AccountSettingsPanel
+              apiFetch={apiFetch}
+              showToast={showToast}
+              currentUsername={currentUser}
+              onCredentialsChanged={handleCredentialsChanged}
+            />
 
             <ProxySettingsPanel
               providers={providers.map(p => p.id)}

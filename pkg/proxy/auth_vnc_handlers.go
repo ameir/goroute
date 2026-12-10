@@ -38,6 +38,7 @@ func (s *Server) registerAuthAndVncRoutes() {
 	s.mux.Post("/api/auth/logout", s.handleAuthLogout)
 	s.mux.Get("/api/auth/session", s.handleAuthSession)
 	s.mux.Post("/api/auth/password", s.handleAuthSetPassword)
+	s.mux.Post("/api/auth/change-credentials", s.handleAuthChangeCredentials)
 	s.mux.Delete("/api/auth/users/{username}", s.handleAuthDeleteUser)
 	s.mux.Get("/api/auth/oidc/login", s.handleAuthOidcLogin)
 	s.mux.Get("/api/auth/oidc/callback", s.handleAuthOidcCallback)
@@ -243,6 +244,85 @@ func (s *Server) handleAuthSetPassword(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"success":  true,
 		"username": strings.TrimSpace(body.Username),
+	})
+}
+
+// handleAuthChangeCredentials lets the signed-in user change their own
+// username and/or password. It is deliberately not auth-exempt: the
+// middleware requires a session (and CSRF on cookie-authenticated mutations)
+// exactly like the other management endpoints, and this handler additionally
+// resolves the session itself so a loopback-bypass pass-through without a
+// token is still refused. The current password is required for any change.
+// On success all of the user's sessions are revoked (see
+// auth.ChangeCredentials), so the session cookie is cleared and the client
+// must sign in again with the new credentials. No password, hash, or token is
+// ever logged or returned.
+func (s *Server) handleAuthChangeCredentials(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		CurrentPassword string `json:"currentPassword"`
+		NewUsername     string `json:"newUsername"`
+		NewPassword     string `json:"newPassword"`
+		ConfirmPassword string `json:"confirmPassword"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeAuthError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	store := auth.GetStore()
+	token, _ := presentedToken(r)
+	sess, err := store.ValidateSession(token)
+	if err != nil {
+		writeAuthError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+
+	if body.CurrentPassword == "" {
+		writeAuthError(w, http.StatusBadRequest, "current password is required")
+		return
+	}
+	if body.NewPassword != "" && body.ConfirmPassword != body.NewPassword {
+		writeAuthError(w, http.StatusBadRequest, "new password and confirmation do not match")
+		return
+	}
+	if strings.TrimSpace(body.NewUsername) == "" && body.NewPassword == "" {
+		writeAuthError(w, http.StatusBadRequest, "enter a new username or a new password")
+		return
+	}
+
+	username, err := store.ChangeCredentials(sess.Username, body.CurrentPassword, body.NewUsername, body.NewPassword)
+	if err != nil {
+		switch {
+		case errors.Is(err, auth.ErrInvalidCredentials):
+			writeAuthError(w, http.StatusUnauthorized, "current password is incorrect")
+		case errors.Is(err, auth.ErrUsernameTaken):
+			writeAuthError(w, http.StatusConflict, err.Error())
+		case errors.Is(err, auth.ErrWeakPassword), errors.Is(err, auth.ErrInvalidUsername), errors.Is(err, auth.ErrNoCredentialChange):
+			writeAuthError(w, http.StatusBadRequest, err.Error())
+		default:
+			writeAuthError(w, http.StatusInternalServerError, "could not update credentials")
+		}
+		return
+	}
+
+	// Sessions were revoked by the store; drop the cookie and any persisted
+	// CLI token so no stale credential lingers.
+	clearPersistedSessionToken()
+	http.SetCookie(w, &http.Cookie{
+		Name:     SessionCookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   -1,
+	})
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"success":        true,
+		"username":       username,
+		"sessionRevoked": true,
 	})
 }
 

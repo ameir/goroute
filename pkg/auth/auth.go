@@ -61,6 +61,15 @@ var (
 
 	// ErrSessionNotFound is returned when a token does not map to a live session.
 	ErrSessionNotFound = errors.New("session not found or expired")
+
+	// ErrInvalidUsername is returned when a username fails ValidateUsername.
+	ErrInvalidUsername = errors.New("username must be 1-64 characters, start with a letter or digit, and contain only letters, digits, '.', '_' or '-'")
+
+	// ErrUsernameTaken is returned when a rename targets an existing account.
+	ErrUsernameTaken = errors.New("username is already taken")
+
+	// ErrNoCredentialChange is returned when neither username nor password changes.
+	ErrNoCredentialChange = errors.New("no changes provided: enter a new username or a new password")
 )
 
 // UserRecord is the persisted form of one account.
@@ -216,6 +225,112 @@ func (s *Store) DeleteUser(username string) error {
 	}
 
 	return s.RevokeUserSessions(username)
+}
+
+// ValidateUsername reports whether name is acceptable for a dashboard
+// account: 1-64 characters, starting with a letter or digit, containing only
+// letters, digits, '.', '_' or '-'. It is applied when a signed-in user
+// renames their account (ChangeCredentials); SetPassword stays permissive for
+// the CLI/bootstrap paths so an existing account is never stranded, and a
+// rename to the unchanged (legacy) name is allowed without re-validation.
+func ValidateUsername(name string) error {
+	if len(name) < 1 || len(name) > 64 {
+		return ErrInvalidUsername
+	}
+	for i, r := range name {
+		isAlnum := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+		if i == 0 {
+			if !isAlnum {
+				return ErrInvalidUsername
+			}
+			continue
+		}
+		if !isAlnum && r != '.' && r != '_' && r != '-' {
+			return ErrInvalidUsername
+		}
+	}
+	return nil
+}
+
+// ChangeCredentials renames the account and/or rotates its password after
+// verifying the current password. Empty newUsername keeps the current name and
+// empty newPassword keeps the current password; at least one must change.
+// The new password must satisfy MinPasswordLength and is bcrypt-hashed like
+// SetPassword. All validation and hashing happen before the single users-row
+// write, so a failed change leaves the stored credentials untouched. On
+// success every session for the old username is revoked (including the
+// caller's), so the user must sign in again with the new credentials; the
+// returned username is the effective name after the change.
+func (s *Store) ChangeCredentials(currentUsername, currentPassword, newUsername, newPassword string) (string, error) {
+	currentUsername = strings.TrimSpace(currentUsername)
+	target := strings.TrimSpace(newUsername)
+	if target == "" {
+		target = currentUsername
+	}
+
+	s.mu.Lock()
+	users, err := s.loadUsers()
+	if err != nil {
+		s.mu.Unlock()
+		return "", err
+	}
+	rec, ok := users[currentUsername]
+	if !ok {
+		s.mu.Unlock()
+		return "", ErrInvalidCredentials
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(rec.PasswordHash), []byte(currentPassword)); err != nil {
+		s.mu.Unlock()
+		return "", ErrInvalidCredentials
+	}
+
+	if target != currentUsername {
+		if err := ValidateUsername(target); err != nil {
+			s.mu.Unlock()
+			return "", err
+		}
+		if _, exists := users[target]; exists {
+			s.mu.Unlock()
+			return "", ErrUsernameTaken
+		}
+	}
+	if newPassword != "" && len(newPassword) < MinPasswordLength {
+		s.mu.Unlock()
+		return "", ErrWeakPassword
+	}
+	if target == currentUsername && newPassword == "" {
+		s.mu.Unlock()
+		return "", ErrNoCredentialChange
+	}
+
+	hash := rec.PasswordHash
+	if newPassword != "" {
+		h, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcryptCost)
+		if err != nil {
+			s.mu.Unlock()
+			return "", fmt.Errorf("hash password: %w", err)
+		}
+		hash = string(h)
+	}
+
+	rec.Username = target
+	rec.PasswordHash = hash
+	rec.UpdatedAt = time.Now().UTC()
+	if target != currentUsername {
+		delete(users, currentUsername)
+	}
+	users[target] = rec
+
+	if err := s.saveUsers(users); err != nil {
+		s.mu.Unlock()
+		return "", err
+	}
+	s.mu.Unlock()
+
+	// Best-effort, mirroring DeleteUser: sessions were minted under the old
+	// name, so revoke them all. The caller must sign in again.
+	_ = s.RevokeUserSessions(currentUsername)
+	return target, nil
 }
 
 // Authenticate verifies a username/password pair and returns the account name.

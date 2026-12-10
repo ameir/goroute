@@ -114,6 +114,143 @@ func TestPasswordRotationInvalidatesOldPassword(t *testing.T) {
 	}
 }
 
+func TestChangeCredentialsUsernameOnly(t *testing.T) {
+	s := newTestStore(t)
+	if err := s.SetPassword("admin", "correct-horse-battery"); err != nil {
+		t.Fatalf("SetPassword: %v", err)
+	}
+	sess, err := s.CreateSession("admin")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	got, err := s.ChangeCredentials("admin", "correct-horse-battery", "alice", "")
+	if err != nil {
+		t.Fatalf("ChangeCredentials: %v", err)
+	}
+	if got != "alice" {
+		t.Fatalf("returned username = %q, want alice", got)
+	}
+	if _, err := s.Authenticate("admin", "correct-horse-battery"); err != ErrInvalidCredentials {
+		t.Fatalf("old username still authenticates: %v", err)
+	}
+	if _, err := s.Authenticate("alice", "correct-horse-battery"); err != nil {
+		t.Fatalf("new username with unchanged password rejected: %v", err)
+	}
+	// The pre-change session must not survive a credential change.
+	if _, err := s.ValidateSession(sess.Token); err != ErrSessionNotFound {
+		t.Fatalf("pre-change session still valid: %v", err)
+	}
+	names := s.ListUsernames()
+	if len(names) != 1 || names[0] != "alice" {
+		t.Fatalf("ListUsernames = %v, want [alice]", names)
+	}
+}
+
+func TestChangeCredentialsPasswordOnly(t *testing.T) {
+	s := newTestStore(t)
+	if err := s.SetPassword("admin", "correct-horse-battery"); err != nil {
+		t.Fatalf("SetPassword: %v", err)
+	}
+	sess, err := s.CreateSession("admin")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	other, err := s.CreateSession("admin")
+	if err != nil {
+		t.Fatalf("CreateSession other: %v", err)
+	}
+
+	got, err := s.ChangeCredentials("admin", "correct-horse-battery", "", "a-brand-new-password")
+	if err != nil {
+		t.Fatalf("ChangeCredentials: %v", err)
+	}
+	if got != "admin" {
+		t.Fatalf("returned username = %q, want admin", got)
+	}
+	if _, err := s.Authenticate("admin", "correct-horse-battery"); err != ErrInvalidCredentials {
+		t.Fatalf("old password still valid: %v", err)
+	}
+	if _, err := s.Authenticate("admin", "a-brand-new-password"); err != nil {
+		t.Fatalf("new password rejected: %v", err)
+	}
+	// Every session is revoked, not just the caller's.
+	for _, tok := range []string{sess.Token, other.Token} {
+		if _, err := s.ValidateSession(tok); err != ErrSessionNotFound {
+			t.Fatalf("session survived password change: %v", err)
+		}
+	}
+}
+
+func TestChangeCredentialsWrongCurrentPasswordLeavesCredentialsUnchanged(t *testing.T) {
+	s := newTestStore(t)
+	if err := s.SetPassword("admin", "correct-horse-battery"); err != nil {
+		t.Fatalf("SetPassword: %v", err)
+	}
+
+	if _, err := s.ChangeCredentials("admin", "not-the-password", "alice", "a-brand-new-password"); err != ErrInvalidCredentials {
+		t.Fatalf("wrong current password = %v, want ErrInvalidCredentials", err)
+	}
+	if _, err := s.Authenticate("admin", "correct-horse-battery"); err != nil {
+		t.Fatalf("credentials changed despite rejection: %v", err)
+	}
+	if _, err := s.Authenticate("alice", "a-brand-new-password"); err != ErrInvalidCredentials {
+		t.Fatalf("rejected rename created an account: %v", err)
+	}
+}
+
+func TestChangeCredentialsValidation(t *testing.T) {
+	s := newTestStore(t)
+	if err := s.SetPassword("admin", "correct-horse-battery"); err != nil {
+		t.Fatalf("SetPassword: %v", err)
+	}
+	if err := s.SetPassword("alice", "another-good-password"); err != nil {
+		t.Fatalf("SetPassword alice: %v", err)
+	}
+
+	cases := []struct {
+		name        string
+		newUsername string
+		newPassword string
+		wantErr     error
+	}{
+		{"taken username", "alice", "", ErrUsernameTaken},
+		{"invalid username chars", "bad name!", "", ErrInvalidUsername},
+		{"invalid username leading dash", "-alice", "", ErrInvalidUsername},
+		{"invalid username too long", strings.Repeat("a", 65), "", ErrInvalidUsername},
+		{"weak new password", "", "short", ErrWeakPassword},
+		{"no change", "", "", ErrNoCredentialChange},
+		{"no change same name", "admin", "", ErrNoCredentialChange},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := s.ChangeCredentials("admin", "correct-horse-battery", tc.newUsername, tc.newPassword); err != tc.wantErr {
+				t.Fatalf("ChangeCredentials = %v, want %v", err, tc.wantErr)
+			}
+			// A failed change leaves both accounts untouched.
+			if _, err := s.Authenticate("admin", "correct-horse-battery"); err != nil {
+				t.Fatalf("admin credentials changed on rejected update: %v", err)
+			}
+			if _, err := s.Authenticate("alice", "another-good-password"); err != nil {
+				t.Fatalf("alice credentials changed on rejected update: %v", err)
+			}
+		})
+	}
+}
+
+func TestValidateUsername(t *testing.T) {
+	for _, ok := range []string{"admin", "alice", "root", "a", "user.name-1_x", strings.Repeat("a", 64)} {
+		if err := ValidateUsername(ok); err != nil {
+			t.Fatalf("ValidateUsername(%q) = %v, want nil", ok, err)
+		}
+	}
+	for _, bad := range []string{"", ".hidden", "-dash", "has space", "slash/name", "snowman-☃", strings.Repeat("a", 65)} {
+		if err := ValidateUsername(bad); err != ErrInvalidUsername {
+			t.Fatalf("ValidateUsername(%q) = %v, want ErrInvalidUsername", bad, err)
+		}
+	}
+}
+
 func TestSessionLifecycle(t *testing.T) {
 	s := newTestStore(t)
 	if err := s.SetPassword("admin", "correct-horse-battery"); err != nil {

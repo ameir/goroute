@@ -1,11 +1,13 @@
 'use client';
 
 import React, { useState } from 'react';
-import { Zap, Lock, User, AlertTriangle, ArrowRight, Eye, EyeOff } from 'lucide-react';
+import { Zap, Lock, User, AlertTriangle, ArrowRight, Eye, EyeOff, CheckCircle2 } from 'lucide-react';
 
 export interface LoginScreenProps {
   /** Called with the session payload after a successful sign-in. */
   onSuccess: (session: { username: string; csrfToken: string }) => void;
+  /** Optional notice shown above the form, e.g. after a credential change. */
+  notice?: string | null;
 }
 
 /**
@@ -15,7 +17,7 @@ export interface LoginScreenProps {
  * required and no valid session exists. The session itself lives in an
  * HttpOnly cookie set by the server, so nothing sensitive is kept here.
  */
-export default function LoginScreen({ onSuccess }: LoginScreenProps) {
+export default function LoginScreen({ onSuccess, notice }: LoginScreenProps) {
   const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -73,6 +75,13 @@ export default function LoginScreen({ onSuccess }: LoginScreenProps) {
           onSubmit={handleSubmit}
           className="liquid-card space-y-4 p-6"
         >
+          {notice && (
+            <div className="flex items-start gap-2 rounded-lg border border-emerald-500/20 bg-emerald-500/10 px-3 py-2.5 text-xs text-emerald-600 dark:text-emerald-400">
+              <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>{notice}</span>
+            </div>
+          )}
+
           <div>
             <label
               htmlFor="login-username"
