@@ -157,6 +157,13 @@ func (p *Provider) doResponses(req *providers.ChatRequest) (io.ReadCloser, bool,
 	defer resp.Body.Close()
 	text, err := responsesTextFromSSE(resp.Body)
 	if err != nil {
+		// A failed Responses stream must surface as an error, not a fake
+		// stop completion: pass through its status/body when carried, else
+		// 502 with the upstream detail (Responses errors usually carry only
+		// string codes, no HTTP status).
+		if body, status, ok := sseErrorResponse(err); ok {
+			return io.NopCloser(bytes.NewReader(body)), false, status, nil
+		}
 		return nil, false, http.StatusBadGateway, err
 	}
 	created := int(time.Now().Unix())
@@ -409,12 +416,32 @@ func responsesTextFromSSE(r io.Reader) (string, error) {
 			}
 			continue
 		}
+		// Generic error events ({"type":"error",...} or a top-level "error")
+		// are upstream failures, not completions.
+		if serr := sseErrorFromEvent(ev, data); serr != nil {
+			return "", serr
+		}
 		switch ev["type"] {
 		case "response.output_text.delta":
 			if d, ok := ev["delta"].(string); ok {
 				b.WriteString(d)
 			}
-		case "response.completed", "response.failed", "response.incomplete":
+		case "response.failed":
+			// Same fake-stop flaw as the chat collapse path: propagate the
+			// upstream failure instead of returning partial text as success.
+			status := 0
+			if resp, ok := ev["response"].(map[string]interface{}); ok {
+				status = sseStatusFromMap(resp)
+			}
+			return "", &sseUpstreamError{
+				Status: status,
+				Body:   []byte(data),
+				Msg:    responsesEventError(ev),
+			}
+		case "response.completed", "response.incomplete":
+			// Completed is a normal stop. Incomplete is a truncation with
+			// usable partial text (the streaming translator likewise ends it
+			// with length/stop, not error), so it is not an upstream failure.
 			return b.String(), nil
 		}
 		if err != nil {

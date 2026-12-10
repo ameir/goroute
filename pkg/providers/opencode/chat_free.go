@@ -3,9 +3,12 @@ package opencode
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -42,9 +45,11 @@ func harnessPromptPresent(messages []providers.ChatMessage, prompt string) bool 
 }
 
 // toChatTools converts harness tool definitions into chat-completions form
-// {"type":"function","function":{"name","description","parameters"}}. The
-// harness stores tools in the flat Responses form ({"type":"function",
+// {"type":"function","function":{"name","description","parameters","strict"}}.
+// The harness stores tools in the flat Responses form ({"type":"function",
 // "name":...}); definitions already in chat form are passed through unchanged.
+// Standard function fields are preserved when present (including an explicit
+// "strict":false, which the captured CLI tools carry).
 func toChatTools(tools []interface{}) []interface{} {
 	if len(tools) == 0 {
 		return nil
@@ -70,7 +75,14 @@ func toChatTools(tools []interface{}) []interface{} {
 		if params, ok := tm["parameters"]; ok {
 			fn["parameters"] = params
 		}
-		out = append(out, map[string]interface{}{"type": "function", "function": fn})
+		if strict, ok := tm["strict"]; ok {
+			fn["strict"] = strict
+		}
+		typ := "function"
+		if tv, ok := tm["type"].(string); ok && tv != "" {
+			typ = tv
+		}
+		out = append(out, map[string]interface{}{"type": typ, "function": fn})
 	}
 	return out
 }
@@ -109,29 +121,169 @@ type chatToolCall struct {
 	arguments strings.Builder
 }
 
+// sseUpstreamError carries a mid-stream SSE error event from upstream. The
+// collapse paths return it instead of synthesizing a fake successful
+// completion, so non-streaming callers see the upstream failure.
+type sseUpstreamError struct {
+	// Status is the HTTP status carried by the error event, or 0 when the
+	// event carries none (callers then default to 502).
+	Status int
+	// Body is the raw upstream error payload, used as the response body.
+	Body []byte
+	// Msg is the extracted upstream error message.
+	Msg string
+}
+
+func (e *sseUpstreamError) Error() string {
+	if e.Status > 0 {
+		return fmt.Sprintf("upstream SSE error (status %d): %s", e.Status, e.Msg)
+	}
+	return "upstream SSE error: " + e.Msg
+}
+
+// sseStatusValue extracts an HTTP error status (400-599) from a decoded JSON
+// value, accepting numbers and numeric strings; anything else yields 0.
+func sseStatusValue(v interface{}) int {
+	var n int
+	switch x := v.(type) {
+	case float64:
+		n = int(x)
+	case int:
+		n = x
+	case string:
+		parsed, err := strconv.Atoi(strings.TrimSpace(x))
+		if err != nil {
+			return 0
+		}
+		n = parsed
+	default:
+		return 0
+	}
+	if n >= 400 && n <= 599 {
+		return n
+	}
+	return 0
+}
+
+// sseStatusFromMap looks for an HTTP status in m["status"/"status_code"/"code"]
+// or in a nested m["error"] object carrying the same keys.
+func sseStatusFromMap(m map[string]interface{}) int {
+	if m == nil {
+		return 0
+	}
+	for _, k := range []string{"status", "status_code", "code"} {
+		if s := sseStatusValue(m[k]); s != 0 {
+			return s
+		}
+	}
+	if inner, ok := m["error"].(map[string]interface{}); ok {
+		for _, k := range []string{"status", "status_code", "code"} {
+			if s := sseStatusValue(inner[k]); s != 0 {
+				return s
+			}
+		}
+	}
+	return 0
+}
+
+func sseErrorMessage(errVal interface{}, ev map[string]interface{}) string {
+	if m, ok := errVal.(map[string]interface{}); ok {
+		if s, _ := m["message"].(string); s != "" {
+			return s
+		}
+	}
+	if s, ok := errVal.(string); ok && s != "" {
+		return s
+	}
+	if s, _ := ev["message"].(string); s != "" {
+		return s
+	}
+	return "upstream stream error"
+}
+
+// sseErrorFromEvent reports whether a decoded SSE payload is an upstream error
+// event: a non-null top-level "error" field or a {"type":"error"} event.
+func sseErrorFromEvent(ev map[string]interface{}, raw string) *sseUpstreamError {
+	errVal, hasErr := ev["error"]
+	typ, _ := ev["type"].(string)
+	if !(hasErr && errVal != nil) && typ != "error" {
+		return nil
+	}
+	return &sseUpstreamError{
+		Status: sseStatusFromMap(ev),
+		Body:   []byte(raw),
+		Msg:    sseErrorMessage(errVal, ev),
+	}
+}
+
+func sseErrorBody(msg string) []byte {
+	if msg == "" {
+		msg = "upstream stream error"
+	}
+	b, _ := json.Marshal(map[string]interface{}{
+		"error": map[string]interface{}{"message": msg, "type": "upstream_error"},
+	})
+	return b
+}
+
+// sseErrorResponse maps a typed SSE upstream error to the (body, status) pair
+// a non-streaming caller should receive: the upstream status/body when the
+// error event carried a status, otherwise 502 with the upstream detail.
+func sseErrorResponse(err error) ([]byte, int, bool) {
+	var se *sseUpstreamError
+	if !errors.As(err, &se) {
+		return nil, 0, false
+	}
+	status := se.Status
+	if status == 0 {
+		status = http.StatusBadGateway
+	}
+	body := se.Body
+	if len(body) == 0 {
+		body = sseErrorBody(se.Msg)
+	}
+	return body, status, true
+}
+
 // chatCompletionFromSSE collects a chat-completions SSE stream into a single
 // chat.completion JSON object, so a non-streaming caller sees a normal response
-// while upstream still receives stream=true (the free-tier gate).
+// while upstream still receives stream=true (the free-tier gate). A mid-stream
+// upstream error event is returned as an *sseUpstreamError rather than being
+// collapsed into a fake successful completion.
 func chatCompletionFromSSE(r io.Reader, model string) ([]byte, error) {
 	reader := bufio.NewReaderSize(r, 64*1024)
 	var (
-		content   strings.Builder
-		reasoning strings.Builder
-		finish    string
-		chunkID   string
-		created   int
-		usage     map[string]interface{}
-		byIndex   = map[int]*chatToolCall{}
+		content      strings.Builder
+		reasoning    strings.Builder
+		finish       string
+		chunkID      string
+		created      int
+		usage        map[string]interface{}
+		byIndex      = map[int]*chatToolCall{}
+		pendingEvent string
 	)
 
 	for {
 		line, err := reader.ReadString('\n')
 		trimmed := strings.TrimRight(line, "\r\n")
+		if strings.HasPrefix(trimmed, "event:") {
+			pendingEvent = strings.TrimSpace(strings.TrimPrefix(trimmed, "event:"))
+		}
 		if strings.HasPrefix(trimmed, "data:") {
 			data := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
 			if data != "" && data != "[DONE]" {
 				var ev map[string]interface{}
 				if json.Unmarshal([]byte(data), &ev) == nil {
+					if serr := sseErrorFromEvent(ev, data); serr != nil {
+						return nil, serr
+					}
+					if pendingEvent == "error" {
+						return nil, &sseUpstreamError{
+							Status: sseStatusFromMap(ev),
+							Body:   []byte(data),
+							Msg:    sseErrorMessage(ev["error"], ev),
+						}
+					}
 					if id, ok := ev["id"].(string); ok && id != "" {
 						chunkID = id
 					}
@@ -151,8 +303,11 @@ func chatCompletionFromSSE(r io.Reader, model string) ([]byte, error) {
 							}
 						}
 					}
+				} else if pendingEvent == "error" {
+					return nil, &sseUpstreamError{Body: sseErrorBody(data), Msg: data}
 				}
 			}
+			pendingEvent = ""
 		}
 		if len(line) == 0 && err != nil {
 			if err == io.EOF {

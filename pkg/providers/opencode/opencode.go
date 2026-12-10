@@ -860,6 +860,12 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 			defer resp.Body.Close()
 			consolidated, err := chatCompletionFromSSE(resp.Body, req.Model)
 			if err != nil {
+				// A mid-stream upstream error must surface as an error, not a
+				// fake successful completion: pass through its status/body
+				// when carried, else 502 with the upstream detail.
+				if body, status, ok := sseErrorResponse(err); ok {
+					return io.NopCloser(bytes.NewReader(body)), false, status, nil
+				}
 				return nil, false, http.StatusBadGateway, err
 			}
 			return io.NopCloser(bytes.NewReader(consolidated)), false, resp.StatusCode, nil
