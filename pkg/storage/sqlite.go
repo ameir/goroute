@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -204,6 +205,32 @@ func (s *DBStore) SaveCombo(name, strategy, targetsJSON string) error {
 	`
 	_, err := s.db.Exec(query, name, strategy, targetsJSON)
 	return err
+}
+
+// SaveComboIfAbsent inserts a combo only when its name is still free.
+// Unlike SaveCombo (an upsert used by the edit path) it never overwrites an
+// existing combo: when the name is taken it reports (false, nil) so callers
+// such as combo duplication can retry with the next available name instead
+// of clobbering another combo created in the meantime.
+func (s *DBStore) SaveComboIfAbsent(name, strategy, targetsJSON string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	res, err := s.db.Exec(`
+	INSERT INTO combos (name, strategy, targets_json)
+	VALUES (?, ?, ?)
+	`, name, strategy, targetsJSON)
+	if err != nil {
+		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+			return false, nil
+		}
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 // GetCombos loads all combos from SQLite.

@@ -73,9 +73,14 @@ type Server struct {
 	dashboardActive    atomic.Bool
 	authLoopbackBypass atomic.Bool
 	mux                *chi.Mux
-	cfgPath            atomic.Pointer[string]
-	storePath          atomic.Pointer[string]
-	startTime          time.Time
+	// duplicateComboMu serializes combo duplication so name selection, the
+	// insert-if-absent in SQLite, and the config.yaml backup stay consistent
+	// under concurrent requests. The storage-level insert-if-absent remains
+	// the final guard against writers outside this handler (e.g. SaveCombo).
+	duplicateComboMu stdsync.Mutex
+	cfgPath          atomic.Pointer[string]
+	storePath        atomic.Pointer[string]
+	startTime        time.Time
 }
 
 func (s *Server) SetConfigPaths(cfgPath, storePath string) {
@@ -328,6 +333,7 @@ func (s *Server) setupRoutes() {
 	s.mux.Get("/api/combos", s.handleListCombos)
 	s.mux.Post("/api/combos", s.handleSaveCombo)
 	s.mux.Delete("/api/combos/{name}", s.handleDeleteCombo)
+	s.mux.Post("/api/combos/{name}/duplicate", s.handleDuplicateCombo)
 	s.mux.Post("/api/combos/{name}/test", s.handleTestCombo)
 	s.mux.Get("/api/rtk/filters", s.handleListRTKFilters)
 	s.mux.Post("/api/rtk/test", s.handleTestRTKFilter)
@@ -6349,6 +6355,211 @@ func (s *Server) handleDeleteCombo(w http.ResponseWriter, r *http.Request) {
 		"status":  "ok",
 		"deleted": name,
 	})
+}
+
+// maxDuplicateComboAttempts bounds how many candidate names duplication tries
+// ("<base>-copy", "<base>-copy-2", ..., "<base>-copy-N") before giving up with
+// a conflict error instead of creating yet another combo forever.
+const maxDuplicateComboAttempts = 100
+
+// comboDuplicateBase returns the name duplication numbering is based on.
+//
+// Rule: one trailing "-copy" or "-copy-<digits>" suffix is stripped (when a
+// non-empty base remains), so duplicating a copy increments the numbering on
+// the original base instead of stacking suffixes:
+//   - "salam"       -> base "salam"       -> "salam-copy", "salam-copy-2", ...
+//   - "salam-copy"  -> base "salam"       -> next free "salam-copy-N"
+//   - "salam-copy-2"-> base "salam"       -> next free "salam-copy-N"
+//
+// Names that merely contain "-copy" elsewhere ("my-copy-cat", "a-copy-x") are
+// left untouched and simply gain a "-copy" suffix of their own.
+func comboDuplicateBase(name string) string {
+	if i := strings.LastIndex(name, "-copy-"); i > 0 {
+		suffix := name[i+len("-copy-"):]
+		allDigits := suffix != ""
+		for _, c := range suffix {
+			if c < '0' || c > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			return name[:i]
+		}
+	}
+	if strings.HasSuffix(name, "-copy") {
+		if base := strings.TrimSuffix(name, "-copy"); base != "" {
+			return base
+		}
+	}
+	return name
+}
+
+// nextDuplicateComboName picks the first "<base>-copy" / "<base>-copy-N" name
+// (N starting at 2) that is not in existing, trying at most maxAttempts
+// candidates. existing must hold the currently persisted combo names; combo
+// names are unique by exact match (SQLite PRIMARY KEY / config.yaml), which
+// is the same rule the create path relies on. The derived candidate inherits
+// the source's validity, satisfying the create path's rules (non-empty name).
+func nextDuplicateComboName(source string, existing map[string]bool, maxAttempts int) (string, error) {
+	if source == "" {
+		return "", fmt.Errorf("combo name required")
+	}
+	if maxAttempts <= 0 {
+		return "", fmt.Errorf("invalid duplicate attempt limit %d", maxAttempts)
+	}
+	base := comboDuplicateBase(source)
+	if base == "" {
+		return "", fmt.Errorf("combo name %q has no valid duplicate base", source)
+	}
+	for i := 1; i <= maxAttempts; i++ {
+		candidate := base + "-copy"
+		if i > 1 {
+			candidate = fmt.Sprintf("%s-copy-%d", base, i)
+		}
+		if !existing[candidate] {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("no available duplicate name for combo %q within %d attempts", source, maxAttempts)
+}
+
+// handleDuplicateCombo creates a new combo identical to an existing one
+// (same strategy and targets, deep-copied server-side from persisted state —
+// the client only names the source) under the next free "-copy" name. It
+// mirrors handleSaveCombo: SQLite first, config.yaml as backup, then Reload.
+// A name taken between selection and insert surfaces as a retry with the
+// next candidate (insert-if-absent, never an overwrite); running out of
+// candidates is a 409 and leaves every existing combo untouched.
+func (s *Server) handleDuplicateCombo(w http.ResponseWriter, r *http.Request) {
+	s.duplicateComboMu.Lock()
+	defer s.duplicateComboMu.Unlock()
+
+	name := chi.URLParam(r, "name")
+	if strings.TrimSpace(name) == "" {
+		http.Error(w, "combo name required", http.StatusBadRequest)
+		return
+	}
+
+	home, _ := os.UserHomeDir()
+	cfgPath := s.configPath()
+	if cfgPath == "" {
+		cfgPath = filepath.Join(home, ".goroute", "config.yaml")
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		cfg = config.DefaultConfig()
+	}
+
+	// Resolve the source from persisted state with the same precedence as
+	// handleListCombos (SQLite first, config.yaml fallback), and collect the
+	// union of persisted names from both stores so the chosen copy name can
+	// never overwrite a combo that exists in either one.
+	existing := make(map[string]bool)
+	var source *config.ComboConfig
+	if dbCombos, dbErr := storage.GetDB().GetCombos(); dbErr == nil {
+		for _, raw := range dbCombos {
+			dbName, _ := raw["name"].(string)
+			dbStrategy, _ := raw["strategy"].(string)
+			var targets []config.ComboTarget
+			if tBytes, mErr := json.Marshal(raw["targets"]); mErr == nil {
+				_ = json.Unmarshal(tBytes, &targets)
+			}
+			existing[dbName] = true
+			if dbName == name && source == nil {
+				c := config.ComboConfig{Name: dbName, Strategy: dbStrategy, Targets: targets}
+				source = &c
+			}
+		}
+	}
+	for _, c := range cfg.Combos {
+		existing[c.Name] = true
+		if c.Name == name && source == nil {
+			cc := c
+			source = &cc
+		}
+	}
+	if source == nil {
+		http.Error(w, "combo not found: "+name, http.StatusNotFound)
+		return
+	}
+	// Respect the create path's validation: a combo needs at least one target.
+	if len(source.Targets) == 0 {
+		http.Error(w, "combo has no targets: "+name, http.StatusBadRequest)
+		return
+	}
+
+	strategy := source.Strategy
+	if strategy == "" {
+		strategy = "failover"
+	}
+	targets := append([]config.ComboTarget(nil), source.Targets...)
+	tJSON, err := json.Marshal(targets)
+	if err != nil {
+		http.Error(w, "marshal targets failed: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	for attempt := 0; attempt < maxDuplicateComboAttempts; attempt++ {
+		candidate, nErr := nextDuplicateComboName(name, existing, maxDuplicateComboAttempts)
+		if nErr != nil {
+			http.Error(w, nErr.Error(), http.StatusConflict)
+			return
+		}
+
+		// Insert-if-absent: if a writer outside this handler took the name
+		// since the snapshot above, retry with the next candidate instead of
+		// overwriting that combo (SaveCombo would upsert).
+		inserted, iErr := storage.GetDB().SaveComboIfAbsent(candidate, strategy, string(tJSON))
+		if iErr != nil {
+			http.Error(w, "sqlite save failed: "+iErr.Error(), http.StatusInternalServerError)
+			return
+		}
+		if !inserted {
+			existing[candidate] = true
+			continue
+		}
+
+		newCombo := config.ComboConfig{Name: candidate, Strategy: strategy, Targets: targets}
+
+		// Persist to config.yaml as backup, re-reading it first so a combo
+		// created concurrently is not clobbered. If the name unexpectedly
+		// exists there, roll back the SQLite row and retry with the next name.
+		freshCfg, loadErr := config.Load(cfgPath)
+		if loadErr != nil {
+			freshCfg = config.DefaultConfig()
+		}
+		nameTaken := false
+		for _, c := range freshCfg.Combos {
+			if c.Name == candidate {
+				nameTaken = true
+				break
+			}
+		}
+		if nameTaken {
+			_ = storage.GetDB().DeleteCombo(candidate)
+			existing[candidate] = true
+			continue
+		}
+		freshCfg.Combos = append(freshCfg.Combos, newCombo)
+		if saveErr := freshCfg.Save(cfgPath); saveErr != nil {
+			_ = storage.GetDB().DeleteCombo(candidate)
+			http.Error(w, "persist duplicate combo failed: "+saveErr.Error(), http.StatusInternalServerError)
+			return
+		}
+
+		s.Reload()
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"status":          "ok",
+			"combo":           newCombo,
+			"duplicated_from": name,
+		})
+		return
+	}
+
+	http.Error(w, fmt.Sprintf("could not create a unique duplicate name for combo %q", name), http.StatusConflict)
 }
 
 func (s *Server) handleTestCombo(w http.ResponseWriter, r *http.Request) {

@@ -211,6 +211,7 @@ export default function GoRouteDashboard() {
   const [newComboName, setNewComboName] = useState('');
   const [newComboStrategy, setNewComboStrategy] = useState('failover');
   const [editingComboName, setEditingComboName] = useState('');
+  const [duplicatingComboName, setDuplicatingComboName] = useState('');
   const [partnerOAuth, setPartnerOAuth] = useState<any>(null);
   const partnerPollRef = useRef<any>(null);
   const [comboSteps, setComboSteps] = useState<{ provider: string; model: string }[]>([
@@ -1230,6 +1231,27 @@ wire_api = "responses"`;
       }
     } catch (e: any) {
       showToast(`Delete failed: ${e.message}`);
+    }
+  };
+
+  const handleDuplicateCombo = async (comboName: string) => {
+    if (duplicatingComboName) return;
+    setDuplicatingComboName(comboName);
+    try {
+      const res = await apiFetch(`/api/combos/${encodeURIComponent(comboName)}/duplicate`, { method: 'POST' });
+      const text = await res.text();
+      let data: any = {};
+      try { data = text ? JSON.parse(text) : {}; } catch {}
+      if (!res.ok) {
+        throw new Error(data.error || text || `HTTP ${res.status}`);
+      }
+      const newName = data.combo?.name;
+      showToast(newName ? `Combo ${comboName} duplicated as ${newName}` : `Combo ${comboName} duplicated`);
+      fetchAllData();
+    } catch (e: any) {
+      showToast(`Duplicate failed: ${e.message}`);
+    } finally {
+      setDuplicatingComboName('');
     }
   };
 
@@ -3673,6 +3695,14 @@ wire_api = "responses"`;
                     </div>
 
                     <div className="mt-5 flex items-center justify-end gap-2">
+                      <button
+                        onClick={() => handleDuplicateCombo(c.name)}
+                        disabled={duplicatingComboName === c.name}
+                        className="flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed transition"
+                        title="Duplicate Combo"
+                      >
+                        <Copy className="h-3 w-3" /> {duplicatingComboName === c.name ? 'Duplicating…' : 'Duplicate'}
+                      </button>
                       <button
                         onClick={() => {
                           setPlaygroundModel(c.name);
