@@ -69,3 +69,40 @@ func TestSanitizeMaxCompletionTokensNormalization(t *testing.T) {
 		t.Fatalf("muse MaxTokens=%v, want floored %d", muse.MaxTokens, providers.MuseMinOutputTokens)
 	}
 }
+
+// TestSanitizeStreamOptionsScopedToOpenCode: ChatRequest.StreamOptions
+// exists for the opencode lane's synthesis, so a caller-supplied
+// stream_options is preserved only for provider type "opencode" and
+// stripped for every other provider (restoring the pre-field drop
+// behavior outside that lane).
+func TestSanitizeStreamOptionsScopedToOpenCode(t *testing.T) {
+	so := map[string]interface{}{"include_usage": true}
+	cases := []struct {
+		name         string
+		providerID   string
+		providerType string
+		wantKept     bool
+	}{
+		{"opencode lane keeps caller stream_options", "opencode", "opencode", true},
+		{"openai strips", "custom-openai", "openai", false},
+		{"codex strips", "codex", "codex", false},
+		{"antigravity strips", "antigravity", "antigravity", false},
+		{"opencode-cli strips (does not marshal ChatRequest)", "opencode-cli", "opencode-cli", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &providers.ChatRequest{
+				Model:         "some-model",
+				Messages:      []providers.ChatMessage{{Role: "user", Content: "hi"}},
+				StreamOptions: so,
+			}
+			SanitizeChatRequest(tc.providerID, tc.providerType, req)
+			if tc.wantKept && req.StreamOptions == nil {
+				t.Fatalf("StreamOptions stripped for %s, want kept", tc.providerType)
+			}
+			if !tc.wantKept && req.StreamOptions != nil {
+				t.Fatalf("StreamOptions = %v for %s, want stripped", req.StreamOptions, tc.providerType)
+			}
+		})
+	}
+}

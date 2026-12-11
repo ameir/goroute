@@ -25,6 +25,19 @@ func SanitizeChatRequest(providerID, providerType string, req *providers.ChatReq
 	// Translate reasoning_effort and thinking parameters (OmniRoute parity: providers/xai/thinking.ts)
 	TranslateThinking(providerID, providerType, req)
 
+	// StreamOptions scope: the shared ChatRequest field exists for the
+	// opencode lane (its anonymous free-chat synthesis sets
+	// stream_options.include_usage). A caller-supplied stream_options
+	// must not leak to every other provider — before the field existed
+	// it was silently dropped there, and several upstreams reject or
+	// mishandle it. The router clones the request per target and runs
+	// this sanitizer on every dispatch path, so stripping here scopes
+	// it cleanly; within the opencode lane a caller value passes
+	// through to the OpenAI-compatible upstream.
+	if !strings.EqualFold(providerType, "opencode") {
+		req.StreamOptions = nil
+	}
+
 	modelLower := strings.ToLower(req.Model)
 
 	// 1. Temperature & Sampling rules

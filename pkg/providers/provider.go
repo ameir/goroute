@@ -71,7 +71,10 @@ type ChatRequest struct {
 	ToolChoice          interface{}   `json:"tool_choice,omitempty"`
 	// StreamOptions mirrors OpenAI's stream_options (e.g.
 	// {"include_usage":true}); the OpenCode CLI sends it on streamed
-	// requests. Nil for providers/callers that do not set it.
+	// requests. Its producer is the opencode anonymous-lane synthesis;
+	// translator.SanitizeChatRequest strips a caller-supplied value
+	// for every non-opencode provider type so it is not forwarded
+	// everywhere by virtue of living on this shared struct.
 	StreamOptions    interface{} `json:"stream_options,omitempty"`
 	ReasoningEffort  string      `json:"reasoning_effort,omitempty"`
 	Thinking         interface{} `json:"thinking,omitempty"`
