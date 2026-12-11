@@ -227,6 +227,96 @@ func TestAnonymousMaxTokensPreserved(t *testing.T) {
 	}
 }
 
+// Caller-supplied stream_options must survive anonymous free-lane
+// shaping: include_usage is defaulted true only when the caller did not
+// specify it, so an explicit false wins (like caller budgets), and
+// unknown caller keys are preserved. The authenticated lane never
+// synthesizes or rewrites stream_options.
+func TestAnonymousStreamOptionsPreserved(t *testing.T) {
+	harness := harnessConfig{prompt: "P"}
+
+	// Explicit include_usage:false + an unknown key survive verbatim,
+	// on both the shaped-request and marshaled-payload paths.
+	caller := map[string]interface{}{"include_usage": false, "other_key": "x"}
+	req := &providers.ChatRequest{
+		Model:         "hy4-flash-free",
+		Messages:      []providers.ChatMessage{{Role: "user", Content: "hi"}},
+		StreamOptions: caller,
+	}
+	got := buildFreeLaneChatRequest(req, harness, true)
+	so, ok := got.StreamOptions.(map[string]interface{})
+	if !ok {
+		t.Fatalf("StreamOptions = %T %v, want map", got.StreamOptions, got.StreamOptions)
+	}
+	if so["include_usage"] != false {
+		t.Errorf("include_usage = %v, want caller false preserved", so["include_usage"])
+	}
+	if so["other_key"] != "x" {
+		t.Errorf("other_key = %v, want caller x preserved", so["other_key"])
+	}
+	if len(so) != 2 {
+		t.Errorf("stream_options = %v, want exactly the caller keys", so)
+	}
+	if len(caller) != 2 || caller["include_usage"] != false {
+		t.Errorf("caller map mutated by shaping: %v", caller)
+	}
+	payload, err := freeLaneChatPayload(req, harness, true)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var body map[string]interface{}
+	if err := json.Unmarshal(payload, &body); err != nil {
+		t.Fatalf("decode payload: %v", err)
+	}
+	pm := body["stream_options"].(map[string]interface{})
+	if pm["include_usage"] != false || pm["other_key"] != "x" || len(pm) != 2 {
+		t.Errorf("payload stream_options = %v, want caller keys verbatim", pm)
+	}
+
+	// Caller keys without include_usage gain the anonymous default, and
+	// the caller map itself is not mutated to add it.
+	caller2 := map[string]interface{}{"other_key": "x"}
+	req2 := &providers.ChatRequest{
+		Model:         "hy4-flash-free",
+		Messages:      []providers.ChatMessage{{Role: "user", Content: "hi"}},
+		StreamOptions: caller2,
+	}
+	got2 := buildFreeLaneChatRequest(req2, harness, true)
+	so2, _ := got2.StreamOptions.(map[string]interface{})
+	if so2["include_usage"] != true || so2["other_key"] != "x" {
+		t.Errorf("stream_options = %v, want include_usage defaulted true, other_key preserved", so2)
+	}
+	if _, present := caller2["include_usage"]; present {
+		t.Errorf("caller map mutated by shaping: %v", caller2)
+	}
+
+	// Absent stream_options still gets include_usage:true on the
+	// anonymous lane.
+	got3 := buildFreeLaneChatRequest(&providers.ChatRequest{
+		Model:    "hy4-flash-free",
+		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+	}, harness, true)
+	so3, _ := got3.StreamOptions.(map[string]interface{})
+	if so3["include_usage"] != true || len(so3) != 1 {
+		t.Errorf("stream_options = %v, want exactly include_usage=true", so3)
+	}
+
+	// Authenticated lane unchanged: caller value passes through with no
+	// synthesis or rewrite, and absent stays absent.
+	gotAuth := buildFreeLaneChatRequest(req, harness, false)
+	soAuth, _ := gotAuth.StreamOptions.(map[string]interface{})
+	if soAuth["include_usage"] != false || soAuth["other_key"] != "x" || len(soAuth) != 2 {
+		t.Errorf("authenticated stream_options = %v, want caller value unchanged", soAuth)
+	}
+	gotAuthAbsent := buildFreeLaneChatRequest(&providers.ChatRequest{
+		Model:    "hy4-flash-free",
+		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+	}, harness, false)
+	if gotAuthAbsent.StreamOptions != nil {
+		t.Errorf("authenticated StreamOptions = %v, want nil (no synthesis)", gotAuthAbsent.StreamOptions)
+	}
+}
+
 func intPtr(v int) *int { return &v }
 
 // Anonymous Responses-surface requests are gzipped with the genuine

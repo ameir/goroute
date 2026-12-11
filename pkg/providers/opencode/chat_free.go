@@ -87,6 +87,41 @@ func toChatTools(tools []interface{}) []interface{} {
 	return out
 }
 
+// mergeAnonymousStreamOptions preserves caller-supplied stream_options
+// keys on the anonymous lane, defaulting include_usage to true only
+// when the caller did not specify it — an explicit caller false wins,
+// mirroring how caller output budgets beat the anonymous synthesis. The
+// caller's map is copied, never mutated. A non-object caller value that
+// cannot be decoded as a JSON object is passed through untouched
+// rather than discarded.
+func mergeAnonymousStreamOptions(v interface{}) interface{} {
+	if m, ok := v.(map[string]interface{}); ok {
+		out := make(map[string]interface{}, len(m)+1)
+		for k, val := range m {
+			out[k] = val
+		}
+		if _, ok := out["include_usage"]; !ok {
+			out["include_usage"] = true
+		}
+		return out
+	}
+	if v == nil {
+		return map[string]interface{}{"include_usage": true}
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return v
+	}
+	var m map[string]interface{}
+	if err := json.Unmarshal(b, &m); err != nil || m == nil {
+		return v
+	}
+	if _, ok := m["include_usage"]; !ok {
+		m["include_usage"] = true
+	}
+	return m
+}
+
 // buildFreeLaneChatRequest returns a copy of req shaped for the free-tier gate:
 // the harness system prompt prepended (unless a forwarded body already carries
 // it; caller system messages are preserved after it), harness tools filled when
@@ -97,8 +132,11 @@ func toChatTools(tools []interface{}) []interface{} {
 // anonymous chat shape captured live: stream_options.include_usage, a
 // default max_completion_tokens of 65536 (only when the caller set no
 // output budget), and no reasoning_effort (the sanitizer's "medium"
-// default is not part of the CLI's anonymous request). Authenticated
-// requests are shaped exactly as before this lane existed.
+// default is not part of the CLI's anonymous request). Caller-supplied
+// stream_options keys are preserved (see mergeAnonymousStreamOptions):
+// include_usage is defaulted true only when the caller did not specify
+// it, mirroring how caller budgets win over the synthesis above.
+// Authenticated requests are shaped exactly as before this lane existed.
 func buildFreeLaneChatRequest(req *providers.ChatRequest, harness harnessConfig, anonymous bool) *providers.ChatRequest {
 	out := *req
 	out.Messages = append([]providers.ChatMessage(nil), req.Messages...)
@@ -114,7 +152,7 @@ func buildFreeLaneChatRequest(req *providers.ChatRequest, harness harnessConfig,
 	}
 	out.Stream = true
 	if anonymous {
-		out.StreamOptions = map[string]interface{}{"include_usage": true}
+		out.StreamOptions = mergeAnonymousStreamOptions(out.StreamOptions)
 		if out.MaxTokens == nil && out.MaxCompletionTokens == nil {
 			v := anonymousMaxCompletionTokens
 			out.MaxCompletionTokens = &v
