@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha1"
 	"database/sql"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -223,6 +224,29 @@ type harnessConfig struct {
 	tools  []interface{}
 }
 
+// Embedded default harness copies, so a single static binary carries a working
+// harness with no sidecar files. These are byte-identical copies of the live
+// operator files (~/.goroute/opencode-harness-prompt.txt and
+// ~/.goroute/opencode-harness-tools.json at copy time); refresh them by
+// re-copying those files, not by hand-editing. The prompt stays in template
+// form (${OPENCODE_TOOL_GUIDANCE} placeholder preserved when present) so
+// RenderHarnessPrompt guidance expansion still applies.
+
+//go:embed harness_prompt.txt
+var embeddedHarnessPrompt string
+
+//go:embed harness_tools.json
+var embeddedHarnessToolsJSON []byte
+
+func embeddedHarnessTools() []interface{} {
+	var tools []interface{}
+	if err := json.Unmarshal(embeddedHarnessToolsJSON, &tools); err != nil {
+		log.Printf("[opencode] failed to parse embedded harness tools: %v", err)
+		return nil
+	}
+	return tools
+}
+
 type localOpenCodeCredential struct {
 	access  string
 	refresh string
@@ -387,50 +411,96 @@ func (p *Provider) SetHarness(prompt string, tools []interface{}) {
 	p.harness = harnessConfig{prompt: prompt, tools: tools}
 }
 
-// loadHarnessFromEnv loads harness config from environment variables:
+// loadHarnessFromEnv loads harness config per component (prompt and tools
+// independently), highest precedence first:
 //
-//	OPENCODE_HARNESS_PROMPT or OPENCODE_HARNESS_PROMPT_FILE for the developer prompt
+//	OPENCODE_HARNESS_PROMPT_FILE / OPENCODE_HARNESS_PROMPT for the developer prompt
 //	OPENCODE_HARNESS_TOOLS_FILE for a JSON array of Responses tool definitions
+//	reserved provider-config headers x-goroute-harness-prompt-file /
+//	x-goroute-harness-tools-file (stripped by the caller after use)
+//	embedded defaults (harness_prompt.txt / harness_tools.json)
+//
+// A configured file that cannot be read or parsed falls through to the next
+// source (ultimately the embedded default) instead of leaving the harness
+// empty, so a config copied from another machine with stale absolute paths
+// stays harmless. Failures are reported in a single log line at construction.
 func (p *Provider) loadHarnessFromEnv() {
-	prompt := os.Getenv("OPENCODE_HARNESS_PROMPT")
-	if f := os.Getenv("OPENCODE_HARNESS_PROMPT_FILE"); f != "" {
-		if b, err := os.ReadFile(f); err == nil {
-			prompt = string(b)
-		} else {
-			log.Printf("[opencode] failed to read OPENCODE_HARNESS_PROMPT_FILE %s: %v", f, err)
-		}
-	}
-	var tools []interface{}
-	if f := os.Getenv("OPENCODE_HARNESS_TOOLS_FILE"); f != "" {
-		if b, err := os.ReadFile(f); err == nil {
-			if err := json.Unmarshal(b, &tools); err != nil {
-				log.Printf("[opencode] failed to parse OPENCODE_HARNESS_TOOLS_FILE %s: %v", f, err)
-			}
-		} else {
-			log.Printf("[opencode] failed to read OPENCODE_HARNESS_TOOLS_FILE %s: %v", f, err)
-		}
-	}
-
 	// Provider config can pass file paths via reserved headers (stripped below).
 	p.mu.RLock()
 	promptFile := headerValue(p.headers, "x-goroute-harness-prompt-file")
 	toolsFile := headerValue(p.headers, "x-goroute-harness-tools-file")
 	p.mu.RUnlock()
-	if promptFile != "" {
-		if b, err := os.ReadFile(promptFile); err == nil {
-			prompt = string(b)
-		} else {
-			log.Printf("[opencode] failed to read harness prompt file %s: %v", promptFile, err)
+
+	var failures []string
+	tryPromptFile := func(path string) string {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			failures = append(failures, fmt.Sprintf("prompt %s: %v", path, err))
+			return ""
+		}
+		if strings.TrimSpace(string(b)) == "" {
+			failures = append(failures, fmt.Sprintf("prompt %s: empty", path))
+			return ""
+		}
+		return string(b)
+	}
+	tryToolsFile := func(path string) []interface{} {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			failures = append(failures, fmt.Sprintf("tools %s: %v", path, err))
+			return nil
+		}
+		var parsed []interface{}
+		if err := json.Unmarshal(b, &parsed); err != nil {
+			failures = append(failures, fmt.Sprintf("tools %s: %v", path, err))
+			return nil
+		}
+		if len(parsed) == 0 {
+			failures = append(failures, fmt.Sprintf("tools %s: empty", path))
+			return nil
+		}
+		return parsed
+	}
+
+	// Prompt: env file, then env inline, then config file, then embedded.
+	prompt := ""
+	if f := os.Getenv("OPENCODE_HARNESS_PROMPT_FILE"); f != "" {
+		prompt = tryPromptFile(f)
+	}
+	if prompt == "" {
+		if inline := os.Getenv("OPENCODE_HARNESS_PROMPT"); strings.TrimSpace(inline) != "" {
+			prompt = inline
 		}
 	}
-	if toolsFile != "" {
-		if b, err := os.ReadFile(toolsFile); err == nil {
-			if err := json.Unmarshal(b, &tools); err != nil {
-				log.Printf("[opencode] failed to parse harness tools file %s: %v", toolsFile, err)
-			}
-		} else {
-			log.Printf("[opencode] failed to read harness tools file %s: %v", toolsFile, err)
+	if prompt == "" && promptFile != "" {
+		prompt = tryPromptFile(promptFile)
+	}
+	usedEmbeddedPrompt := false
+	if prompt == "" {
+		prompt = embeddedHarnessPrompt
+		usedEmbeddedPrompt = true
+	}
+
+	// Tools: env file, then config file, then embedded.
+	var tools []interface{}
+	if f := os.Getenv("OPENCODE_HARNESS_TOOLS_FILE"); f != "" {
+		tools = tryToolsFile(f)
+	}
+	if len(tools) == 0 && toolsFile != "" {
+		tools = tryToolsFile(toolsFile)
+	}
+	usedEmbeddedTools := false
+	if len(tools) == 0 {
+		tools = embeddedHarnessTools()
+		usedEmbeddedTools = true
+	}
+
+	if len(failures) > 0 {
+		fallback := "falling back to the next configured harness source"
+		if usedEmbeddedPrompt || usedEmbeddedTools {
+			fallback = "embedded defaults in use for those components"
 		}
+		log.Printf("[opencode] configured harness file(s) could not be read (%s); %s", strings.Join(failures, "; "), fallback)
 	}
 
 	if strings.TrimSpace(prompt) != "" || len(tools) > 0 {
