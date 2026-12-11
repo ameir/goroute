@@ -66,11 +66,11 @@ func TestTargetTimeoutMsProviderAware(t *testing.T) {
 	if got := targetTimeoutMs("mock"); got != 30000 {
 		t.Errorf("generic timeout = %dms, want 30000", got)
 	}
-	if got := targetTimeoutMs("opencode-cli"); got != 180000 {
-		t.Errorf("opencode-cli timeout = %dms, want 180000", got)
+	if got := targetTimeoutMs("opencode-cli"); got != 300000 {
+		t.Errorf("opencode-cli timeout = %dms, want 300000", got)
 	}
-	if got := targetTimeoutMs("OpenCode-CLI"); got != 180000 {
-		t.Errorf("opencode-cli timeout (case) = %dms, want 180000", got)
+	if got := targetTimeoutMs("OpenCode-CLI"); got != 300000 {
+		t.Errorf("opencode-cli timeout (case) = %dms, want 300000", got)
 	}
 
 	// Generic env override must not shrink the cli budget, and the cli

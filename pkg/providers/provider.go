@@ -27,10 +27,10 @@ const MuseMinOutputTokens = 16_384
 // generic 30s slow-response budget, so this provider type gets its own
 // finite bound, shared by the router's per-target timeout and the
 // provider's whole-generation budget context so the two budgets cannot
-// drift apart. Override with GOROUTE_OPENCODE_CLI_TIMEOUT_MS
-// (milliseconds), following the existing GOROUTE_SLOW_RESPONSE_MS pattern
-// in the router.
-const defaultOpenCodeCLIGenerationTimeout = 180 * time.Second
+// drift apart. The default is 300s. Override with
+// GOROUTE_OPENCODE_CLI_TIMEOUT_MS (milliseconds), following the existing
+// GOROUTE_SLOW_RESPONSE_MS pattern in the router.
+const defaultOpenCodeCLIGenerationTimeout = 300 * time.Second
 
 func OpenCodeCLIGenerationTimeout() time.Duration {
 	if v := strings.TrimSpace(os.Getenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS")); v != "" {
