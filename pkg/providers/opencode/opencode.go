@@ -2,6 +2,7 @@ package opencode
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/sha1"
@@ -32,6 +33,17 @@ import (
 // "opencode/${channel}/${version}/${client}" with channel "latest",
 // version 2.4.3 and client name "cli" (O1).
 const UserAgent = "opencode/latest/2.4.3/cli"
+
+// AnonymousUserAgent is the User-Agent a genuine OpenCode CLI 2.4.6 sends
+// on anonymous (Bearer public) inference requests, captured live from
+// `opencode2 run --standalone -m opencode/hy4-flash-free` with an empty
+// HOME. Anonymous requests present this identity; authenticated requests
+// keep UserAgent above unchanged.
+const AnonymousUserAgent = "opencode/latest/2.4.6/cli"
+
+// anonymousMaxCompletionTokens is the max_completion_tokens the genuine
+// CLI puts on its anonymous streamed chat requests (captured live).
+const anonymousMaxCompletionTokens = 65536
 
 // ClientName is the value of x-opencode-client (O1 = "cli").
 const ClientName = "cli"
@@ -269,7 +281,10 @@ type Provider struct {
 	localCred   localOpenCodeCredential
 	localCredAt time.Time
 	client      *http.Client
-	mu          sync.RWMutex
+	// uaOverridden records that the caller configured User-Agent, so the
+	// anonymous-lane CLI identity must not replace it.
+	uaOverridden bool
+	mu           sync.RWMutex
 }
 
 func (p *Provider) SetStrategy(s string) {
@@ -305,6 +320,7 @@ func NewProviderWithKeys(id, baseURL string, apiKeys []string, headers map[strin
 		h[k] = v
 	}
 	// Fill CLI-identity headers only when the caller hasn't overridden them.
+	uaOverridden := false
 	defaults := map[string]string{
 		"User-Agent":        UserAgent,
 		"x-opencode-client": ClientName,
@@ -314,6 +330,9 @@ func NewProviderWithKeys(id, baseURL string, apiKeys []string, headers map[strin
 		for existing := range h {
 			if strings.EqualFold(existing, k) {
 				found = true
+				if k == "User-Agent" {
+					uaOverridden = true
+				}
 				break
 			}
 		}
@@ -323,12 +342,13 @@ func NewProviderWithKeys(id, baseURL string, apiKeys []string, headers map[strin
 	}
 	wd, _ := os.Getwd()
 	p := &Provider{
-		id:          id,
-		baseURL:     baseURL,
-		apiKeys:     apiKeys,
-		accountKeys: make(map[string]string),
-		projectID:   ProjectID(wd),
-		headers:     h,
+		id:           id,
+		baseURL:      baseURL,
+		apiKeys:      apiKeys,
+		accountKeys:  make(map[string]string),
+		projectID:    ProjectID(wd),
+		headers:      h,
+		uaOverridden: uaOverridden,
 		client: &http.Client{
 			// netx applies the configured proxy (global or per-provider) so a
 			// SOCKS5 egress hop needs no per-provider plumbing.
@@ -542,6 +562,42 @@ func (p *Provider) nextKey() string {
 	return k
 }
 
+// isAnonymousAuth reports whether authForRequest would fall back to the
+// free-tier "public" placeholder: no configured API key and no local CLI
+// credential. Anonymous requests are shaped byte-for-byte like the genuine
+// CLI's anonymous requests (see AnonymousUserAgent); authenticated
+// requests keep the long-verified shape.
+func (p *Provider) isAnonymousAuth() bool {
+	p.mu.RLock()
+	hasKey := len(p.apiKeys) > 0
+	p.mu.RUnlock()
+	if hasKey {
+		return false
+	}
+	return strings.TrimSpace(p.localOpenCodeAuth().access) == ""
+}
+
+// isAnonymousKey reports whether an effective bearer key is the anonymous
+// placeholder (empty keys are defaulted to PublicKey by applyHeaders).
+func isAnonymousKey(key string) bool {
+	return key == "" || key == PublicKey
+}
+
+// gzipPayload compresses b the way the CLI's fetch stack does on anonymous
+// requests (Content-Encoding: gzip, captured live). Only the anonymous
+// lane uses it; authenticated payloads stay plain JSON.
+func gzipPayload(b []byte) ([]byte, error) {
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	if _, err := gw.Write(b); err != nil {
+		return nil, err
+	}
+	if err := gw.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
 // authForRequest returns the bearer token and (optionally) org id to use.
 // Precedence: explicitly configured API key(s) win; otherwise fall back to the
 // local OpenCode CLI credential stored in opencode.db (if present/readable),
@@ -717,7 +773,7 @@ func (p *Provider) IsHealthy() bool { return true }
 // carries the full "ses_..." id (the CLI only strips the prefix when the id
 // matches ^ses_[0-9a-f]{64}$, which ours does not), the session header is
 // lowercase, and W3C/b3 trace context is propagated.
-func (p *Provider) cliHeaders(sessionID, orgID string) map[string]string {
+func (p *Provider) cliHeaders(sessionID, orgID string, anonymous bool) map[string]string {
 	p.mu.RLock()
 	projectID := p.projectID
 	headers := p.headers
@@ -726,6 +782,11 @@ func (p *Provider) cliHeaders(sessionID, orgID string) map[string]string {
 	out := make(map[string]string, len(headers)+9)
 	for k, v := range headers {
 		out[k] = v
+	}
+	// Anonymous requests carry the current genuine CLI identity; a
+	// caller-configured User-Agent still wins.
+	if anonymous && !p.uaOverridden {
+		out["User-Agent"] = AnonymousUserAgent
 	}
 	out["x-opencode-session-id"] = sessionID
 	out["x-session-affinity"] = sessionID
@@ -740,8 +801,20 @@ func (p *Provider) cliHeaders(sessionID, orgID string) map[string]string {
 	}
 	traceID, spanID := newTraceContext()
 	out["traceparent"] = fmt.Sprintf("00-%s-%s-01", traceID, spanID)
-	out["b3"] = fmt.Sprintf("%s-%s-1", traceID, spanID)
+	// Captured genuine CLI b3 carries a fourth parent-span segment; the
+	// authenticated lane historically sends three and stays unchanged.
+	if anonymous {
+		out["b3"] = fmt.Sprintf("%s-%s-1-%s", traceID, spanID, randomHex(8))
+	} else {
+		out["b3"] = fmt.Sprintf("%s-%s-1", traceID, spanID)
+	}
 	return out
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
 }
 
 // orgID returns the organization id sent as x-opencode-org-id, taken from the
@@ -771,12 +844,18 @@ func newTraceContext() (traceID, spanID string) {
 // sends a bearer token; with no configured key it sends the free-tier
 // placeholder "public".
 func (p *Provider) applyHeaders(req *http.Request, key, sessionID, orgID string) {
+	anonymous := isAnonymousKey(key)
 	if key == "" {
 		key = PublicKey
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
-	for k, v := range p.cliHeaders(sessionID, orgID) {
+	for k, v := range p.cliHeaders(sessionID, orgID, anonymous) {
 		req.Header.Set(k, v)
+	}
+	// The genuine CLI sends Accept: */* on anonymous inference calls; a
+	// caller/call-site Accept (e.g. text/event-stream) still wins.
+	if anonymous && req.Header.Get("Accept") == "" {
+		req.Header.Set("Accept", "*/*")
 	}
 }
 
@@ -859,19 +938,31 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 	}
 
 	freeLane := isFreeLaneModel(req.Model)
+	anonymous := p.isAnonymousAuth()
 	upstreamReq := req
 	var payload []byte
 	var err error
 	if freeLane {
 		// The free-tier gate only passes the CLI-shaped harness body (system
 		// prompt + tools + upstream stream); mirror doResponses for chat.
-		upstreamReq = buildFreeLaneChatRequest(req, p.harnessConfig())
+		upstreamReq = buildFreeLaneChatRequest(req, p.harnessConfig(), anonymous)
 		payload, err = json.Marshal(upstreamReq)
 	} else {
 		payload, err = json.Marshal(req)
 	}
 	if err != nil {
 		return nil, false, 0, fmt.Errorf("marshal request: %w", err)
+	}
+	gzipped := false
+	if anonymous {
+		// The genuine CLI's fetch stack gzips anonymous request bodies
+		// (Content-Encoding: gzip, captured live); authenticated bodies
+		// stay plain JSON as before.
+		payload, err = gzipPayload(payload)
+		if err != nil {
+			return nil, false, 0, fmt.Errorf("gzip request: %w", err)
+		}
+		gzipped = true
 	}
 
 	base := p.baseURL
@@ -903,9 +994,12 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 			return nil, false, 0, fmt.Errorf("create request: %w", err)
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
+		if gzipped {
+			httpReq.Header.Set("Content-Encoding", "gzip")
+		}
 		// Signed out, the CLI sends Bearer public; a keyed credential replaces it.
-		// Either way the identity headers are identical (applyHeaders defaults to
-		// PublicKey when the key is empty).
+		// applyHeaders defaults to PublicKey when the key is empty and gives
+		// anonymous requests the current genuine CLI identity.
 		p.applyHeaders(httpReq, key, sessionID, orgID)
 
 		resp, err := p.client.Do(httpReq)
@@ -970,6 +1064,15 @@ func (p *Provider) AnthropicMessages(ctx context.Context, body []byte, incomingH
 		}
 	}
 	reqBody := body
+	gzipped := false
+	if isAnonymousKey(key) {
+		gz, gerr := gzipPayload(reqBody)
+		if gerr != nil {
+			return nil, false, 0, fmt.Errorf("gzip request: %w", gerr)
+		}
+		reqBody = gz
+		gzipped = true
+	}
 	base := p.baseURL
 	if freeLane {
 		base = p.freeLaneBaseURL()
@@ -979,6 +1082,9 @@ func (p *Provider) AnthropicMessages(ctx context.Context, body []byte, incomingH
 		return nil, false, 0, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	if gzipped {
+		httpReq.Header.Set("Content-Encoding", "gzip")
+	}
 	if v := incomingHeaders.Get("anthropic-version"); v != "" {
 		httpReq.Header.Set("anthropic-version", v)
 	} else {

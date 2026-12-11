@@ -1,6 +1,7 @@
 package opencode
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -17,6 +18,26 @@ import (
 	"github.com/ziuus/goroute/pkg/providers"
 )
 
+// decodeRequestBody returns the request body JSON-decoded, transparently
+// gunzipping when the anonymous lane sent Content-Encoding: gzip.
+func decodeRequestBody(t *testing.T, r *http.Request) map[string]interface{} {
+	t.Helper()
+	raw, _ := io.ReadAll(r.Body)
+	if strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip") {
+		gr, err := gzip.NewReader(strings.NewReader(string(raw)))
+		if err != nil {
+			t.Fatalf("gunzip upstream body: %v", err)
+		}
+		defer gr.Close()
+		raw, _ = io.ReadAll(gr)
+	}
+	var body map[string]interface{}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatalf("upstream body not JSON: %v (%q)", err, raw)
+	}
+	return body
+}
+
 var (
 	traceparentRe = regexp.MustCompile(`^00-[0-9a-f]{32}-[0-9a-f]{16}-01$`)
 	b3Re          = regexp.MustCompile(`^[0-9a-f]{32}-[0-9a-f]{16}-1$`)
@@ -32,8 +53,7 @@ func TestFreeChatBareNonStreamCollapsesSSE(t *testing.T) {
 			w.Write([]byte(`{"data":[{"id":"hy4-flash-free","api":{"chat-completions":{}}}]}`))
 			return
 		case "/chat/completions":
-			raw, _ := io.ReadAll(r.Body)
-			_ = json.Unmarshal(raw, &upstreamBody)
+			upstreamBody = decodeRequestBody(t, r)
 			upstreamStream, _ = upstreamBody["stream"].(bool)
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)

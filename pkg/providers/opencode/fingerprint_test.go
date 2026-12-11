@@ -63,7 +63,7 @@ func TestFreeLaneChatHarnessInjection(t *testing.T) {
 			Model:    "hy4-flash-free",
 			Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
 		}
-		got := buildFreeLaneChatRequest(req, harness)
+		got := buildFreeLaneChatRequest(req, harness, false)
 		if !got.Stream {
 			t.Errorf("upstream stream must be forced true for the free-tier gate")
 		}
@@ -107,7 +107,7 @@ func TestFreeLaneChatHarnessInjection(t *testing.T) {
 			},
 			Tools: callerTools,
 		}
-		got := buildFreeLaneChatRequest(req, harness)
+		got := buildFreeLaneChatRequest(req, harness, false)
 		// The gate requires the harness prompt even with a caller system message,
 		// so it is prepended and the caller's message kept right after it.
 		if len(got.Messages) != 3 {
@@ -136,7 +136,7 @@ func TestFreeLaneChatHarnessInjection(t *testing.T) {
 				{Role: "user", Content: "hi"},
 			},
 		}
-		got := buildFreeLaneChatRequest(req, harness)
+		got := buildFreeLaneChatRequest(req, harness, false)
 		if len(got.Messages) != 2 || got.Messages[0].Content != "HARNESS_PROMPT" {
 			t.Errorf("harness prompt already present must not be prepended again: %+v", got.Messages)
 		}
@@ -147,7 +147,7 @@ func TestFreeLaneChatHarnessInjection(t *testing.T) {
 			Model:    "hy4-flash-free",
 			Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
 		}
-		got := buildFreeLaneChatRequest(req, harnessConfig{})
+		got := buildFreeLaneChatRequest(req, harnessConfig{}, false)
 		if !got.Stream || len(got.Messages) != 1 || len(got.Tools) != 0 {
 			t.Errorf("unexpected shaping with empty harness: %+v", got)
 		}
@@ -167,7 +167,7 @@ func TestFreeLaneChatPayloadMarshal(t *testing.T) {
 		Model:    "opencode/hy4-flash-free",
 		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
 	}
-	payload, err := freeLaneChatPayload(req, harness)
+	payload, err := freeLaneChatPayload(req, harness, false)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}

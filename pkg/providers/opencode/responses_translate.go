@@ -131,6 +131,15 @@ func (p *Provider) doResponses(req *providers.ChatRequest) (io.ReadCloser, bool,
 	if key == "" {
 		key = PublicKey
 	}
+	gzipped := false
+	if isAnonymousKey(key) {
+		gz, gerr := gzipPayload(body)
+		if gerr != nil {
+			return nil, false, 0, fmt.Errorf("gzip responses request: %w", gerr)
+		}
+		body = gz
+		gzipped = true
+	}
 	base := p.baseURL
 	if freeLane {
 		base = p.freeLaneBaseURL()
@@ -140,6 +149,9 @@ func (p *Provider) doResponses(req *providers.ChatRequest) (io.ReadCloser, bool,
 		return nil, false, 0, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	if gzipped {
+		httpReq.Header.Set("Content-Encoding", "gzip")
+	}
 	httpReq.Header.Set("Accept", "text/event-stream")
 	p.applyHeaders(httpReq, key, sessionID, orgID)
 

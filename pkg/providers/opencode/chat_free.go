@@ -92,7 +92,14 @@ func toChatTools(tools []interface{}) []interface{} {
 // it; caller system messages are preserved after it), harness tools filled when
 // the caller sent none, and stream forced true upstream (the caller's
 // non-streaming intent is honored later by collapsing the SSE stream).
-func buildFreeLaneChatRequest(req *providers.ChatRequest, harness harnessConfig) *providers.ChatRequest {
+//
+// When anonymous (Bearer public), the body also mirrors the genuine CLI's
+// anonymous chat shape captured live: stream_options.include_usage, a
+// default max_completion_tokens of 65536 (only when the caller set no
+// output budget), and no reasoning_effort (the sanitizer's "medium"
+// default is not part of the CLI's anonymous request). Authenticated
+// requests are shaped exactly as before this lane existed.
+func buildFreeLaneChatRequest(req *providers.ChatRequest, harness harnessConfig, anonymous bool) *providers.ChatRequest {
 	out := *req
 	out.Messages = append([]providers.ChatMessage(nil), req.Messages...)
 
@@ -106,12 +113,20 @@ func buildFreeLaneChatRequest(req *providers.ChatRequest, harness harnessConfig)
 		out.Tools = toChatTools(harness.tools)
 	}
 	out.Stream = true
+	if anonymous {
+		out.StreamOptions = map[string]interface{}{"include_usage": true}
+		if out.MaxTokens == nil && out.MaxCompletionTokens == nil {
+			v := anonymousMaxCompletionTokens
+			out.MaxCompletionTokens = &v
+		}
+		out.ReasoningEffort = ""
+	}
 	return &out
 }
 
 // freeLaneChatPayload marshals the gate-shaped body for a free chat request.
-func freeLaneChatPayload(req *providers.ChatRequest, harness harnessConfig) ([]byte, error) {
-	return json.Marshal(buildFreeLaneChatRequest(req, harness))
+func freeLaneChatPayload(req *providers.ChatRequest, harness harnessConfig, anonymous bool) ([]byte, error) {
+	return json.Marshal(buildFreeLaneChatRequest(req, harness, anonymous))
 }
 
 // chatToolCall accumulates streamed tool-call fragments by output index.

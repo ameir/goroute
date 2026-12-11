@@ -68,14 +68,18 @@ type ChatRequest struct {
 	MaxCompletionTokens *int          `json:"max_completion_tokens,omitempty"`
 	Tools               []interface{} `json:"tools,omitempty"`
 	ToolChoice          interface{}   `json:"tool_choice,omitempty"`
-	ReasoningEffort     string        `json:"reasoning_effort,omitempty"`
-	Thinking            interface{}   `json:"thinking,omitempty"`
-	ResponseFormat      interface{}   `json:"response_format,omitempty"`
-	Stop                interface{}   `json:"stop,omitempty"`
-	Seed                *int          `json:"seed,omitempty"`
-	PresencePenalty     *float64      `json:"presence_penalty,omitempty"`
-	FrequencyPenalty    *float64      `json:"frequency_penalty,omitempty"`
-	User                string        `json:"user,omitempty"`
+	// StreamOptions mirrors OpenAI's stream_options (e.g.
+	// {"include_usage":true}); the OpenCode CLI sends it on streamed
+	// requests. Nil for providers/callers that do not set it.
+	StreamOptions    interface{} `json:"stream_options,omitempty"`
+	ReasoningEffort  string      `json:"reasoning_effort,omitempty"`
+	Thinking         interface{} `json:"thinking,omitempty"`
+	ResponseFormat   interface{} `json:"response_format,omitempty"`
+	Stop             interface{} `json:"stop,omitempty"`
+	Seed             *int        `json:"seed,omitempty"`
+	PresencePenalty  *float64    `json:"presence_penalty,omitempty"`
+	FrequencyPenalty *float64    `json:"frequency_penalty,omitempty"`
+	User             string      `json:"user,omitempty"`
 }
 
 type ModelInfo struct {
