@@ -167,7 +167,7 @@ func (p *Provider) doResponses(req *providers.ChatRequest) (io.ReadCloser, bool,
 		return translateResponsesStream(resp.Body, req.Model), true, http.StatusOK, nil
 	}
 	defer resp.Body.Close()
-	text, err := responsesTextFromSSE(resp.Body)
+	text, finishReason, err := responsesTextFromSSE(resp.Body)
 	if err != nil {
 		// A failed Responses stream must surface as an error, not a fake
 		// stop completion: pass through its status/body when carried, else
@@ -178,6 +178,9 @@ func (p *Provider) doResponses(req *providers.ChatRequest) (io.ReadCloser, bool,
 		}
 		return nil, false, http.StatusBadGateway, err
 	}
+	if finishReason == "" {
+		finishReason = "stop"
+	}
 	created := int(time.Now().Unix())
 	out, _ := json.Marshal(map[string]interface{}{
 		"id":      fmt.Sprintf("chatcmpl-%d", created),
@@ -187,7 +190,7 @@ func (p *Provider) doResponses(req *providers.ChatRequest) (io.ReadCloser, bool,
 		"choices": []map[string]interface{}{{
 			"index":         0,
 			"message":       map[string]interface{}{"role": "assistant", "content": text},
-			"finish_reason": "stop",
+			"finish_reason": finishReason,
 		}},
 	})
 	return io.NopCloser(bytes.NewReader(out)), false, http.StatusOK, nil
@@ -386,25 +389,35 @@ func translateResponsesStream(r io.ReadCloser, model string) io.ReadCloser {
 
 // responsesTextFromSSE collects assistant text from a Responses SSE stream.
 // We always request stream=true upstream (the free-tier gate requires it) and
-// collapse to text for non-streaming callers.
-func responsesTextFromSSE(r io.Reader) (string, error) {
+// collapse to text for non-streaming callers. The returned finish reason
+// mirrors the streaming translator (translateResponsesStream): "stop" for a
+// completed response, "length" for a max_output_tokens/max_tokens
+// truncation, and "tool_calls" when function calls were emitted.
+func responsesTextFromSSE(r io.Reader) (string, string, error) {
 	reader := bufio.NewReaderSize(r, 64*1024)
 	var b strings.Builder
+	hasToolCalls := false
+	finishNow := func() string {
+		if hasToolCalls {
+			return "tool_calls"
+		}
+		return "stop"
+	}
 	for {
 		line, err := reader.ReadString('\n')
 		if len(line) == 0 && err != nil {
 			if err == io.EOF {
-				return b.String(), nil
+				return b.String(), finishNow(), nil
 			}
-			return b.String(), err
+			return b.String(), finishNow(), err
 		}
 		line = strings.TrimRight(line, "\r\n")
 		if !strings.HasPrefix(line, "data:") {
 			if err != nil {
 				if err == io.EOF {
-					return b.String(), nil
+					return b.String(), finishNow(), nil
 				}
-				return b.String(), err
+				return b.String(), finishNow(), err
 			}
 			continue
 		}
@@ -412,9 +425,9 @@ func responsesTextFromSSE(r io.Reader) (string, error) {
 		if data == "" || data == "[DONE]" {
 			if err != nil {
 				if err == io.EOF {
-					return b.String(), nil
+					return b.String(), finishNow(), nil
 				}
-				return b.String(), err
+				return b.String(), finishNow(), err
 			}
 			continue
 		}
@@ -422,16 +435,16 @@ func responsesTextFromSSE(r io.Reader) (string, error) {
 		if json.Unmarshal([]byte(data), &ev) != nil {
 			if err != nil {
 				if err == io.EOF {
-					return b.String(), nil
+					return b.String(), finishNow(), nil
 				}
-				return b.String(), err
+				return b.String(), finishNow(), err
 			}
 			continue
 		}
 		// Generic error events ({"type":"error",...} or a top-level "error")
 		// are upstream failures, not completions.
 		if serr := sseErrorFromEvent(ev, data); serr != nil {
-			return "", serr
+			return "", "", serr
 		}
 		switch ev["type"] {
 		case "response.output_text.delta":
@@ -445,22 +458,37 @@ func responsesTextFromSSE(r io.Reader) (string, error) {
 			if resp, ok := ev["response"].(map[string]interface{}); ok {
 				status = sseStatusFromMap(resp)
 			}
-			return "", &sseUpstreamError{
+			return "", "", &sseUpstreamError{
 				Status: status,
 				Body:   []byte(data),
 				Msg:    responsesEventError(ev),
 			}
-		case "response.completed", "response.incomplete":
-			// Completed is a normal stop. Incomplete is a truncation with
-			// usable partial text (the streaming translator likewise ends it
-			// with length/stop, not error), so it is not an upstream failure.
-			return b.String(), nil
+		case "response.output_item.added", "response.output_item.done":
+			if item, _ := ev["item"].(map[string]interface{}); item != nil && item["type"] == "function_call" {
+				hasToolCalls = true
+			}
+		case "response.function_call_arguments.delta":
+			hasToolCalls = true
+		case "response.completed":
+			// A completed response is a normal stop unless tool calls were emitted.
+			return b.String(), finishNow(), nil
+		case "response.incomplete":
+			// Incomplete is a truncation with usable partial text (the
+			// streaming translator likewise ends it with length/stop, not
+			// error), so it is not an upstream failure. Align the finish
+			// reason with the streaming translator instead of always
+			// reporting stop.
+			mapped := finishNow()
+			if reason := responsesIncompleteReason(ev); !hasToolCalls && (reason == "max_output_tokens" || reason == "max_tokens") {
+				mapped = "length"
+			}
+			return b.String(), mapped, nil
 		}
 		if err != nil {
 			if err == io.EOF {
-				return b.String(), nil
+				return b.String(), finishNow(), nil
 			}
-			return b.String(), err
+			return b.String(), finishNow(), err
 		}
 	}
 }

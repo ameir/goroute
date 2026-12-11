@@ -296,9 +296,12 @@ func TestResponsesTextFromSSEFailed(t *testing.T) {
 	t.Run("response.failed propagates", func(t *testing.T) {
 		sse := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hel\"}\n\n" +
 			"data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"model exploded\"}}}\n\n"
-		text, err := responsesTextFromSSE(strings.NewReader(sse))
+		text, finish, err := responsesTextFromSSE(strings.NewReader(sse))
 		if err == nil {
 			t.Fatalf("response.failed must return an error, got text %q", text)
+		}
+		if finish != "" {
+			t.Errorf("finish = %q, want empty on error path", finish)
 		}
 		var se *sseUpstreamError
 		if !errors.As(err, &se) {
@@ -314,7 +317,7 @@ func TestResponsesTextFromSSEFailed(t *testing.T) {
 
 	t.Run("generic error event propagates", func(t *testing.T) {
 		sse := "data: {\"type\":\"error\",\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\",\"param\":null}\n\n"
-		if _, err := responsesTextFromSSE(strings.NewReader(sse)); err == nil {
+		if _, _, err := responsesTextFromSSE(strings.NewReader(sse)); err == nil {
 			t.Fatal("error event must return an error")
 		}
 	})
@@ -322,9 +325,9 @@ func TestResponsesTextFromSSEFailed(t *testing.T) {
 	t.Run("completed still returns text", func(t *testing.T) {
 		sse := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello\"}\n\n" +
 			"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
-		text, err := responsesTextFromSSE(strings.NewReader(sse))
-		if err != nil || text != "Hello" {
-			t.Errorf("text=%q err=%v, want Hello/nil", text, err)
+		text, finish, err := responsesTextFromSSE(strings.NewReader(sse))
+		if err != nil || text != "Hello" || finish != "stop" {
+			t.Errorf("text=%q finish=%q err=%v, want Hello/stop/nil", text, finish, err)
 		}
 	})
 
@@ -332,11 +335,31 @@ func TestResponsesTextFromSSEFailed(t *testing.T) {
 		// Incomplete (e.g. max_output_tokens truncation) carries usable
 		// partial text; the streaming translator likewise terminates it
 		// normally (length/stop), so it is not treated as an upstream error.
+		// The non-streaming finish_reason must align with the streaming
+		// translator: length for token truncation, not hardcoded stop.
 		sse := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"part\"}\n\n" +
 			"data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n"
-		text, err := responsesTextFromSSE(strings.NewReader(sse))
-		if err != nil || text != "part" {
-			t.Errorf("text=%q err=%v, want part/nil", text, err)
+		text, finish, err := responsesTextFromSSE(strings.NewReader(sse))
+		if err != nil || text != "part" || finish != "length" {
+			t.Errorf("text=%q finish=%q err=%v, want part/length/nil", text, finish, err)
+		}
+	})
+
+	t.Run("incomplete non-token reason finishes stop", func(t *testing.T) {
+		sse := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"part\"}\n\n" +
+			"data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"content_filter\"}}}\n\n"
+		text, finish, err := responsesTextFromSSE(strings.NewReader(sse))
+		if err != nil || text != "part" || finish != "stop" {
+			t.Errorf("text=%q finish=%q err=%v, want part/stop/nil", text, finish, err)
+		}
+	})
+
+	t.Run("incomplete after tool call finishes tool_calls", func(t *testing.T) {
+		sse := "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{}\",\"item_id\":\"fc_1\"}\n\n" +
+			"data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n"
+		_, finish, err := responsesTextFromSSE(strings.NewReader(sse))
+		if err != nil || finish != "tool_calls" {
+			t.Errorf("finish=%q err=%v, want tool_calls/nil (streaming parity)", finish, err)
 		}
 	})
 }
