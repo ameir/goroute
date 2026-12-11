@@ -133,12 +133,12 @@ func (p *Provider) doResponses(req *providers.ChatRequest) (io.ReadCloser, bool,
 	}
 	gzipped := false
 	if isAnonymousKey(key) {
-		gz, gerr := gzipPayload(body)
+		gz, isGzipped, gerr := gzipPayload(body)
 		if gerr != nil {
 			return nil, false, 0, fmt.Errorf("gzip responses request: %w", gerr)
 		}
 		body = gz
-		gzipped = true
+		gzipped = isGzipped
 	}
 	base := p.baseURL
 	if freeLane {

@@ -28,15 +28,15 @@ func (m *mockProvider) Type() string { return "mock" }
 // timedProvider is a ctx-aware provider with a configurable type, used to
 // exercise per-provider-type timeout budgets.
 type timedProvider struct {
-	id     string
-	typ    string
-	delay  time.Duration
-	block  bool // wait for ctx cancellation instead of delaying
-	calls  int
+	id    string
+	typ   string
+	delay time.Duration
+	block bool // wait for ctx cancellation instead of delaying
+	calls int
 }
 
-func (m *timedProvider) ID() string   { return m.id }
-func (m *timedProvider) Type() string { return m.typ }
+func (m *timedProvider) ID() string      { return m.id }
+func (m *timedProvider) Type() string    { return m.typ }
 func (m *timedProvider) IsHealthy() bool { return true }
 func (m *timedProvider) Models(ctx context.Context) ([]providers.ModelInfo, error) {
 	return []providers.ModelInfo{{ID: "m", Object: "model"}}, nil

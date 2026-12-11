@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -265,7 +266,7 @@ var pollInterval = 300 * time.Millisecond
 func (p *Provider) abortSession(sessionID string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(context.Background()), 3*time.Second)
 	defer cancel()
-	if code, err := p.do(ctx, http.MethodPost, "/api/session/"+sessionID+"/interrupt", nil, nil); err != nil {
+	if code, err := p.do(ctx, http.MethodPost, "/api/session/"+url.PathEscape(sessionID)+"/interrupt", nil, nil); err != nil {
 		log.Printf("[opencode-cli] interrupt session %s: status=%d err=%v", sessionID, code, err)
 	}
 }

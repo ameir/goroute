@@ -596,19 +596,29 @@ func isAnonymousKey(key string) bool {
 	return key == "" || key == PublicKey
 }
 
+// anonymousGzipMinSize mirrors the CLI fetch stack's default gzip
+// minSize (1024 bytes): anonymous bodies below it are sent plain, with
+// no Content-Encoding, exactly as the genuine CLI sends them.
+const anonymousGzipMinSize = 1024
+
 // gzipPayload compresses b the way the CLI's fetch stack does on anonymous
-// requests (Content-Encoding: gzip, captured live). Only the anonymous
-// lane uses it; authenticated payloads stay plain JSON.
-func gzipPayload(b []byte) ([]byte, error) {
+// requests (Content-Encoding: gzip, captured live) when b reaches
+// anonymousGzipMinSize; below it b is returned unchanged with
+// gzipped=false. Only the anonymous lane uses it; authenticated
+// payloads stay plain JSON.
+func gzipPayload(b []byte) ([]byte, bool, error) {
+	if len(b) < anonymousGzipMinSize {
+		return b, false, nil
+	}
 	var buf bytes.Buffer
 	gw := gzip.NewWriter(&buf)
 	if _, err := gw.Write(b); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if err := gw.Close(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return buf.Bytes(), nil
+	return buf.Bytes(), true, nil
 }
 
 // authForRequest returns the bearer token and (optionally) org id to use.
@@ -1001,13 +1011,13 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 		gzipped := false
 		if anonymous {
 			// The genuine CLI's fetch stack gzips anonymous request bodies
-			// (Content-Encoding: gzip, captured live); authenticated bodies
+			// at/above its ~1024-byte threshold (Content-Encoding: gzip,
+			// captured live); smaller bodies and authenticated bodies
 			// stay plain JSON as before.
-			payload, err = gzipPayload(payload)
+			payload, gzipped, err = gzipPayload(payload)
 			if err != nil {
 				return nil, false, 0, fmt.Errorf("gzip request: %w", err)
 			}
-			gzipped = true
 		}
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
 		if err != nil {
@@ -1086,12 +1096,12 @@ func (p *Provider) AnthropicMessages(ctx context.Context, body []byte, incomingH
 	reqBody := body
 	gzipped := false
 	if isAnonymousKey(key) {
-		gz, gerr := gzipPayload(reqBody)
+		gz, isGzipped, gerr := gzipPayload(reqBody)
 		if gerr != nil {
 			return nil, false, 0, fmt.Errorf("gzip request: %w", gerr)
 		}
 		reqBody = gz
-		gzipped = true
+		gzipped = isGzipped
 	}
 	base := p.baseURL
 	if freeLane {

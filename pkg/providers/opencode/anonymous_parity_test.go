@@ -1,6 +1,8 @@
 package opencode
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -59,8 +61,10 @@ func TestAnonymousFreeChatMatchesGenuineCLIShape(t *testing.T) {
 	})
 	effort := "medium"
 	body, isStream, status, err := prov.ChatCompletion(context.Background(), &providers.ChatRequest{
-		Model:           "hy4-flash-free",
-		Messages:        []providers.ChatMessage{{Role: "user", Content: "hi"}},
+		Model: "hy4-flash-free",
+		// Padded past the CLI's ~1024-byte gzip threshold: smaller
+		// anonymous bodies are sent plain (see TestGzipPayloadMinSize).
+		Messages:        []providers.ChatMessage{{Role: "user", Content: strings.Repeat("x", 2048)}},
 		ReasoningEffort: effort,
 	})
 	if err != nil {
@@ -251,7 +255,7 @@ func TestAnonymousResponsesGzipAndIdentity(t *testing.T) {
 	prov := NewProvider("opencode", srv.URL, "", nil)
 	body, isStream, status, err := prov.ChatCompletion(context.Background(), &providers.ChatRequest{
 		Model:    "muse-ember-1.1-free",
-		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+		Messages: []providers.ChatMessage{{Role: "user", Content: strings.Repeat("x", 2048)}},
 		Stream:   true,
 	})
 	if err != nil {
@@ -469,4 +473,39 @@ func TestLiteralPublicKeyMessagesAnonymousLane(t *testing.T) {
 
 	call(NewProvider("opencode", srv.URL, "test-secret", nil))
 	assertAuthenticatedIdentity(t, lastReq.Header, "Bearer test-secret", "")
+}
+
+// The CLI's fetch stack skips gzip below ~1024 bytes: gzipPayload must
+// return small anonymous bodies unchanged (gzipped=false, so callers
+// send no Content-Encoding) and compress at the threshold.
+func TestGzipPayloadMinSize(t *testing.T) {
+	small := []byte(strings.Repeat("x", anonymousGzipMinSize-1))
+	out, gzipped, err := gzipPayload(small)
+	if err != nil {
+		t.Fatalf("gzipPayload(small): %v", err)
+	}
+	if gzipped {
+		t.Error("body below threshold must not be gzipped")
+	}
+	if !bytes.Equal(out, small) {
+		t.Error("body below threshold must be returned unchanged")
+	}
+
+	exact := []byte(strings.Repeat("x", anonymousGzipMinSize))
+	out, gzipped, err = gzipPayload(exact)
+	if err != nil {
+		t.Fatalf("gzipPayload(exact): %v", err)
+	}
+	if !gzipped {
+		t.Fatal("body at threshold must be gzipped")
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(out))
+	if err != nil {
+		t.Fatalf("gunzip threshold body: %v", err)
+	}
+	roundTrip, _ := io.ReadAll(gr)
+	gr.Close()
+	if !bytes.Equal(roundTrip, exact) {
+		t.Error("gzipped body must round-trip to the original")
+	}
 }
