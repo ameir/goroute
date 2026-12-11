@@ -3644,6 +3644,14 @@ wire_api = "responses"`;
                           {targets.length} targets
                         </span>
                         <button
+                          onClick={() => handleDuplicateCombo(c.name)}
+                          disabled={duplicatingComboName === c.name}
+                          className="rounded-lg p-1 text-slate-400 dark:text-slate-500 hover:text-rose-600 disabled:opacity-50 disabled:cursor-not-allowed"
+                          title="Duplicate Combo"
+                        >
+                          <Copy className="h-3.5 w-3.5" />
+                        </button>
+                        <button
                           onClick={() => {
                             setEditingComboName(c.name);
                             setNewComboName(c.name);
@@ -3695,14 +3703,6 @@ wire_api = "responses"`;
                     </div>
 
                     <div className="mt-5 flex items-center justify-end gap-2">
-                      <button
-                        onClick={() => handleDuplicateCombo(c.name)}
-                        disabled={duplicatingComboName === c.name}
-                        className="flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed transition"
-                        title="Duplicate Combo"
-                      >
-                        <Copy className="h-3 w-3" /> {duplicatingComboName === c.name ? 'Duplicating…' : 'Duplicate'}
-                      </button>
                       <button
                         onClick={() => {
                           setPlaygroundModel(c.name);
