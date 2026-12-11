@@ -285,13 +285,19 @@ func generationTimeoutError(budget time.Duration) error {
 
 // generationCtxError reports whether ctx or the parent has expired and,
 // if so, the (status, error) to surface. Budget expiry yields the
-// unified 504/DeadlineExceeded shape above; parent cancellation keeps
-// the wrapped parent error at 502 so the router can still recognise
-// context.Canceled and stop the cascade instead of failing over a
-// client that has gone away. Interrupting the session is the caller's
-// job (abortSession), so every expiry path fires it exactly once.
+// unified 504/DeadlineExceeded shape above, and so does a parent
+// *deadline* (504 wrapping the parent's DeadlineExceeded): both are
+// timeouts the router should retry/fail over. Parent cancellation
+// instead keeps the wrapped parent error at 502 so the router can
+// still recognise context.Canceled and stop the cascade instead of
+// failing over a client that has gone away. Interrupting the session
+// is the caller's job (abortSession), so every expiry path fires it
+// exactly once.
 func generationCtxError(parentCtx, ctx context.Context, budget time.Duration, deadline time.Time) (int, error, bool) {
 	if err := parentCtx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return http.StatusGatewayTimeout, fmt.Errorf("opencode: %w", err), true
+		}
 		return http.StatusBadGateway, fmt.Errorf("opencode: %w", err), true
 	}
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) || !time.Now().Before(deadline) {

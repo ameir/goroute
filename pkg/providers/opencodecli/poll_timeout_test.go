@@ -371,3 +371,73 @@ func TestAssistantErrorInterruptsSessionExactlyOnce(t *testing.T) {
 		})
 	}
 }
+
+// A parent-context deadline is a timeout: it maps to 504 wrapping
+// context.DeadlineExceeded, like generation-budget expiry. A genuine
+// parent cancellation stays 502 wrapping context.Canceled so the
+// router's Canceled recognition (stop the cascade) is preserved.
+// The generation budget is set far out in both cases so only the
+// parent shape decides the status.
+func TestParentDeadlineAndCancelStatusShapes(t *testing.T) {
+	shrinkPollInterval(t)
+	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "60000")
+
+	for name, tc := range map[string]struct {
+		deadline   bool
+		wantStatus int
+		wantIs     error
+		wantNotIs  error
+	}{
+		"parent deadline": {
+			deadline:   true,
+			wantStatus: http.StatusGatewayTimeout,
+			wantIs:     context.DeadlineExceeded,
+			wantNotIs:  context.Canceled,
+		},
+		"parent cancel": {
+			deadline:   false,
+			wantStatus: http.StatusBadGateway,
+			wantIs:     context.Canceled,
+			wantNotIs:  context.DeadlineExceeded,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv, interrupts := newPollTestServer(time.Hour)
+			defer srv.Close()
+
+			var ctx context.Context
+			var cancel context.CancelFunc
+			if tc.deadline {
+				ctx, cancel = context.WithTimeout(context.Background(), 200*time.Millisecond)
+			} else {
+				ctx, cancel = context.WithCancel(context.Background())
+				go func() {
+					time.Sleep(150 * time.Millisecond)
+					cancel()
+				}()
+			}
+			defer cancel()
+
+			p := New("opencode-cli", srv.URL, "", nil)
+			_, _, status, err := p.ChatCompletion(ctx, &providers.ChatRequest{
+				Model:    "opencode/hy4-flash-free",
+				Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+			})
+			if err == nil {
+				t.Fatalf("err = nil, want wrapping %v", tc.wantIs)
+			}
+			if status != tc.wantStatus {
+				t.Errorf("status = %d, want %d", status, tc.wantStatus)
+			}
+			if !errors.Is(err, tc.wantIs) {
+				t.Errorf("err = %v, want wrapping %v", err, tc.wantIs)
+			}
+			if errors.Is(err, tc.wantNotIs) {
+				t.Errorf("err = %v, must not also wrap %v", err, tc.wantNotIs)
+			}
+			if n := interrupts.Load(); n != 1 {
+				t.Errorf("parent expiry must interrupt the session exactly once, got %d interrupts", n)
+			}
+		})
+	}
+}
