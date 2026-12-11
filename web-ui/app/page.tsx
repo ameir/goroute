@@ -239,6 +239,10 @@ export default function GoRouteDashboard() {
   const [selectedAccounts, setSelectedAccounts] = useState<Record<string, boolean>>({});
   const [reorderMode, setReorderMode] = useState(false);
 
+  // Build/commit identifier stamped into the running binary, shown next to
+  // the sidebar version label. Empty while unknown (rendered as plain v0.6.1).
+  const [buildId, setBuildId] = useState('');
+
   // OmniRoute-Parity Collapsible Sidebar & System Controls
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [sidebarSearch, setSidebarSearch] = useState('');
@@ -278,6 +282,28 @@ export default function GoRouteDashboard() {
     })();
     return () => { cancelled = true; };
   }, []);
+
+  // Fetch the build/commit stamped into the running binary for the sidebar
+  // version label. Runs once the session check has passed (or login is not
+  // required); until it answers the label renders plain "v0.6.1" with no
+  // placeholder commit, and any failure leaves it that way.
+  useEffect(() => {
+    if (!authChecked || authRequired) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch('/api/build-info');
+        const data = await res.json().catch(() => ({}));
+        if (cancelled) return;
+        if (typeof data?.build === 'string' && data.build.trim() !== '') {
+          setBuildId(data.build);
+        }
+      } catch {
+        // Keep the plain version label.
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [authChecked, authRequired]);
 
   /**
    * Wrapper around fetch that attaches the CSRF token on mutating requests.
@@ -1746,7 +1772,7 @@ wire_api = "responses"`;
               {!sidebarCollapsed && (
                 <div className="flex flex-col leading-tight">
                   <span className="font-bold tracking-tight text-slate-900 dark:text-white uppercase text-xs">GoRoute</span>
-                  <span className="font-mono text-[10px] text-slate-400">v0.6.1</span>
+                  <span className="font-mono text-[10px] text-slate-400">v0.6.1{buildId ? ` (${buildId})` : ''}</span>
                 </div>
               )}
             </div>

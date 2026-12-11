@@ -72,6 +72,7 @@ type Server struct {
 	enableDashboard    bool
 	dashboardActive    atomic.Bool
 	authLoopbackBypass atomic.Bool
+	buildInfo          atomic.Pointer[buildInfo]
 	mux                *chi.Mux
 	// duplicateComboMu serializes combo duplication so name selection, the
 	// insert-if-absent in SQLite, and the config.yaml backup stay consistent
@@ -370,6 +371,9 @@ func (s *Server) setupRoutes() {
 	s.mux.Get("/api/analytics/auto-routing", s.handleAnalyticsAutoRouting)
 	s.mux.Get("/api/analytics/compression", s.handleAnalyticsCompression)
 	s.mux.Get("/api/analytics/diversity", s.handleAnalyticsDiversity)
+
+	// Build identity stamped at link time (dashboard version label)
+	s.mux.Get("/api/build-info", s.handleBuildInfo)
 
 	// Version manager & Rust Accelerator
 	s.mux.Get("/api/version-manager/status", s.handleVersionManagerStatus)

@@ -1,7 +1,9 @@
 BINARY_NAME=goroute
 BUILD_DIR=bin
 VERSION?=0.1.0
-LDFLAGS=-ldflags="-s -w -X main.Version=$(VERSION)"
+# Short git commit stamped into the binary; falls back to "dev" outside a checkout.
+BUILD_COMMIT?=$(shell git rev-parse --short=7 HEAD 2>/dev/null || echo dev)
+LDFLAGS=-ldflags="-s -w -X main.Version=$(VERSION) -X main.BuildCommit=$(BUILD_COMMIT)"
 
 .PHONY: all build test clean run docker install
 
