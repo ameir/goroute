@@ -3,6 +3,7 @@ package opencodecli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -96,13 +97,16 @@ func TestPollDeadlineInterruptsSession(t *testing.T) {
 
 	p := New("opencode-cli", srv.URL, "", nil)
 	start := time.Now()
-	_, _, _, err := p.ChatCompletion(context.Background(), &providers.ChatRequest{
+	_, _, status, err := p.ChatCompletion(context.Background(), &providers.ChatRequest{
 		Model:    "opencode/hy4-flash-free",
 		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
 	})
 	elapsed := time.Since(start)
-	if err == nil || !strings.Contains(err.Error(), "empty reply") {
-		t.Fatalf("want empty-reply error at deadline, got %v", err)
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "generation timed out") {
+		t.Fatalf("want generation-timeout error at deadline, got %v", err)
+	}
+	if status != http.StatusGatewayTimeout {
+		t.Errorf("status = %d, want %d", status, http.StatusGatewayTimeout)
 	}
 	if elapsed > 3*time.Second {
 		t.Errorf("poll deadline took %s, want ~250ms + slack", elapsed)
@@ -178,11 +182,61 @@ func TestHungWaitFailsWithinGenerationBudget(t *testing.T) {
 	if elapsed > 3*time.Second {
 		t.Errorf("hung /wait took %s, want ~250ms budget + interrupt slack", elapsed)
 	}
-	if status != http.StatusBadGateway {
-		t.Errorf("status = %d, want %d", status, http.StatusBadGateway)
+	if status != http.StatusGatewayTimeout {
+		t.Errorf("status = %d, want %d", status, http.StatusGatewayTimeout)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "generation timed out") {
+		t.Errorf("err = %v, want generation-timeout wrapping context.DeadlineExceeded", err)
 	}
 	if n := interrupts.Load(); n == 0 {
 		t.Error("budget expiry during /wait must interrupt the session on the service")
+	}
+}
+
+// Budget expiry must surface one consistent shape wherever it fires:
+// hung /wait and hung poll both yield 504 wrapping
+// context.DeadlineExceeded (the router's timeout treatment: retryable,
+// then fail over), and both interrupt the session.
+func TestGenerationBudgetExpirySameShapeWaitAndPoll(t *testing.T) {
+	shrinkPollInterval(t)
+	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "250")
+
+	req := &providers.ChatRequest{
+		Model:    "opencode/hy4-flash-free",
+		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+	}
+
+	waitSrv, waitInterrupts := newHungWaitTestServer()
+	defer func() {
+		waitSrv.CloseClientConnections()
+		waitSrv.Close()
+	}()
+	_, _, waitStatus, waitErr := New("opencode-cli", waitSrv.URL, "", nil).ChatCompletion(context.Background(), req)
+
+	pollSrv, pollInterrupts := newPollTestServer(time.Hour)
+	defer pollSrv.Close()
+	_, _, pollStatus, pollErr := New("opencode-cli", pollSrv.URL, "", nil).ChatCompletion(context.Background(), req)
+
+	for phase, tc := range map[string]struct {
+		status     int
+		err        error
+		interrupts int32
+	}{
+		"wait": {waitStatus, waitErr, waitInterrupts.Load()},
+		"poll": {pollStatus, pollErr, pollInterrupts.Load()},
+	} {
+		if tc.err == nil || !errors.Is(tc.err, context.DeadlineExceeded) {
+			t.Errorf("%s: err = %v, want wrapping context.DeadlineExceeded", phase, tc.err)
+		}
+		if tc.status != http.StatusGatewayTimeout {
+			t.Errorf("%s: status = %d, want %d", phase, tc.status, http.StatusGatewayTimeout)
+		}
+		if tc.interrupts == 0 {
+			t.Errorf("%s: budget expiry must interrupt the session", phase)
+		}
+	}
+	if waitErr != nil && pollErr != nil && waitErr.Error() != pollErr.Error() {
+		t.Errorf("wait err %q != poll err %q, want identical generation-timeout shape", waitErr, pollErr)
 	}
 }
 

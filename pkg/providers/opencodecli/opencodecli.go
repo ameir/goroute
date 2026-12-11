@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -271,6 +272,34 @@ func (p *Provider) abortSession(sessionID string) {
 	}
 }
 
+// generationTimeoutError is the single error shape for generation-budget
+// expiry, wherever in ChatCompletion it fires (session create, model
+// select, prompt, /wait, poll). It wraps context.DeadlineExceeded and is
+// returned with 504: the router's own timeout path maps a timed-out
+// target to 504, ClassifyFailure treats 504/"timed out" as a retryable
+// timeout, and isTransientStatus makes the router retry in place and
+// then fail over — the treatment a hung cli generation needs.
+func generationTimeoutError(budget time.Duration) error {
+	return fmt.Errorf("opencode: generation timed out after %s: %w", budget, context.DeadlineExceeded)
+}
+
+// generationCtxError reports whether ctx or the parent has expired and,
+// if so, the (status, error) to surface. Budget expiry yields the
+// unified 504/DeadlineExceeded shape above; parent cancellation keeps
+// the wrapped parent error at 502 so the router can still recognise
+// context.Canceled and stop the cascade instead of failing over a
+// client that has gone away. Interrupting the session is the caller's
+// job (abortSession), so every expiry path fires it exactly once.
+func generationCtxError(parentCtx, ctx context.Context, budget time.Duration, deadline time.Time) (int, error, bool) {
+	if err := parentCtx.Err(); err != nil {
+		return http.StatusBadGateway, fmt.Errorf("opencode: %w", err), true
+	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) || !time.Now().Before(deadline) {
+		return http.StatusGatewayTimeout, generationTimeoutError(budget), true
+	}
+	return 0, nil, false
+}
+
 func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatRequest) (io.ReadCloser, bool, int, error) {
 	// One shared generation budget bounds the whole call end to end —
 	// session create, model selection, prompt, /wait and the message
@@ -291,6 +320,10 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 	// 1. Create a session.
 	var sessRaw json.RawMessage
 	if code, err := p.do(ctx, http.MethodPost, "/api/session", map[string]interface{}{}, &sessRaw); err != nil || code >= 300 {
+		if status, exp, ok := generationCtxError(parentCtx, ctx, budget, deadline); ok {
+			// No session id yet, so there is nothing to interrupt.
+			return nil, false, status, exp
+		}
 		return nil, false, codeOr(code, http.StatusBadGateway), fmt.Errorf("opencode: create session failed: %v", err)
 	}
 	sessionID := jsonField(sessRaw, "id")
@@ -324,6 +357,10 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 	if providerID != "" && modelID != "" {
 		_, _ = p.do(ctx, http.MethodPost, "/api/session/"+sessionID+"/model",
 			map[string]interface{}{"model": map[string]interface{}{"providerID": providerID, "id": modelID}}, nil)
+		if status, exp, ok := generationCtxError(parentCtx, ctx, budget, deadline); ok {
+			p.abortSession(sessionID)
+			return nil, false, status, exp
+		}
 	}
 
 	// 3. Build prompt text (system prepended).
@@ -357,8 +394,9 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 	// response may be empty/streamed, so don't JSON-decode it; a fresh session
 	// means we can read the assistant reply from the message list afterward.
 	if code, err := p.do(ctx, http.MethodPost, "/api/session/"+sessionID+"/prompt", map[string]interface{}{"text": prompt}, nil); err != nil || code >= 300 {
-		if ctx.Err() != nil {
+		if status, exp, ok := generationCtxError(parentCtx, ctx, budget, deadline); ok {
 			p.abortSession(sessionID)
+			return nil, false, status, exp
 		}
 		return nil, false, codeOr(code, http.StatusBadGateway), fmt.Errorf("opencode: prompt failed: %v", err)
 	}
@@ -368,13 +406,13 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 	if waitCode >= 400 {
 		log.Printf("[opencode-cli] /wait for %s: status=%d body=%s", req.Model, waitCode, string(waitRaw))
 	}
-	if ctx.Err() != nil {
+	if status, exp, ok := generationCtxError(parentCtx, ctx, budget, deadline); ok {
 		// Budget expiry or caller cancellation while /wait was in
 		// flight: the request above returned because the context
 		// fired, so fail here (interrupting the session) instead of
 		// falling through to a poll that can only fail the same way.
 		p.abortSession(sessionID)
-		return nil, false, http.StatusBadGateway, fmt.Errorf("opencode: %w", ctx.Err())
+		return nil, false, status, exp
 	}
 	if st, emsg := extractError(waitRaw); st != 0 {
 		return nil, false, st, fmt.Errorf("opencode: %s", emsg)
@@ -404,24 +442,17 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 		if text != "" {
 			break
 		}
-		// Budget expiry is checked first: the budget context fires at
-		// the same instant as the deadline, and expiry (as opposed to
-		// caller cancellation) keeps the empty-reply error.
-		if !time.Now().Before(deadline) {
+		if status, exp, ok := generationCtxError(parentCtx, ctx, budget, deadline); ok {
 			p.abortSession(sessionID)
-			return nil, false, http.StatusBadGateway, fmt.Errorf("opencode: empty reply from %s", req.Model)
-		}
-		if parentCtx.Err() != nil {
-			p.abortSession(sessionID)
-			return nil, false, http.StatusBadGateway, fmt.Errorf("opencode: %w", parentCtx.Err())
+			return nil, false, status, exp
 		}
 		select {
 		case <-ctx.Done():
 			p.abortSession(sessionID)
-			if parentCtx.Err() != nil {
-				return nil, false, http.StatusBadGateway, fmt.Errorf("opencode: %w", parentCtx.Err())
+			if status, exp, ok := generationCtxError(parentCtx, ctx, budget, deadline); ok {
+				return nil, false, status, exp
 			}
-			return nil, false, http.StatusBadGateway, fmt.Errorf("opencode: empty reply from %s", req.Model)
+			return nil, false, http.StatusGatewayTimeout, generationTimeoutError(budget)
 		case <-time.After(pollInterval):
 		}
 	}
