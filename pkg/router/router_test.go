@@ -24,6 +24,174 @@ type mockProvider struct {
 
 func (m *mockProvider) ID() string   { return m.id }
 func (m *mockProvider) Type() string { return "mock" }
+
+// timedProvider is a ctx-aware provider with a configurable type, used to
+// exercise per-provider-type timeout budgets.
+type timedProvider struct {
+	id     string
+	typ    string
+	delay  time.Duration
+	block  bool // wait for ctx cancellation instead of delaying
+	calls  int
+}
+
+func (m *timedProvider) ID() string   { return m.id }
+func (m *timedProvider) Type() string { return m.typ }
+func (m *timedProvider) IsHealthy() bool { return true }
+func (m *timedProvider) Models(ctx context.Context) ([]providers.ModelInfo, error) {
+	return []providers.ModelInfo{{ID: "m", Object: "model"}}, nil
+}
+func (m *timedProvider) Embeddings(ctx context.Context, req *providers.EmbeddingRequest) (*providers.EmbeddingResponse, error) {
+	return nil, nil
+}
+func (m *timedProvider) ChatCompletion(ctx context.Context, req *providers.ChatRequest) (io.ReadCloser, bool, int, error) {
+	m.calls++
+	if m.block {
+		<-ctx.Done()
+		return nil, false, 0, ctx.Err()
+	}
+	if m.delay > 0 {
+		select {
+		case <-ctx.Done():
+			return nil, false, 0, ctx.Err()
+		case <-time.After(m.delay):
+		}
+	}
+	return io.NopCloser(bytes.NewReader([]byte("success from " + m.id))), false, http.StatusOK, nil
+}
+
+func TestTargetTimeoutMsProviderAware(t *testing.T) {
+	t.Setenv("GOROUTE_SLOW_RESPONSE_MS", "")
+	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "")
+	if got := targetTimeoutMs("mock"); got != 30000 {
+		t.Errorf("generic timeout = %dms, want 30000", got)
+	}
+	if got := targetTimeoutMs("opencode-cli"); got != 180000 {
+		t.Errorf("opencode-cli timeout = %dms, want 180000", got)
+	}
+	if got := targetTimeoutMs("OpenCode-CLI"); got != 180000 {
+		t.Errorf("opencode-cli timeout (case) = %dms, want 180000", got)
+	}
+
+	// Generic env override must not shrink the cli budget, and the cli
+	// override must not change other providers.
+	t.Setenv("GOROUTE_SLOW_RESPONSE_MS", "1234")
+	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "4567")
+	if got := targetTimeoutMs("mock"); got != 1234 {
+		t.Errorf("generic timeout with env = %dms, want 1234", got)
+	}
+	if got := targetTimeoutMs("opencode-cli"); got != 4567 {
+		t.Errorf("opencode-cli timeout with env = %dms, want 4567", got)
+	}
+}
+
+// A cli target slower than the generic 30s-style budget (shrunk via env for
+// the test) but inside its own budget must succeed, not fail over.
+func TestRouterComboOpenCodeCLISlowButWithinBudgetSucceeds(t *testing.T) {
+	t.Setenv("GOROUTE_SLOW_RESPONSE_MS", "50")
+	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "5000")
+
+	cli := &timedProvider{id: "local-cli", typ: "opencode-cli", delay: 300 * time.Millisecond}
+	backup := &mockProvider{id: "backup"}
+
+	r := NewRouter()
+	r.RegisterProvider(cli)
+	r.RegisterProvider(backup)
+	r.RegisterCombo("cli-combo", "failover", []Target{
+		{ProviderID: "local-cli", Model: "opencode/hy4-flash-free"},
+		{ProviderID: "backup", Model: "opencode/hy4-flash-free"},
+	})
+
+	body, _, status, meta, err := r.ExecuteEx(context.Background(), &providers.ChatRequest{
+		Model:    "cli-combo",
+		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	defer body.Close()
+	if status != http.StatusOK {
+		t.Fatalf("expected 200, got %d", status)
+	}
+	if meta == nil || meta.ProviderID != "local-cli" {
+		t.Fatalf("expected local-cli to serve, got meta=%+v", meta)
+	}
+	if backup.callCount != 0 {
+		t.Errorf("backup must not be called, got %d", backup.callCount)
+	}
+}
+
+// A hung cli target must still hit its (finite) budget and fail over.
+func TestRouterComboOpenCodeCLIHungFailsOverWithinBudget(t *testing.T) {
+	t.Setenv("GOROUTE_SLOW_RESPONSE_MS", "50")
+	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "200")
+
+	cli := &timedProvider{id: "hung-cli", typ: "opencode-cli", block: true}
+	backup := &mockProvider{id: "backup"}
+
+	r := NewRouter()
+	r.RegisterProvider(cli)
+	r.RegisterProvider(backup)
+	r.RegisterCombo("hung-cli-combo", "failover", []Target{
+		{ProviderID: "hung-cli", Model: "opencode/hy4-flash-free"},
+		{ProviderID: "backup", Model: "opencode/hy4-flash-free"},
+	})
+
+	start := time.Now()
+	body, _, status, meta, err := r.ExecuteEx(context.Background(), &providers.ChatRequest{
+		Model:    "hung-cli-combo",
+		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	defer body.Close()
+	if status != http.StatusOK || meta == nil || meta.ProviderID != "backup" {
+		t.Fatalf("expected backup after hung cli timeout, status=%d meta=%+v", status, meta)
+	}
+	if elapsed > 3*time.Second {
+		t.Errorf("failover took %s, want within the cli budget + slack", elapsed)
+	}
+	if cli.calls != 1 {
+		t.Errorf("hung cli calls = %d, want 1 (timeout breaks, no in-place retry)", cli.calls)
+	}
+}
+
+// Non-cli providers keep the generic budget: a target slower than
+// GOROUTE_SLOW_RESPONSE_MS times out and fails over.
+func TestRouterComboGenericProviderTimeoutUnchanged(t *testing.T) {
+	t.Setenv("GOROUTE_SLOW_RESPONSE_MS", "100")
+	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "5000")
+
+	slow := &timedProvider{id: "slow-mock", typ: "mock", block: true}
+	backup := &mockProvider{id: "backup"}
+
+	r := NewRouter()
+	r.RegisterProvider(slow)
+	r.RegisterProvider(backup)
+	r.RegisterCombo("slow-combo", "failover", []Target{
+		{ProviderID: "slow-mock", Model: "some-model"},
+		{ProviderID: "backup", Model: "some-model"},
+	})
+
+	start := time.Now()
+	body, _, status, meta, err := r.ExecuteEx(context.Background(), &providers.ChatRequest{
+		Model:    "slow-combo",
+		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	defer body.Close()
+	if status != http.StatusOK || meta == nil || meta.ProviderID != "backup" {
+		t.Fatalf("expected backup after generic timeout, status=%d meta=%+v", status, meta)
+	}
+	if elapsed > 3*time.Second {
+		t.Errorf("generic failover took %s, want ~100ms + slack", elapsed)
+	}
+}
 func (m *mockProvider) IsHealthy() bool {
 	return true
 }

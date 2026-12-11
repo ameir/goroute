@@ -3,7 +3,11 @@ package providers
 import (
 	"context"
 	"io"
+	"os"
 	"regexp"
+	"strconv"
+	"strings"
+	"time"
 )
 
 // MuseMinOutputTokens floors the output budget for Meta Muse models on
@@ -16,6 +20,25 @@ import (
 // applies). OmniRoute parity: applyMuseSparkMinOutputTokens, widened to
 // muse-ember with a floor sized to the observed reasoning burn.
 const MuseMinOutputTokens = 16_384
+
+// OpenCodeCLIGenerationTimeout bounds one opencode-cli generation end to
+// end (session prompt, /wait, and the message poll that follows). Large
+// contexts legitimately take far longer than the router's generic 30s
+// slow-response budget, so this provider type gets its own finite bound,
+// shared by the router's per-target timeout and the provider's poll
+// deadline so the two budgets cannot drift apart. Override with
+// GOROUTE_OPENCODE_CLI_TIMEOUT_MS (milliseconds), following the existing
+// GOROUTE_SLOW_RESPONSE_MS pattern in the router.
+const defaultOpenCodeCLIGenerationTimeout = 180 * time.Second
+
+func OpenCodeCLIGenerationTimeout() time.Duration {
+	if v := strings.TrimSpace(os.Getenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS")); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+			return time.Duration(n) * time.Millisecond
+		}
+	}
+	return defaultOpenCodeCLIGenerationTimeout
+}
 
 var museModelRegex = regexp.MustCompile(`(?i)(?:^|/|\b)muse-(?:spark|ember)\b`)
 

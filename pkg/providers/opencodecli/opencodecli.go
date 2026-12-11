@@ -251,7 +251,27 @@ func contentToString(c interface{}) string {
 	return ""
 }
 
+// pollInterval is the delay between message polls while the assistant row
+// lags /wait. A var seam so tests can shrink it.
+var pollInterval = 300 * time.Millisecond
+
+// abortSession best-effort interrupts a session's agent loop on the local
+// service (POST /api/session/{id}/interrupt). It runs on a fresh context
+// derived from context.WithoutCancel because the caller's context is
+// typically the thing that just timed out or was cancelled; cancelling the
+// interrupt along with it would leave the service generating into a session
+// nobody is reading. Bounded to a few seconds so a blackholed service
+// cannot stall failover.
+func (p *Provider) abortSession(sessionID string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(context.Background()), 3*time.Second)
+	defer cancel()
+	if code, err := p.do(ctx, http.MethodPost, "/api/session/"+sessionID+"/interrupt", nil, nil); err != nil {
+		log.Printf("[opencode-cli] interrupt session %s: status=%d err=%v", sessionID, code, err)
+	}
+}
+
 func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatRequest) (io.ReadCloser, bool, int, error) {
+	generationStart := time.Now()
 	// 1. Create a session.
 	var sessRaw json.RawMessage
 	if code, err := p.do(ctx, http.MethodPost, "/api/session", map[string]interface{}{}, &sessRaw); err != nil || code >= 300 {
@@ -321,6 +341,9 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 	// response may be empty/streamed, so don't JSON-decode it; a fresh session
 	// means we can read the assistant reply from the message list afterward.
 	if code, err := p.do(ctx, http.MethodPost, "/api/session/"+sessionID+"/prompt", map[string]interface{}{"text": prompt}, nil); err != nil || code >= 300 {
+		if ctx.Err() != nil {
+			p.abortSession(sessionID)
+		}
 		return nil, false, codeOr(code, http.StatusBadGateway), fmt.Errorf("opencode: prompt failed: %v", err)
 	}
 	after := int64(0)
@@ -335,9 +358,13 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 
 	// 5. Read messages; surface an assistant error as a non-2xx so the router
 	// fails over. The assistant row may lag /wait briefly, so poll for a
-	// non-empty reply or an error (up to ~30s) instead of emitting an empty 200.
+	// non-empty reply or an error instead of emitting an empty 200. The
+	// deadline is the shared opencode-cli generation bound measured from
+	// the start of the call (the same budget the router enforces), so a
+	// long prompt+wait does not leave only a token poll tail, and a hung
+	// session still fails finitely.
 	var text string
-	deadline := time.Now().Add(30 * time.Second)
+	deadline := generationStart.Add(providers.OpenCodeCLIGenerationTimeout())
 	pollCount := 0
 	for {
 		var msgRaw json.RawMessage
@@ -353,10 +380,20 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 		if text != "" {
 			break
 		}
+		if ctx.Err() != nil {
+			p.abortSession(sessionID)
+			return nil, false, http.StatusBadGateway, fmt.Errorf("opencode: %w", ctx.Err())
+		}
 		if time.Now().After(deadline) {
+			p.abortSession(sessionID)
 			return nil, false, http.StatusBadGateway, fmt.Errorf("opencode: empty reply from %s", req.Model)
 		}
-		time.Sleep(300 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			p.abortSession(sessionID)
+			return nil, false, http.StatusBadGateway, fmt.Errorf("opencode: %w", ctx.Err())
+		case <-time.After(pollInterval):
+		}
 	}
 
 	created0 := int(time.Now().Unix())

@@ -89,6 +89,23 @@ func slowResponseMs() int64 {
 	return 30000
 }
 
+// targetTimeoutMs is the per-target budget for one provider type. Ordinary
+// providers keep the generic slow-response budget; opencode-cli generations
+// (a local agent loop over a 90+-message context) routinely exceed 30s, so
+// they use the longer finite bound shared with the provider's own poll
+// deadline (providers.OpenCodeCLIGenerationTimeout), keeping a genuinely
+// hung cli call failover-able instead of unbounded.
+func targetTimeoutMs(providerType string) int64 {
+	if strings.EqualFold(providerType, "opencode-cli") {
+		return providers.OpenCodeCLIGenerationTimeout().Milliseconds()
+	}
+	return slowResponseMs()
+}
+
+func targetTimeout(providerType string) time.Duration {
+	return time.Duration(targetTimeoutMs(providerType)) * time.Millisecond
+}
+
 // upstreamResult is the outcome of a single upstream call.
 type upstreamResult struct {
 	body             io.ReadCloser
@@ -904,7 +921,7 @@ func (r *Router) executeComboRecursive(ctx context.Context, combo *Combo, req *p
 			translator.SanitizeChatRequest(prov.ID(), prov.Type(), &targetReq)
 
 			start := time.Now()
-			timeout := time.Duration(slowResponseMs()) * time.Millisecond
+			timeout := targetTimeout(prov.Type())
 			res := callUpstreamWithRateLimitRetry(ctx, timeout, target.ProviderID+"/"+target.Model, state.attempts < maxComboAttempts, func(c context.Context) (io.ReadCloser, bool, int, error) {
 				return prov.ChatCompletion(c, &targetReq)
 			})
@@ -965,10 +982,10 @@ func (r *Router) executeComboRecursive(ctx context.Context, combo *Combo, req *p
 			// If success (2xx or 3xx), check the slow-response threshold before
 			// recording success so the circuit breaker sees exactly one outcome.
 			if statusCode >= 200 && statusCode < 400 {
-				if elapsedMs > slowResponseMs() {
-					log.Printf("[GoRoute] Slow response: %s/%s took %dms (>%dms), counting as failure", target.ProviderID, target.Model, elapsedMs, slowResponseMs())
+				if elapsedMs > targetTimeoutMs(prov.Type()) {
+					log.Printf("[GoRoute] Slow response: %s/%s took %dms (>%dms), counting as failure", target.ProviderID, target.Model, elapsedMs, targetTimeoutMs(prov.Type()))
 					cb.RecordFailure()
-					resilience.GlobalCooldown.MarkCooldown(target.ProviderID, target.Model, 0, "slow response", time.Duration(slowResponseMs())*time.Millisecond)
+					resilience.GlobalCooldown.MarkCooldown(target.ProviderID, target.Model, 0, "slow response", timeout)
 					lastErr = fmt.Errorf("slow response: %s/%s took %dms", target.ProviderID, target.Model, elapsedMs)
 					lastStatus = statusCode
 					body.Close()
@@ -1169,7 +1186,7 @@ func (r *Router) executeDirect(ctx context.Context, req *providers.ChatRequest, 
 			targetReq := *req
 			translator.SanitizeChatRequest(p.ID(), p.Type(), &targetReq)
 			start := time.Now()
-			timeout := time.Duration(slowResponseMs()) * time.Millisecond
+			timeout := targetTimeout(p.Type())
 			res := callUpstreamWithRateLimitRetry(ctx, timeout, p.ID()+"/"+req.Model, state.attempts < maxComboAttempts, func(c context.Context) (io.ReadCloser, bool, int, error) {
 				return p.ChatCompletion(c, &targetReq)
 			})
@@ -1202,10 +1219,10 @@ func (r *Router) executeDirect(ctx context.Context, req *providers.ChatRequest, 
 				return nil, false, 499, ctx.Err()
 			}
 			if err == nil && statusCode >= 200 && statusCode < 400 {
-				if elapsed := time.Since(start).Milliseconds(); elapsed > slowResponseMs() {
-					log.Printf("[GoRoute] Slow response: %s/%s took %dms (>%dms), counting as failure", p.ID(), req.Model, elapsed, slowResponseMs())
+				if elapsed := time.Since(start).Milliseconds(); elapsed > targetTimeoutMs(p.Type()) {
+					log.Printf("[GoRoute] Slow response: %s/%s took %dms (>%dms), counting as failure", p.ID(), req.Model, elapsed, targetTimeoutMs(p.Type()))
 					cb.RecordFailure()
-					resilience.GlobalCooldown.MarkCooldown(p.ID(), req.Model, 0, "slow response", time.Duration(slowResponseMs())*time.Millisecond)
+					resilience.GlobalCooldown.MarkCooldown(p.ID(), req.Model, 0, "slow response", timeout)
 					lastErr = fmt.Errorf("slow response: %s/%s took %dms", p.ID(), req.Model, elapsed)
 					lastStatus = statusCode
 					body.Close()
