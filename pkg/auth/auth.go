@@ -168,6 +168,13 @@ func (s *Store) ListUsernames() []string {
 
 // SetPassword creates or updates an account. The password is bcrypt-hashed
 // before it touches storage; the plaintext is never persisted.
+//
+// When the account already existed, every live session for it is revoked
+// after a successful password set (mirroring ChangeCredentials/DeleteUser):
+// the out-of-band CLI reset (`goroute auth passwd`) writes through this
+// method, and leaving pre-reset sessions valid would defeat the reset.
+// Creating a brand-new account (bootstrap/first-account) revokes nothing —
+// no sessions can exist for it yet.
 func (s *Store) SetPassword(username, password string) error {
 	username = strings.TrimSpace(username)
 	if username == "" {
@@ -183,10 +190,9 @@ func (s *Store) SetPassword(username, password string) error {
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	users, err := s.loadUsers()
 	if err != nil {
+		s.mu.Unlock()
 		return err
 	}
 
@@ -200,7 +206,18 @@ func (s *Store) SetPassword(username, password string) error {
 	}
 	users[username] = rec
 
-	return s.saveUsers(users)
+	err = s.saveUsers(users)
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if existed {
+		// Best-effort, mirroring DeleteUser/ChangeCredentials: the
+		// password just changed, so sessions minted under the old
+		// password must not survive it.
+		_ = s.RevokeUserSessions(username)
+	}
+	return nil
 }
 
 // DeleteUser removes an account and invalidates its sessions.

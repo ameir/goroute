@@ -114,6 +114,62 @@ func TestPasswordRotationInvalidatesOldPassword(t *testing.T) {
 	}
 }
 
+// TestSetPasswordRevokesExistingSessions: an out-of-band password reset
+// (CLI `auth passwd`, which writes through SetPassword) must invalidate
+// sessions minted under the old password, like ChangeCredentials and
+// DeleteUser do. First-account creation (bootstrap) must stay sane: no
+// sessions exist yet and one created afterwards remains valid until the
+// next password set.
+func TestSetPasswordRevokesExistingSessions(t *testing.T) {
+	s := newTestStore(t)
+
+	// Bootstrap/first account: creating it must not error or pre-revoke
+	// anything (there are no sessions yet).
+	if err := s.SetPassword("admin", "first-password"); err != nil {
+		t.Fatalf("bootstrap SetPassword: %v", err)
+	}
+	sess1, err := s.CreateSession("admin")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if _, err := s.ValidateSession(sess1.Token); err != nil {
+		t.Fatalf("fresh session should validate: %v", err)
+	}
+
+	// A second user with a live session: resetting admin must not touch it.
+	if err := s.SetPassword("alice", "alice-password-1"); err != nil {
+		t.Fatalf("SetPassword alice: %v", err)
+	}
+	aliceSess, err := s.CreateSession("alice")
+	if err != nil {
+		t.Fatalf("CreateSession alice: %v", err)
+	}
+
+	// Password reset for the existing admin account revokes admin's
+	// sessions (all of them), leaving alice's untouched.
+	if err := s.SetPassword("admin", "second-password"); err != nil {
+		t.Fatalf("reset SetPassword: %v", err)
+	}
+	if _, err := s.ValidateSession(sess1.Token); err != ErrSessionNotFound {
+		t.Fatalf("pre-reset session = %v, want ErrSessionNotFound (revoked)", err)
+	}
+	if _, err := s.ValidateSession(aliceSess.Token); err != nil {
+		t.Fatalf("other user's session must survive admin reset: %v", err)
+	}
+
+	// The new password authenticates and can mint a fresh, valid session.
+	if _, err := s.Authenticate("admin", "second-password"); err != nil {
+		t.Fatalf("Authenticate with reset password: %v", err)
+	}
+	sess2, err := s.CreateSession("admin")
+	if err != nil {
+		t.Fatalf("CreateSession after reset: %v", err)
+	}
+	if _, err := s.ValidateSession(sess2.Token); err != nil {
+		t.Fatalf("post-reset session should validate: %v", err)
+	}
+}
+
 func TestChangeCredentialsUsernameOnly(t *testing.T) {
 	s := newTestStore(t)
 	if err := s.SetPassword("admin", "correct-horse-battery"); err != nil {
