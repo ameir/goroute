@@ -264,6 +264,7 @@ func NewServeCmd() *cobra.Command {
 			fmt.Printf("   Memory footprint:          < 15 MB RAM\n")
 
 			srv := proxy.NewServer(r, limiter, dashboardActive)
+			srv.SetBuildInfo(Version, BuildCommit)
 			srv.SetConfigPaths(cfgPath, defaultStore)
 
 			// Opt-in: let unauthenticated loopback callers (local CLI tools)

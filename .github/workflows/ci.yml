@@ -47,4 +47,5 @@ jobs:
         run: go vet ./...
 
       - name: Build Binary
-        run: go build -v ./cmd/goroute
+        shell: bash
+        run: go build -v -ldflags="-X main.BuildCommit=$(git rev-parse --short=7 HEAD 2>/dev/null || echo dev)" ./cmd/goroute

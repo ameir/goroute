@@ -38,6 +38,9 @@ INSTALLED=false
 
 if command -v go >/dev/null 2>&1; then
     echo "📦 Go toolchain detected. Compiling latest GoRoute binary..."
+    # NOTE: a module-proxy build (@latest) has no local git checkout to stamp
+    # from, so this path reports build "dev" in the dashboard. The pre-built
+    # release binaries below are stamped with the short commit at release time.
     GOBIN="$INSTALL_DIR" go install "github.com/${REPO}/cmd/goroute@latest" || true
     if [ -x "${INSTALL_DIR}/${BINARY_NAME}" ]; then
         INSTALLED=true

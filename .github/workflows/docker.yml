@@ -50,6 +50,9 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64
+          # Full SHA; the binary shortens it for display (see resolveBuildID).
+          build-args: |
+            BUILD_COMMIT=${{ github.sha }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

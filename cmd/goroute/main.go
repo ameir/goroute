@@ -9,6 +9,12 @@ import (
 
 var Version = "0.7.0"
 
+// BuildCommit is the short git commit this binary was built from, stamped at
+// build time via -ldflags "-X main.BuildCommit=<short-sha>" (see Makefile,
+// Dockerfile and .goreleaser.yaml, which derive it from git). Builds made
+// without that flag keep the "dev" fallback.
+var BuildCommit = "dev"
+
 func NewRootCmd(version string) *cobra.Command {
 	rootCmd := &cobra.Command{
 		Use:   "goroute",
