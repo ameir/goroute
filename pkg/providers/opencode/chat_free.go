@@ -91,32 +91,37 @@ func toChatTools(tools []interface{}) []interface{} {
 // keys on the anonymous lane, defaulting include_usage to true only
 // when the caller did not specify it — an explicit caller false wins,
 // mirroring how caller output budgets beat the anonymous synthesis. The
-// caller's map is copied, never mutated. A non-object caller value that
-// cannot be decoded as a JSON object is passed through untouched
-// rather than discarded.
+// caller's map is copied, never mutated. A present-but-null
+// include_usage counts as unspecified, and a non-object caller value
+// (array, string, number, ...) is treated as unspecified too: both
+// get the synthesized {include_usage:true} instead of forwarding an
+// invalid stream_options upstream.
 func mergeAnonymousStreamOptions(v interface{}) interface{} {
+	synthesized := func() interface{} {
+		return map[string]interface{}{"include_usage": true}
+	}
 	if m, ok := v.(map[string]interface{}); ok {
 		out := make(map[string]interface{}, len(m)+1)
 		for k, val := range m {
 			out[k] = val
 		}
-		if _, ok := out["include_usage"]; !ok {
+		if val, present := out["include_usage"]; !present || val == nil {
 			out["include_usage"] = true
 		}
 		return out
 	}
 	if v == nil {
-		return map[string]interface{}{"include_usage": true}
+		return synthesized()
 	}
 	b, err := json.Marshal(v)
 	if err != nil {
-		return v
+		return synthesized()
 	}
 	var m map[string]interface{}
 	if err := json.Unmarshal(b, &m); err != nil || m == nil {
-		return v
+		return synthesized()
 	}
-	if _, ok := m["include_usage"]; !ok {
+	if val, present := m["include_usage"]; !present || val == nil {
 		m["include_usage"] = true
 	}
 	return m

@@ -317,6 +317,69 @@ func TestAnonymousStreamOptionsPreserved(t *testing.T) {
 	}
 }
 
+// Non-object caller stream_options counts as unspecified on the
+// anonymous lane: arrays, strings, and null are replaced with the
+// synthesized {include_usage:true} rather than forwarded upstream.
+// A present-but-null include_usage likewise defaults to true, while
+// an explicit false (with unknown keys) and an absent stream_options
+// keep their existing behavior.
+func TestAnonymousStreamOptionsNonObjectAndNullIncludeUsage(t *testing.T) {
+	harness := harnessConfig{prompt: "P"}
+	newReq := func(so interface{}) *providers.ChatRequest {
+		return &providers.ChatRequest{
+			Model:         "hy4-flash-free",
+			Messages:      []providers.ChatMessage{{Role: "user", Content: "hi"}},
+			StreamOptions: so,
+		}
+	}
+	wantSynthesized := func(name string, so interface{}) {
+		t.Helper()
+		got := buildFreeLaneChatRequest(newReq(so), harness, true)
+		gotSO, ok := got.StreamOptions.(map[string]interface{})
+		if !ok {
+			t.Fatalf("%s: StreamOptions = %T %v, want synthesized map", name, got.StreamOptions, got.StreamOptions)
+		}
+		if gotSO["include_usage"] != true || len(gotSO) != 1 {
+			t.Errorf("%s: stream_options = %v, want exactly include_usage=true", name, gotSO)
+		}
+	}
+
+	wantSynthesized("array stream_options", []interface{}{"bogus"})
+	wantSynthesized("string stream_options", "bogus")
+	wantSynthesized("null stream_options", nil)
+
+	// Absent (no stream_options at all) is unchanged: synthesized too.
+	gotAbsent := buildFreeLaneChatRequest(&providers.ChatRequest{
+		Model:    "hy4-flash-free",
+		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+	}, harness, true)
+	soAbsent, _ := gotAbsent.StreamOptions.(map[string]interface{})
+	if soAbsent["include_usage"] != true || len(soAbsent) != 1 {
+		t.Errorf("absent stream_options: stream_options = %v, want exactly include_usage=true", soAbsent)
+	}
+
+	// include_usage present-but-null counts as unspecified.
+	nullCaller := map[string]interface{}{"include_usage": nil}
+	gotNull := buildFreeLaneChatRequest(newReq(nullCaller), harness, true)
+	soNull, _ := gotNull.StreamOptions.(map[string]interface{})
+	if soNull["include_usage"] != true || len(soNull) != 1 {
+		t.Errorf("include_usage:null: stream_options = %v, want exactly include_usage=true", soNull)
+	}
+	if val, present := nullCaller["include_usage"]; !present || val != nil {
+		t.Errorf("caller map mutated by shaping: %v", nullCaller)
+	}
+
+	// Explicit false + unknown key is preserved unchanged (also
+	// covered by TestAnonymousStreamOptionsPreserved; pinned here
+	// alongside the null case it contrasts with).
+	falseCaller := map[string]interface{}{"include_usage": false, "other": "x"}
+	gotFalse := buildFreeLaneChatRequest(newReq(falseCaller), harness, true)
+	soFalse, _ := gotFalse.StreamOptions.(map[string]interface{})
+	if soFalse["include_usage"] != false || soFalse["other"] != "x" || len(soFalse) != 2 {
+		t.Errorf("include_usage:false: stream_options = %v, want caller keys verbatim", soFalse)
+	}
+}
+
 func intPtr(v int) *int { return &v }
 
 // Anonymous Responses-surface requests are gzipped with the genuine
