@@ -279,6 +279,12 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 		}
 	}
 	providerID, modelID := splitModel(modelSpec)
+	// Synthesized responses echo the bare model id, matching the direct
+	// opencode provider, not the full routed spec passed through by the router.
+	respModel := modelID
+	if respModel == "" {
+		respModel = req.Model
+	}
 	if providerID != "" && modelID != "" {
 		_, _ = p.do(ctx, http.MethodPost, "/api/session/"+sessionID+"/model",
 			map[string]interface{}{"model": map[string]interface{}{"providerID": providerID, "id": modelID}}, nil)
@@ -356,11 +362,11 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 	created0 := int(time.Now().Unix())
 	if req.Stream {
 		chunk := map[string]interface{}{
-			"id": fmt.Sprintf("chatcmpl-%d", created0), "object": "chat.completion.chunk", "created": created0, "model": req.Model,
+			"id": fmt.Sprintf("chatcmpl-%d", created0), "object": "chat.completion.chunk", "created": created0, "model": respModel,
 			"choices": []map[string]interface{}{{"index": 0, "delta": map[string]interface{}{"role": "assistant", "content": text}, "finish_reason": nil}},
 		}
 		final := map[string]interface{}{
-			"id": fmt.Sprintf("chatcmpl-%d", created0), "object": "chat.completion.chunk", "created": created0, "model": req.Model,
+			"id": fmt.Sprintf("chatcmpl-%d", created0), "object": "chat.completion.chunk", "created": created0, "model": respModel,
 			"choices": []map[string]interface{}{{"index": 0, "delta": map[string]interface{}{}, "finish_reason": "stop"}},
 		}
 		var buf bytes.Buffer
@@ -375,7 +381,7 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 	}
 
 	resp := map[string]interface{}{
-		"id": fmt.Sprintf("chatcmpl-%d", created0), "object": "chat.completion", "created": created0, "model": req.Model,
+		"id": fmt.Sprintf("chatcmpl-%d", created0), "object": "chat.completion", "created": created0, "model": respModel,
 		"choices": []map[string]interface{}{{"index": 0, "message": map[string]interface{}{"role": "assistant", "content": text}, "finish_reason": "stop"}},
 	}
 	eb, _ := json.Marshal(resp)

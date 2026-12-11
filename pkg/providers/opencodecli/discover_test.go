@@ -482,7 +482,15 @@ func TestChatCompletionPrefixedModelStripsSelfPrefix(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ChatCompletion: %v (status %d)", err, status)
 	}
+	respData, _ := io.ReadAll(body)
 	body.Close()
+	var respBody map[string]interface{}
+	if err := json.Unmarshal(respData, &respBody); err != nil {
+		t.Fatalf("decode synthesized response: %v (%s)", err, respData)
+	}
+	if respBody["model"] != "hy4-flash-free" {
+		t.Fatalf("synthesized response model=%v, want bare model id hy4-flash-free (direct-provider parity)", respBody["model"])
+	}
 	m, _ := modelBody["model"].(map[string]interface{})
 	if m["providerID"] != "opencode" || m["id"] != "hy4-flash-free" {
 		t.Fatalf("model selection=%v, want providerID=opencode id=hy4-flash-free", m)
