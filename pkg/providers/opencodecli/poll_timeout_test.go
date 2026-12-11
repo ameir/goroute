@@ -111,8 +111,8 @@ func TestPollDeadlineInterruptsSession(t *testing.T) {
 	if elapsed > 3*time.Second {
 		t.Errorf("poll deadline took %s, want ~250ms + slack", elapsed)
 	}
-	if n := interrupts.Load(); n == 0 {
-		t.Error("deadline expiry must interrupt the session on the service")
+	if n := interrupts.Load(); n != 1 {
+		t.Errorf("deadline expiry must interrupt the session exactly once, got %d interrupts", n)
 	}
 }
 
@@ -188,8 +188,8 @@ func TestHungWaitFailsWithinGenerationBudget(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "generation timed out") {
 		t.Errorf("err = %v, want generation-timeout wrapping context.DeadlineExceeded", err)
 	}
-	if n := interrupts.Load(); n == 0 {
-		t.Error("budget expiry during /wait must interrupt the session on the service")
+	if n := interrupts.Load(); n != 1 {
+		t.Errorf("budget expiry during /wait must interrupt the session exactly once, got %d interrupts", n)
 	}
 }
 
@@ -231,8 +231,8 @@ func TestGenerationBudgetExpirySameShapeWaitAndPoll(t *testing.T) {
 		if tc.status != http.StatusGatewayTimeout {
 			t.Errorf("%s: status = %d, want %d", phase, tc.status, http.StatusGatewayTimeout)
 		}
-		if tc.interrupts == 0 {
-			t.Errorf("%s: budget expiry must interrupt the session", phase)
+		if tc.interrupts != 1 {
+			t.Errorf("%s: budget expiry must interrupt the session exactly once, got %d interrupts", phase, tc.interrupts)
 		}
 	}
 	if waitErr != nil && pollErr != nil && waitErr.Error() != pollErr.Error() {
@@ -292,7 +292,82 @@ func TestPollContextCancelInterruptsSession(t *testing.T) {
 	if err == nil {
 		t.Fatal("want error after context cancellation")
 	}
-	if n := interrupts.Load(); n == 0 {
-		t.Error("context cancellation must interrupt the session on the service")
+	if n := interrupts.Load(); n != 1 {
+		t.Errorf("context cancellation must interrupt the session exactly once, got %d interrupts", n)
+	}
+}
+
+// newAssistantErrorTestServer builds a minimal explicit-URL service
+// whose /wait and/or message endpoints surface an assistant-turn
+// error (extractError shape) instead of a reply. Interrupt calls
+// are counted.
+func newAssistantErrorTestServer(waitError, messageError bool) (*httptest.Server, *atomic.Int32) {
+	var interrupts atomic.Int32
+	errPayload := []byte(`{"data":[{"type":"assistant","error":{"message":"assistant exploded"}}]}`)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/session", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": "sess-1"})
+	})
+	mux.HandleFunc("/api/session/sess-1/model", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/api/session/sess-1/prompt", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/api/session/sess-1/interrupt", func(w http.ResponseWriter, r *http.Request) {
+		interrupts.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{"interrupted": true})
+	})
+	mux.HandleFunc("/api/experimental/session/sess-1/wait", func(w http.ResponseWriter, r *http.Request) {
+		if waitError {
+			w.Write(errPayload)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	})
+	mux.HandleFunc("/api/session/sess-1/message", func(w http.ResponseWriter, r *http.Request) {
+		if messageError {
+			w.Write(errPayload)
+			return
+		}
+		w.Write([]byte(`{"data":[]}`))
+	})
+	return httptest.NewServer(mux), &interrupts
+}
+
+// An assistant-turn error surfaced after a session exists must still
+// interrupt that session exactly once (best-effort abortSession on
+// the error returns from /wait and from the message poll), with the
+// extracted (status, error) unchanged.
+func TestAssistantErrorInterruptsSessionExactlyOnce(t *testing.T) {
+	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "60000")
+
+	for name, tc := range map[string]struct {
+		waitError    bool
+		messageError bool
+	}{
+		"wait assistant error": {waitError: true},
+		"poll assistant error": {messageError: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv, interrupts := newAssistantErrorTestServer(tc.waitError, tc.messageError)
+			defer srv.Close()
+
+			p := New("opencode-cli", srv.URL, "", nil)
+			_, _, status, err := p.ChatCompletion(context.Background(), &providers.ChatRequest{
+				Model:    "opencode/hy4-flash-free",
+				Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+			})
+			if err == nil || !strings.Contains(err.Error(), "assistant exploded") {
+				t.Fatalf("err = %v, want the extracted assistant error", err)
+			}
+			if status != http.StatusBadGateway {
+				t.Errorf("status = %d, want %d (assistant-error status unchanged)", status, http.StatusBadGateway)
+			}
+			if n := interrupts.Load(); n != 1 {
+				t.Errorf("assistant-error path must interrupt the session exactly once, got %d interrupts", n)
+			}
+		})
 	}
 }

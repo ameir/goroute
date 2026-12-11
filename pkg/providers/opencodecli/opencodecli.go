@@ -415,6 +415,7 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 		return nil, false, status, exp
 	}
 	if st, emsg := extractError(waitRaw); st != 0 {
+		p.abortSession(sessionID)
 		return nil, false, st, fmt.Errorf("opencode: %s", emsg)
 	}
 
@@ -436,6 +437,7 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 			log.Printf("[opencode-cli] poll %d for %s: status=%d", pollCount, req.Model, msgCode)
 		}
 		if st, emsg := extractError(msgRaw); st != 0 {
+			p.abortSession(sessionID)
 			return nil, false, st, fmt.Errorf("opencode: %s", emsg)
 		}
 		text = extractReply(msgRaw, after)
