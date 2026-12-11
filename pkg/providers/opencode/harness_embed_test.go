@@ -1,7 +1,11 @@
 package opencode
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -258,4 +262,202 @@ func TestHarnessEnvOverridesConfigAndEmbedded(t *testing.T) {
 			t.Errorf("tools = %v, want config tools", harnessToolNames(hc.tools))
 		}
 	})
+}
+
+// captureHarnessLog redirects the standard logger for the duration of the
+// test and returns a func yielding what was logged.
+func captureHarnessLog(t *testing.T) func() string {
+	t.Helper()
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(old) })
+	return buf.String
+}
+
+func wantEmbeddedPrompt(hc harnessConfig) string {
+	return RenderHarnessPrompt(strings.TrimSpace(embeddedHarnessPrompt), hc.tools)
+}
+
+func assertEmbeddedTools(t *testing.T, hc harnessConfig) {
+	t.Helper()
+	embedded := embeddedHarnessTools()
+	if len(hc.tools) != len(embedded) {
+		t.Fatalf("tools len = %d, want embedded %d", len(hc.tools), len(embedded))
+	}
+	names := harnessToolNames(hc.tools)
+	for _, want := range []string{"shell", "write", "edit"} {
+		if !names[want] {
+			t.Errorf("tools must be the embedded set (missing %q): %v", want, names)
+		}
+	}
+}
+
+// TestHarnessEmptyAndMalformedConfiguredFilesFallBackToEmbedded pins that
+// empty prompt files and empty/malformed tools JSON (not just missing
+// files) fall back per-component to the embedded defaults.
+func TestHarnessEmptyAndMalformedConfiguredFilesFallBackToEmbedded(t *testing.T) {
+	t.Run("empty prompt file falls back to embedded prompt", func(t *testing.T) {
+		clearHarnessEnv(t)
+		promptFile := writeHarnessFile(t, "prompt.txt", "")
+		toolsFile := writeHarnessFile(t, "tools.json", sentinelToolsJSON)
+
+		prov := NewProvider("opencode", "https://opencode.ai/inference/openai/v1", "", map[string]string{
+			"x-goroute-harness-prompt-file": promptFile,
+			"x-goroute-harness-tools-file":  toolsFile,
+		})
+		hc := prov.harnessConfig()
+		if hc.prompt != wantEmbeddedPrompt(hc) {
+			t.Errorf("prompt = %q..., want embedded prompt", hc.prompt[:min(len(hc.prompt), 80)])
+		}
+		if !harnessToolNames(hc.tools)["customtool"] {
+			t.Errorf("readable tools must be preserved, got %v", harnessToolNames(hc.tools))
+		}
+	})
+
+	t.Run("whitespace-only prompt file falls back to embedded prompt", func(t *testing.T) {
+		clearHarnessEnv(t)
+		promptFile := writeHarnessFile(t, "prompt.txt", "  \n\t\n")
+
+		prov := NewProvider("opencode", "https://opencode.ai/inference/openai/v1", "", map[string]string{
+			"x-goroute-harness-prompt-file": promptFile,
+		})
+		hc := prov.harnessConfig()
+		if hc.prompt != wantEmbeddedPrompt(hc) {
+			t.Errorf("prompt = %q..., want embedded prompt", hc.prompt[:min(len(hc.prompt), 80)])
+		}
+		assertEmbeddedTools(t, hc)
+	})
+
+	t.Run("empty tools file falls back to embedded tools", func(t *testing.T) {
+		clearHarnessEnv(t)
+		promptFile := writeHarnessFile(t, "prompt.txt", "SENTINEL_PROMPT_ONLY")
+		toolsFile := writeHarnessFile(t, "tools.json", "")
+
+		prov := NewProvider("opencode", "https://opencode.ai/inference/openai/v1", "", map[string]string{
+			"x-goroute-harness-prompt-file": promptFile,
+			"x-goroute-harness-tools-file":  toolsFile,
+		})
+		hc := prov.harnessConfig()
+		if hc.prompt != "SENTINEL_PROMPT_ONLY" {
+			t.Errorf("prompt = %q, want sentinel prompt preserved", hc.prompt)
+		}
+		assertEmbeddedTools(t, hc)
+	})
+
+	t.Run("malformed tools JSON falls back to embedded tools", func(t *testing.T) {
+		clearHarnessEnv(t)
+		toolsFile := writeHarnessFile(t, "tools.json", "{not json")
+
+		prov := NewProvider("opencode", "https://opencode.ai/inference/openai/v1", "", map[string]string{
+			"x-goroute-harness-tools-file": toolsFile,
+		})
+		hc := prov.harnessConfig()
+		assertEmbeddedTools(t, hc)
+	})
+
+	t.Run("empty-array tools JSON falls back to embedded tools", func(t *testing.T) {
+		clearHarnessEnv(t)
+		toolsFile := writeHarnessFile(t, "tools.json", "[]")
+
+		prov := NewProvider("opencode", "https://opencode.ai/inference/openai/v1", "", map[string]string{
+			"x-goroute-harness-tools-file": toolsFile,
+		})
+		hc := prov.harnessConfig()
+		assertEmbeddedTools(t, hc)
+	})
+}
+
+// TestHarnessFallbackLogNamesOnlyEmbeddedComponents pins that the
+// construction log line names only the components that actually fell back
+// to the embedded defaults.
+func TestHarnessFallbackLogNamesOnlyEmbeddedComponents(t *testing.T) {
+	t.Run("missing prompt only names prompt", func(t *testing.T) {
+		clearHarnessEnv(t)
+		logged := captureHarnessLog(t)
+		toolsFile := writeHarnessFile(t, "tools.json", sentinelToolsJSON)
+
+		_ = NewProvider("opencode", "https://opencode.ai/inference/openai/v1", "", map[string]string{
+			"x-goroute-harness-prompt-file": filepath.Join(t.TempDir(), "missing-prompt.txt"),
+			"x-goroute-harness-tools-file":  toolsFile,
+		})
+		out := logged()
+		if !strings.Contains(out, "embedded defaults in use for: prompt") {
+			t.Errorf("log = %q, want embedded fallback named for prompt", out)
+		}
+		if strings.Contains(out, "for: tools") || strings.Contains(out, "prompt, tools") {
+			t.Errorf("log = %q, must not name tools as embedded fallback", out)
+		}
+	})
+
+	t.Run("missing tools only names tools", func(t *testing.T) {
+		clearHarnessEnv(t)
+		logged := captureHarnessLog(t)
+		promptFile := writeHarnessFile(t, "prompt.txt", "SENTINEL_PROMPT_ONLY")
+
+		_ = NewProvider("opencode", "https://opencode.ai/inference/openai/v1", "", map[string]string{
+			"x-goroute-harness-prompt-file": promptFile,
+			"x-goroute-harness-tools-file":  filepath.Join(t.TempDir(), "missing-tools.json"),
+		})
+		out := logged()
+		if !strings.Contains(out, "embedded defaults in use for: tools") {
+			t.Errorf("log = %q, want embedded fallback named for tools", out)
+		}
+		if strings.Contains(out, "for: prompt") {
+			t.Errorf("log = %q, must not name prompt as embedded fallback", out)
+		}
+	})
+
+	t.Run("both missing names both", func(t *testing.T) {
+		clearHarnessEnv(t)
+		logged := captureHarnessLog(t)
+
+		_ = NewProvider("opencode", "https://opencode.ai/inference/openai/v1", "", map[string]string{
+			"x-goroute-harness-prompt-file": filepath.Join(t.TempDir(), "missing-prompt.txt"),
+			"x-goroute-harness-tools-file":  filepath.Join(t.TempDir(), "missing-tools.json"),
+		})
+		out := logged()
+		if !strings.Contains(out, "embedded defaults in use for: prompt, tools") {
+			t.Errorf("log = %q, want embedded fallback named for prompt, tools", out)
+		}
+	})
+
+	t.Run("recovered prompt is not named as embedded", func(t *testing.T) {
+		clearHarnessEnv(t)
+		logged := captureHarnessLog(t)
+		t.Setenv("OPENCODE_HARNESS_PROMPT_FILE", filepath.Join(t.TempDir(), "missing-env-prompt.txt"))
+		t.Setenv("OPENCODE_HARNESS_PROMPT", "ENV_INLINE_FALLBACK")
+		toolsFile := writeHarnessFile(t, "tools.json", sentinelToolsJSON)
+
+		_ = NewProvider("opencode", "https://opencode.ai/inference/openai/v1", "", map[string]string{
+			"x-goroute-harness-tools-file": toolsFile,
+		})
+		out := logged()
+		if strings.Contains(out, "embedded defaults") {
+			t.Errorf("log = %q, must not claim embedded fallback for a recovered component", out)
+		}
+		if !strings.Contains(out, "next configured harness source") {
+			t.Errorf("log = %q, want next-source recovery named", out)
+		}
+	})
+}
+
+// TestEmbeddedHarnessHashPin pins the embedded harness copies by content
+// hash so silent hand-edits fail tests. To refresh deliberately (re-copy
+// the operator files ~/.goroute/opencode-harness-prompt.txt /
+// opencode-harness-tools.json over harness_prompt.txt /
+// harness_tools.json), recompute sha256sum of both files and update these
+// constants in the same commit.
+func TestEmbeddedHarnessHashPin(t *testing.T) {
+	const wantPromptSHA256 = "2699e9d5ce23a9ef55117385d77e8497189a2f74b4ed032474a6fd79b7171580"
+	const wantToolsSHA256 = "04ee5bc122b26aa3b007dd126110c32cdc92325ef76cf8024b03d0535c4902bf"
+
+	promptSum := sha256.Sum256([]byte(embeddedHarnessPrompt))
+	if got := hex.EncodeToString(promptSum[:]); got != wantPromptSHA256 {
+		t.Errorf("embedded harness prompt sha256 = %s, want pinned %s (refreshing embedded copies requires updating this pin)", got, wantPromptSHA256)
+	}
+	toolsSum := sha256.Sum256(embeddedHarnessToolsJSON)
+	if got := hex.EncodeToString(toolsSum[:]); got != wantToolsSHA256 {
+		t.Errorf("embedded harness tools sha256 = %s, want pinned %s (refreshing embedded copies requires updating this pin)", got, wantToolsSHA256)
+	}
 }

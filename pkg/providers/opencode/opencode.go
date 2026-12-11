@@ -452,30 +452,37 @@ func (p *Provider) loadHarnessFromEnv() {
 	p.mu.RUnlock()
 
 	var failures []string
+	promptFailed := false
 	tryPromptFile := func(path string) string {
 		b, err := os.ReadFile(path)
 		if err != nil {
+			promptFailed = true
 			failures = append(failures, fmt.Sprintf("prompt %s: %v", path, err))
 			return ""
 		}
 		if strings.TrimSpace(string(b)) == "" {
+			promptFailed = true
 			failures = append(failures, fmt.Sprintf("prompt %s: empty", path))
 			return ""
 		}
 		return string(b)
 	}
+	toolsFailed := false
 	tryToolsFile := func(path string) []interface{} {
 		b, err := os.ReadFile(path)
 		if err != nil {
+			toolsFailed = true
 			failures = append(failures, fmt.Sprintf("tools %s: %v", path, err))
 			return nil
 		}
 		var parsed []interface{}
 		if err := json.Unmarshal(b, &parsed); err != nil {
+			toolsFailed = true
 			failures = append(failures, fmt.Sprintf("tools %s: %v", path, err))
 			return nil
 		}
 		if len(parsed) == 0 {
+			toolsFailed = true
 			failures = append(failures, fmt.Sprintf("tools %s: empty", path))
 			return nil
 		}
@@ -516,11 +523,25 @@ func (p *Provider) loadHarnessFromEnv() {
 	}
 
 	if len(failures) > 0 {
-		fallback := "falling back to the next configured harness source"
-		if usedEmbeddedPrompt || usedEmbeddedTools {
-			fallback = "embedded defaults in use for those components"
+		// Name only the components that actually ended up on the embedded
+		// defaults (a configured source failed and no later source
+		// recovered that component); components that recovered from the
+		// next configured source are reported as such instead.
+		var embedded []string
+		if promptFailed && usedEmbeddedPrompt {
+			embedded = append(embedded, "prompt")
 		}
-		log.Printf("[opencode] configured harness file(s) could not be read (%s); %s", strings.Join(failures, "; "), fallback)
+		if toolsFailed && usedEmbeddedTools {
+			embedded = append(embedded, "tools")
+		}
+		var clauses []string
+		if len(embedded) > 0 {
+			clauses = append(clauses, "embedded defaults in use for: "+strings.Join(embedded, ", "))
+		}
+		if (promptFailed && !usedEmbeddedPrompt) || (toolsFailed && !usedEmbeddedTools) {
+			clauses = append(clauses, "next configured harness source used for the remaining failed component(s)")
+		}
+		log.Printf("[opencode] configured harness file(s) could not be read (%s); %s", strings.Join(failures, "; "), strings.Join(clauses, "; "))
 	}
 
 	if strings.TrimSpace(prompt) != "" || len(tools) > 0 {
