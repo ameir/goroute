@@ -92,8 +92,8 @@ func slowResponseMs() int64 {
 // targetTimeoutMs is the per-target budget for one provider type. Ordinary
 // providers keep the generic slow-response budget; opencode-cli generations
 // (a local agent loop over a 90+-message context) routinely exceed 30s, so
-// they use the longer finite bound shared with the provider's own poll
-// deadline (providers.OpenCodeCLIGenerationTimeout), keeping a genuinely
+// they use the longer finite bound the provider applies to its whole
+// generation (providers.OpenCodeCLIGenerationTimeout), keeping a genuinely
 // hung cli call failover-able instead of unbounded.
 func targetTimeoutMs(providerType string) int64 {
 	if strings.EqualFold(providerType, "opencode-cli") {

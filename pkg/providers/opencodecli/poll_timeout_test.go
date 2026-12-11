@@ -112,6 +112,108 @@ func TestPollDeadlineInterruptsSession(t *testing.T) {
 	}
 }
 
+// newHungWaitTestServer is like newPollTestServer except /wait blocks
+// until the client goes away (or a generous failsafe), so a call that
+// fails to bound /wait visibly overruns the generation budget instead
+// of hanging the test forever.
+func newHungWaitTestServer() (*httptest.Server, *atomic.Int32) {
+	var interrupts atomic.Int32
+	reply := []byte(`{"data":[{"type":"assistant","time":{"created":1.0},"content":[{"type":"text","text":"after wait"}]}]}`)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/session", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": "sess-1"})
+	})
+	mux.HandleFunc("/api/session/sess-1/model", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/api/session/sess-1/prompt", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/api/session/sess-1/interrupt", func(w http.ResponseWriter, r *http.Request) {
+		interrupts.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{"interrupted": true})
+	})
+	mux.HandleFunc("/api/experimental/session/sess-1/wait", func(w http.ResponseWriter, r *http.Request) {
+		// Reading the body first arms the server's conn-close
+		// notification (r.Context cancellation) while parked below.
+		_, _ = io.ReadAll(r.Body)
+		select {
+		case <-r.Context().Done():
+		case <-time.After(10 * time.Second):
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		}
+	})
+	mux.HandleFunc("/api/session/sess-1/message", func(w http.ResponseWriter, r *http.Request) {
+		w.Write(reply)
+	})
+	return httptest.NewServer(mux), &interrupts
+}
+
+// A hung /wait on the direct provider path (no router timeout there)
+// must fail within the shared generation budget — not run to the
+// 10-minute http.Client timeout — and interrupt the session.
+func TestHungWaitFailsWithinGenerationBudget(t *testing.T) {
+	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "250")
+
+	srv, interrupts := newHungWaitTestServer()
+	defer func() {
+		// The /wait handler is still parked when the budget fires;
+		// close client connections so Server.Close does not wait out
+		// the handler failsafe.
+		srv.CloseClientConnections()
+		srv.Close()
+	}()
+
+	p := New("opencode-cli", srv.URL, "", nil)
+	start := time.Now()
+	_, _, status, err := p.ChatCompletion(context.Background(), &providers.ChatRequest{
+		Model:    "opencode/hy4-flash-free",
+		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("want error when /wait hangs past the generation budget")
+	}
+	if elapsed > 3*time.Second {
+		t.Errorf("hung /wait took %s, want ~250ms budget + interrupt slack", elapsed)
+	}
+	if status != http.StatusBadGateway {
+		t.Errorf("status = %d, want %d", status, http.StatusBadGateway)
+	}
+	if n := interrupts.Load(); n == 0 {
+		t.Error("budget expiry during /wait must interrupt the session on the service")
+	}
+}
+
+// The synthesized streaming passthrough is unaffected by the budget
+// context: a reply inside the budget still streams to the caller.
+func TestStreamingReplyWithinGenerationBudget(t *testing.T) {
+	shrinkPollInterval(t)
+	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "5000")
+
+	srv, _ := newPollTestServer(0)
+	defer srv.Close()
+
+	p := New("opencode-cli", srv.URL, "", nil)
+	body, isStream, status, err := p.ChatCompletion(context.Background(), &providers.ChatRequest{
+		Model:    "opencode/hy4-flash-free",
+		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+		Stream:   true,
+	})
+	if err != nil {
+		t.Fatalf("ChatCompletion: %v (status %d)", err, status)
+	}
+	defer body.Close()
+	if !isStream {
+		t.Fatal("streaming caller must get the synthesized SSE stream")
+	}
+	data, _ := io.ReadAll(body)
+	if !strings.Contains(string(data), "late reply") || !strings.Contains(string(data), "[DONE]") {
+		t.Fatalf("unexpected streamed body: %s", data)
+	}
+}
+
 // Cancelling the caller's context (e.g. the router's timeout) while
 // polling must interrupt the session instead of leaving the service
 // generating into the void.

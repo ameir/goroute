@@ -271,7 +271,22 @@ func (p *Provider) abortSession(sessionID string) {
 }
 
 func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatRequest) (io.ReadCloser, bool, int, error) {
-	generationStart := time.Now()
+	// One shared generation budget bounds the whole call end to end —
+	// session create, model selection, prompt, /wait and the message
+	// poll — not just the poll. The router enforces the same budget on
+	// its cascade paths, but the prefixed direct path has no router
+	// timeout, so without this context a hung /wait (or prompt) would
+	// run until the 10-minute http.Client timeout instead of failing
+	// over within the budget. parentCtx is retained to tell a caller
+	// cancellation apart from budget expiry below; abortSession runs
+	// on a WithoutCancel context, so interrupting the session still
+	// works (bounded to 3s) after either fires.
+	parentCtx := ctx
+	budget := providers.OpenCodeCLIGenerationTimeout()
+	ctx, cancel := context.WithTimeout(parentCtx, budget)
+	defer cancel()
+	deadline := time.Now().Add(budget)
+
 	// 1. Create a session.
 	var sessRaw json.RawMessage
 	if code, err := p.do(ctx, http.MethodPost, "/api/session", map[string]interface{}{}, &sessRaw); err != nil || code >= 300 {
@@ -352,6 +367,14 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 	if waitCode >= 400 {
 		log.Printf("[opencode-cli] /wait for %s: status=%d body=%s", req.Model, waitCode, string(waitRaw))
 	}
+	if ctx.Err() != nil {
+		// Budget expiry or caller cancellation while /wait was in
+		// flight: the request above returned because the context
+		// fired, so fail here (interrupting the session) instead of
+		// falling through to a poll that can only fail the same way.
+		p.abortSession(sessionID)
+		return nil, false, http.StatusBadGateway, fmt.Errorf("opencode: %w", ctx.Err())
+	}
 	if st, emsg := extractError(waitRaw); st != 0 {
 		return nil, false, st, fmt.Errorf("opencode: %s", emsg)
 	}
@@ -360,11 +383,11 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 	// fails over. The assistant row may lag /wait briefly, so poll for a
 	// non-empty reply or an error instead of emitting an empty 200. The
 	// deadline is the shared opencode-cli generation bound measured from
-	// the start of the call (the same budget the router enforces), so a
-	// long prompt+wait does not leave only a token poll tail, and a hung
-	// session still fails finitely.
+	// the start of the call: prompt and /wait consume the same budget,
+	// so the poll only gets whatever remains of it, and the budget
+	// context above bounds every preceding call too. A hung session
+	// therefore still fails finitely, within the one budget.
 	var text string
-	deadline := generationStart.Add(providers.OpenCodeCLIGenerationTimeout())
 	pollCount := 0
 	for {
 		var msgRaw json.RawMessage
@@ -380,18 +403,24 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 		if text != "" {
 			break
 		}
-		if ctx.Err() != nil {
-			p.abortSession(sessionID)
-			return nil, false, http.StatusBadGateway, fmt.Errorf("opencode: %w", ctx.Err())
-		}
-		if time.Now().After(deadline) {
+		// Budget expiry is checked first: the budget context fires at
+		// the same instant as the deadline, and expiry (as opposed to
+		// caller cancellation) keeps the empty-reply error.
+		if !time.Now().Before(deadline) {
 			p.abortSession(sessionID)
 			return nil, false, http.StatusBadGateway, fmt.Errorf("opencode: empty reply from %s", req.Model)
+		}
+		if parentCtx.Err() != nil {
+			p.abortSession(sessionID)
+			return nil, false, http.StatusBadGateway, fmt.Errorf("opencode: %w", parentCtx.Err())
 		}
 		select {
 		case <-ctx.Done():
 			p.abortSession(sessionID)
-			return nil, false, http.StatusBadGateway, fmt.Errorf("opencode: %w", ctx.Err())
+			if parentCtx.Err() != nil {
+				return nil, false, http.StatusBadGateway, fmt.Errorf("opencode: %w", parentCtx.Err())
+			}
+			return nil, false, http.StatusBadGateway, fmt.Errorf("opencode: empty reply from %s", req.Model)
 		case <-time.After(pollInterval):
 		}
 	}
