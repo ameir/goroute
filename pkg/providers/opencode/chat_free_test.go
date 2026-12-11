@@ -47,14 +47,22 @@ func TestChatCompletionFromSSEMidStreamError(t *testing.T) {
 }
 
 func TestChatCompletionFromSSEMidStreamErrorNoStatus(t *testing.T) {
-	cases := map[string]string{
-		"object without status": `data: {"error":{"message":"boom","type":"server_error","code":"server_error"}}`,
-		"string error":          `data: {"error":"boom-string"}`,
-		"type error event":      `data: {"type":"error","message":"boom-typed","code":"overloaded"}`,
+	cases := []struct {
+		name       string
+		errLine    string
+		wantStatus int // se.Status
+		wantMapped int // sseErrorResponse status
+	}{
+		{"object without status", `data: {"error":{"message":"boom","type":"server_error","code":"server_error"}}`, 0, http.StatusBadGateway},
+		{"string error", `data: {"error":"boom-string"}`, 0, http.StatusBadGateway},
+		{"type error event", `data: {"type":"error","message":"boom-typed","code":"overloaded"}`, 0, http.StatusBadGateway},
+		{"string rate_limit_exceeded code", `data: {"error":{"message":"boom-slow","type":"rate_limit_error","code":"rate_limit_exceeded"}}`, http.StatusTooManyRequests, http.StatusTooManyRequests},
+		{"top-level rate_limit_exceeded code", `data: {"type":"error","code":"rate_limit_exceeded","message":"boom-toplevel"}`, http.StatusTooManyRequests, http.StatusTooManyRequests},
+		{"free usage limit code", `data: {"error":{"message":"boom-free","code":"FreeUsageLimitError"}}`, http.StatusTooManyRequests, http.StatusTooManyRequests},
 	}
-	for name, errLine := range cases {
-		t.Run(name, func(t *testing.T) {
-			sse := "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n" + errLine + "\n\n"
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sse := "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n" + tc.errLine + "\n\n"
 			out, err := chatCompletionFromSSE(strings.NewReader(sse), "hy4-flash-free")
 			if err == nil {
 				t.Fatalf("expected error, got body %s", out)
@@ -63,18 +71,55 @@ func TestChatCompletionFromSSEMidStreamErrorNoStatus(t *testing.T) {
 			if !errors.As(err, &se) {
 				t.Fatalf("error = %T %v, want *sseUpstreamError", err, err)
 			}
-			if se.Status != 0 {
-				t.Errorf("status = %d, want 0 (no status carried; caller defaults to 502)", se.Status)
+			if se.Status != tc.wantStatus {
+				t.Errorf("status = %d, want %d", se.Status, tc.wantStatus)
 			}
 			if !strings.Contains(se.Msg, "boom") {
 				t.Errorf("msg = %q, want upstream detail", se.Msg)
 			}
-			// The no-status mapping the caller applies.
+			// The mapping the caller applies.
 			body, status, ok := sseErrorResponse(err)
-			if !ok || status != http.StatusBadGateway || !strings.Contains(string(body), "boom") {
-				t.Errorf("sseErrorResponse = (%s, %d, %v), want upstream detail with 502", body, status, ok)
+			if !ok || status != tc.wantMapped || !strings.Contains(string(body), "boom") {
+				t.Errorf("sseErrorResponse = (%s, %d, %v), want upstream detail with %d", body, status, ok, tc.wantMapped)
 			}
 		})
+	}
+}
+
+// Numeric statuses keep passing through untouched, even alongside a string
+// code that would map elsewhere; unknown string codes stay unmapped.
+func TestSSEStatusFromMapStringCodes(t *testing.T) {
+	cases := []struct {
+		name string
+		m    map[string]interface{}
+		want int
+	}{
+		{"numeric status wins over rate_limit code", map[string]interface{}{"error": map[string]interface{}{"status": 503, "code": "rate_limit_exceeded"}}, 503},
+		{"numeric code string wins", map[string]interface{}{"code": "429"}, 429},
+		{"nested string code", map[string]interface{}{"error": map[string]interface{}{"code": "rate_limit_exceeded"}}, 429},
+		{"nested string type", map[string]interface{}{"error": map[string]interface{}{"type": "rate_limit_error"}}, 429},
+		{"responses wrapped error", map[string]interface{}{"response": map[string]interface{}{"error": map[string]interface{}{"code": "rate_limit_exceeded"}}}, 0},
+		{"unknown string code", map[string]interface{}{"error": map[string]interface{}{"code": "server_error", "type": "server_error"}}, 0},
+		{"no code at all", map[string]interface{}{"error": map[string]interface{}{"message": "boom"}}, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sseStatusFromMap(tc.m); got != tc.want {
+				t.Errorf("sseStatusFromMap = %d, want %d", got, tc.want)
+			}
+		})
+	}
+
+	// response.failed path: status is derived from the nested response map.
+	if got := sseStatusFromMap(map[string]interface{}{"error": map[string]interface{}{"code": "rate_limit_exceeded", "message": "slow"}}); got != http.StatusTooManyRequests {
+		t.Errorf("nested response error map = %d, want 429", got)
+	}
+	// Body fallback in sseErrorResponse covers the fully-wrapped Responses
+	// event shape (error only visible in the raw body).
+	raw := []byte(`{"type":"response.failed","response":{"status":"failed","error":{"code":"rate_limit_exceeded","message":"slow down"}}}`)
+	_, status, ok := sseErrorResponse(&sseUpstreamError{Body: raw, Msg: "slow down"})
+	if !ok || status != http.StatusTooManyRequests {
+		t.Errorf("sseErrorResponse(wrapped rate_limit) = (%d, %v), want (429, true)", status, ok)
 	}
 }
 
@@ -99,6 +144,12 @@ func TestFreeChatMidStreamErrorPropagates(t *testing.T) {
 			errorEvent: `{"error":{"message":"model exploded","type":"server_error","code":"server_error"}}`,
 			wantStatus: http.StatusBadGateway,
 			wantMsg:    "model exploded",
+		},
+		{
+			name:       "string rate_limit_exceeded code maps to 429",
+			errorEvent: `{"error":{"message":"slow down now","type":"rate_limit_error","code":"rate_limit_exceeded"}}`,
+			wantStatus: http.StatusTooManyRequests,
+			wantMsg:    "slow down now",
 		},
 	}
 	for _, tc := range cases {
@@ -317,8 +368,12 @@ func TestResponsesTextFromSSEFailed(t *testing.T) {
 
 	t.Run("generic error event propagates", func(t *testing.T) {
 		sse := "data: {\"type\":\"error\",\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\",\"param\":null}\n\n"
-		if _, _, err := responsesTextFromSSE(strings.NewReader(sse)); err == nil {
+		_, _, err := responsesTextFromSSE(strings.NewReader(sse))
+		if err == nil {
 			t.Fatal("error event must return an error")
+		}
+		if _, status, ok := sseErrorResponse(err); !ok || status != http.StatusTooManyRequests {
+			t.Errorf("rate_limit_exceeded must map to 429 (router retry/cooldown semantics), got status=%d ok=%v", status, ok)
 		}
 	})
 

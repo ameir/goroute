@@ -180,21 +180,60 @@ func sseStatusValue(v interface{}) int {
 	return 0
 }
 
+// sseStatusFromStringCode maps well-known string upstream error codes to
+// the HTTP status the router's retry/cooldown semantics expect. Rate-limit
+// family codes (e.g. OpenAI's "rate_limit_exceeded", Anthropic-flavoured
+// "rate_limit_error" types, and free-tier limit codes) are 429s; anything
+// else stays unmapped so callers keep their 502 default.
+func sseStatusFromStringCode(code string) int {
+	c := strings.ToLower(strings.TrimSpace(code))
+	switch {
+	case strings.Contains(c, "rate_limit"), strings.Contains(c, "rate-limit"),
+		strings.Contains(c, "ratelimit"), strings.Contains(c, "too_many_requests"),
+		strings.Contains(c, "too-many-requests"), strings.Contains(c, "resource_exhausted"),
+		strings.Contains(c, "quota_exceeded"), strings.Contains(c, "insufficient_quota"),
+		strings.Contains(c, "freeusagelimit"), strings.Contains(c, "free_usage_limit"),
+		strings.Contains(c, "free-limit"), strings.Contains(c, "free_limit"):
+		return http.StatusTooManyRequests
+	}
+	return 0
+}
+
 // sseStatusFromMap looks for an HTTP status in m["status"/"status_code"/"code"]
-// or in a nested m["error"] object carrying the same keys.
+// or in a nested m["error"] object carrying the same keys. Numeric statuses
+// win; otherwise well-known string codes (see sseStatusFromStringCode) in
+// the same locations map to a status.
 func sseStatusFromMap(m map[string]interface{}) int {
 	if m == nil {
 		return 0
 	}
-	for _, k := range []string{"status", "status_code", "code"} {
+	for _, k := range []string{"status", "status_code", "code", "error_code"} {
 		if s := sseStatusValue(m[k]); s != 0 {
 			return s
 		}
 	}
 	if inner, ok := m["error"].(map[string]interface{}); ok {
-		for _, k := range []string{"status", "status_code", "code"} {
+		for _, k := range []string{"status", "status_code", "code", "error_code"} {
 			if s := sseStatusValue(inner[k]); s != 0 {
 				return s
+			}
+		}
+	}
+	// String codes: the map itself may be the error object (code/type), or
+	// carry a nested error object (code/type).
+	for _, v := range []interface{}{m["code"], m["error_code"]} {
+		if s, _ := v.(string); s != "" {
+			if st := sseStatusFromStringCode(s); st != 0 {
+				return st
+			}
+		}
+	}
+	if inner, ok := m["error"].(map[string]interface{}); ok {
+		for _, k := range []string{"code", "error_code", "type"} {
+			if s, _ := inner[k].(string); s != "" {
+				if st := sseStatusFromStringCode(s); st != 0 {
+					return st
+				}
 			}
 		}
 	}
@@ -243,13 +282,27 @@ func sseErrorBody(msg string) []byte {
 
 // sseErrorResponse maps a typed SSE upstream error to the (body, status) pair
 // a non-streaming caller should receive: the upstream status/body when the
-// error event carried a status, otherwise 502 with the upstream detail.
+// error event carried a status (numeric, or a mapped string code),
+// otherwise 502 with the upstream detail.
 func sseErrorResponse(err error) ([]byte, int, bool) {
 	var se *sseUpstreamError
 	if !errors.As(err, &se) {
 		return nil, 0, false
 	}
 	status := se.Status
+	if status == 0 && len(se.Body) > 0 {
+		// Last chance: derive a status from a string code carried only in
+		// the raw event body (e.g. response.failed wrapped error objects).
+		var m map[string]interface{}
+		if json.Unmarshal(se.Body, &m) == nil {
+			status = sseStatusFromMap(m)
+			if status == 0 {
+				if resp, ok := m["response"].(map[string]interface{}); ok {
+					status = sseStatusFromMap(resp)
+				}
+			}
+		}
+	}
 	if status == 0 {
 		status = http.StatusBadGateway
 	}
