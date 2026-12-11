@@ -583,23 +583,15 @@ func (p *Provider) nextKey() string {
 	return k
 }
 
-// isAnonymousAuth reports whether authForRequest would fall back to the
-// free-tier "public" placeholder: no configured API key and no local CLI
-// credential. Anonymous requests are shaped byte-for-byte like the genuine
-// CLI's anonymous requests (see AnonymousUserAgent); authenticated
-// requests keep the long-verified shape.
-func (p *Provider) isAnonymousAuth() bool {
-	p.mu.RLock()
-	hasKey := len(p.apiKeys) > 0
-	p.mu.RUnlock()
-	if hasKey {
-		return false
-	}
-	return strings.TrimSpace(p.localOpenCodeAuth().access) == ""
-}
-
-// isAnonymousKey reports whether an effective bearer key is the anonymous
-// placeholder (empty keys are defaulted to PublicKey by applyHeaders).
+// isAnonymousKey is the one notion of "anonymous" used on every surface
+// (chat, responses, messages, and applyHeaders): a request is anonymous
+// iff the effective bearer key actually sent is empty (callers default
+// it to PublicKey) or the literal placeholder "public" itself — e.g. a
+// configured API key literally equal to "public". Configured real keys
+// and a local OAuth credential are authenticated on every surface.
+// Anonymous requests are shaped like the genuine CLI's anonymous
+// requests (see AnonymousUserAgent); authenticated requests keep the
+// long-verified shape.
 func isAnonymousKey(key string) bool {
 	return key == "" || key == PublicKey
 }
@@ -959,32 +951,6 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 	}
 
 	freeLane := isFreeLaneModel(req.Model)
-	anonymous := p.isAnonymousAuth()
-	upstreamReq := req
-	var payload []byte
-	var err error
-	if freeLane {
-		// The free-tier gate only passes the CLI-shaped harness body (system
-		// prompt + tools + upstream stream); mirror doResponses for chat.
-		upstreamReq = buildFreeLaneChatRequest(req, p.harnessConfig(), anonymous)
-		payload, err = json.Marshal(upstreamReq)
-	} else {
-		payload, err = json.Marshal(req)
-	}
-	if err != nil {
-		return nil, false, 0, fmt.Errorf("marshal request: %w", err)
-	}
-	gzipped := false
-	if anonymous {
-		// The genuine CLI's fetch stack gzips anonymous request bodies
-		// (Content-Encoding: gzip, captured live); authenticated bodies
-		// stay plain JSON as before.
-		payload, err = gzipPayload(payload)
-		if err != nil {
-			return nil, false, 0, fmt.Errorf("gzip request: %w", err)
-		}
-		gzipped = true
-	}
 
 	base := p.baseURL
 	if freeLane {
@@ -1007,8 +973,41 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 
 	for i := 0; i < attempts; i++ {
 		key, orgID := p.authForRequest()
+		// Anonymous is decided by the effective key actually sent on
+		// this attempt (see isAnonymousKey) — the same notion the
+		// responses and messages surfaces use — so a configured key
+		// literally equal to "public" takes the anonymous lane here
+		// too, and a failover attempt with a different key class
+		// reshapes accordingly. The payload is therefore built
+		// per attempt, after auth.
+		anonymous := isAnonymousKey(key)
 		if key == "" {
 			key = PublicKey
+		}
+		upstreamReq := req
+		var payload []byte
+		var err error
+		if freeLane {
+			// The free-tier gate only passes the CLI-shaped harness body (system
+			// prompt + tools + upstream stream); mirror doResponses for chat.
+			upstreamReq = buildFreeLaneChatRequest(req, p.harnessConfig(), anonymous)
+			payload, err = json.Marshal(upstreamReq)
+		} else {
+			payload, err = json.Marshal(req)
+		}
+		if err != nil {
+			return nil, false, 0, fmt.Errorf("marshal request: %w", err)
+		}
+		gzipped := false
+		if anonymous {
+			// The genuine CLI's fetch stack gzips anonymous request bodies
+			// (Content-Encoding: gzip, captured live); authenticated bodies
+			// stay plain JSON as before.
+			payload, err = gzipPayload(payload)
+			if err != nil {
+				return nil, false, 0, fmt.Errorf("gzip request: %w", err)
+			}
+			gzipped = true
 		}
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
 		if err != nil {

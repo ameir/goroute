@@ -285,3 +285,188 @@ func TestAnonymousResponsesGzipAndIdentity(t *testing.T) {
 		t.Errorf("session id = %q, want ses_ prefix", h.Get("x-opencode-session-id"))
 	}
 }
+
+// assertAnonymousIdentity pins the headers every anonymous surface must
+// carry when the effective key is empty/"public" (wantAccept is the
+// call-site Accept, which wins over the anonymous */* default).
+func assertAnonymousIdentity(t *testing.T, h http.Header, wantAccept string) {
+	t.Helper()
+	if got := h.Get("Authorization"); got != "Bearer public" {
+		t.Errorf("Authorization = %q, want Bearer public", got)
+	}
+	if got := h.Get("User-Agent"); got != AnonymousUserAgent {
+		t.Errorf("User-Agent = %q, want %q", got, AnonymousUserAgent)
+	}
+	if got := h.Get("b3"); !b3FourSegRe.MatchString(got) {
+		t.Errorf("b3 = %q, want four-segment", got)
+	}
+	if got := h.Get("Accept"); got != wantAccept {
+		t.Errorf("Accept = %q, want %q", got, wantAccept)
+	}
+}
+
+// assertAuthenticatedIdentity pins the unchanged headers for a real key.
+func assertAuthenticatedIdentity(t *testing.T, h http.Header, wantAuth, wantAccept string) {
+	t.Helper()
+	if got := h.Get("Authorization"); got != wantAuth {
+		t.Errorf("Authorization = %q, want %q", got, wantAuth)
+	}
+	if got := h.Get("User-Agent"); got != UserAgent {
+		t.Errorf("User-Agent = %q, want unchanged %q", got, UserAgent)
+	}
+	if got := h.Get("b3"); !b3ThreeSegRe.MatchString(got) {
+		t.Errorf("b3 = %q, want unchanged three-segment", got)
+	}
+	if got := h.Get("Accept"); got != wantAccept {
+		t.Errorf("Accept = %q, want %q", got, wantAccept)
+	}
+	if got := h.Get("Content-Encoding"); got != "" {
+		t.Errorf("Content-Encoding = %q, want plain JSON", got)
+	}
+}
+
+// A configured key literally equal to "public" is anonymous on every
+// surface — the effective key actually sent decides, not whether a key
+// was configured. Chat: shaped + gzipped like the no-key anonymous lane.
+func TestLiteralPublicKeyChatAnonymousLane(t *testing.T) {
+	srv, lastReq, lastBody := captureChatServer(t, "hy4-flash-free")
+	t.Setenv("HOME", t.TempDir())
+
+	prov := NewProvider("opencode", srv.URL, "public", nil)
+	prov.SetHarness("SYS", []interface{}{
+		map[string]interface{}{"type": "function", "name": "edit", "description": "d", "parameters": map[string]interface{}{"type": "object"}},
+	})
+	body, _, status, err := prov.ChatCompletion(context.Background(), &providers.ChatRequest{
+		Model:           "hy4-flash-free",
+		Messages:        []providers.ChatMessage{{Role: "user", Content: strings.Repeat("x", 2048)}},
+		ReasoningEffort: "medium",
+	})
+	if err != nil {
+		t.Fatalf("ChatCompletion: %v", err)
+	}
+	defer body.Close()
+	io.Copy(io.Discard, body)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d, want 200", status)
+	}
+
+	h := (*lastReq).Header
+	assertAnonymousIdentity(t, h, "*/*")
+	if got := h.Get("Content-Encoding"); got != "gzip" {
+		t.Errorf("Content-Encoding = %q, want gzip for literal-public chat", got)
+	}
+	b := *lastBody
+	so, _ := b["stream_options"].(map[string]interface{})
+	if so["include_usage"] != true {
+		t.Errorf("stream_options = %v, want include_usage=true (anonymous shaping)", b["stream_options"])
+	}
+	if b["max_completion_tokens"] != float64(65536) {
+		t.Errorf("max_completion_tokens = %v, want 65536 (anonymous shaping)", b["max_completion_tokens"])
+	}
+	if _, ok := b["reasoning_effort"]; ok {
+		t.Errorf("reasoning_effort must be absent on anonymous lane, got %v", b["reasoning_effort"])
+	}
+}
+
+// Responses surface: literal "public" is anonymous (gzipped, genuine
+// identity); a real key on the same surface stays authenticated.
+func TestLiteralPublicKeyResponsesAnonymousLane(t *testing.T) {
+	var lastReq *http.Request
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/models":
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"data":[{"id":"muse-ember-1.1-free","api":{"responses":{}}}]}`))
+		case "/responses":
+			lastReq = r
+			_ = decodeRequestBody(t, r)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n")
+			fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("HOME", t.TempDir())
+
+	call := func(prov *Provider) {
+		t.Helper()
+		prov.SetHarness("SYS", nil)
+		body, isStream, status, err := prov.ChatCompletion(context.Background(), &providers.ChatRequest{
+			Model:    "muse-ember-1.1-free",
+			Messages: []providers.ChatMessage{{Role: "user", Content: strings.Repeat("x", 2048)}},
+			Stream:   true,
+		})
+		if err != nil {
+			t.Fatalf("ChatCompletion: %v", err)
+		}
+		defer body.Close()
+		io.Copy(io.Discard, body)
+		if status != http.StatusOK || !isStream {
+			t.Fatalf("status=%d isStream=%v, want 200/true", status, isStream)
+		}
+		if lastReq == nil {
+			t.Fatal("upstream /responses never called")
+		}
+	}
+
+	call(NewProvider("opencode", srv.URL, "public", nil))
+	assertAnonymousIdentity(t, lastReq.Header, "text/event-stream")
+	if got := lastReq.Header.Get("Content-Encoding"); got != "gzip" {
+		t.Errorf("Content-Encoding = %q, want gzip for literal-public responses", got)
+	}
+
+	call(NewProvider("opencode", srv.URL, "test-secret", nil))
+	assertAuthenticatedIdentity(t, lastReq.Header, "Bearer test-secret", "text/event-stream")
+}
+
+// Messages surface: literal "public" is anonymous (gzipped, genuine
+// identity); a real key on the same surface stays authenticated.
+func TestLiteralPublicKeyMessagesAnonymousLane(t *testing.T) {
+	var lastReq *http.Request
+	var lastBody map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/messages" {
+			http.NotFound(w, r)
+			return
+		}
+		lastReq = r
+		lastBody = decodeRequestBody(t, r)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprint(w, `{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"hi"}]}`)
+	}))
+	defer srv.Close()
+	t.Setenv("HOME", t.TempDir())
+
+	rawBody := []byte(fmt.Sprintf(`{"model":"claude-sonnet-4","max_tokens":10,"messages":[{"role":"user","content":%q}]}`, strings.Repeat("x", 2048)))
+	call := func(prov *Provider) {
+		t.Helper()
+		body, _, status, err := prov.AnthropicMessages(context.Background(), rawBody, http.Header{})
+		if err != nil {
+			t.Fatalf("AnthropicMessages: %v", err)
+		}
+		defer body.Close()
+		io.Copy(io.Discard, body)
+		if status != http.StatusOK {
+			t.Fatalf("status = %d, want 200", status)
+		}
+		if lastReq == nil {
+			t.Fatal("upstream /messages never called")
+		}
+	}
+
+	call(NewProvider("opencode", srv.URL, "public", nil))
+	assertAnonymousIdentity(t, lastReq.Header, "*/*")
+	if got := lastReq.Header.Get("Content-Encoding"); got != "gzip" {
+		t.Errorf("Content-Encoding = %q, want gzip for literal-public messages", got)
+	}
+	if lastBody["model"] != "claude-sonnet-4" {
+		t.Errorf("upstream model = %v, want claude-sonnet-4 preserved", lastBody["model"])
+	}
+
+	call(NewProvider("opencode", srv.URL, "test-secret", nil))
+	assertAuthenticatedIdentity(t, lastReq.Header, "Bearer test-secret", "")
+}
