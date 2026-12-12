@@ -368,8 +368,11 @@ func TestContractAnonymousFreeChatLane(t *testing.T) {
 	}
 	h := req.header
 	// Anonymous identity: Bearer public, genuine 2.4.6 UA, four-segment b3,
-	// Accept text/event-stream because the free lane always streams upstream.
-	assertAnonymousIdentity(t, h, "text/event-stream")
+	// Accept */* -- the genuine CLI 2.4.6 capture
+	// (/tmp/opencode/authcap/captures/4-headers.json) sends "*/*" even
+	// though the request streams (stream:true), so the free lane must
+	// never send text/event-stream here.
+	assertAnonymousIdentity(t, h, "*/*")
 	if got := h.Get("Authorization"); got != "Bearer "+PublicKey {
 		t.Errorf("Authorization = %q, want Bearer %s", got, PublicKey)
 	}
@@ -436,10 +439,11 @@ func TestContractAnonymousFreeChatLane(t *testing.T) {
 // TestContractAnonymousNonFreeChatLane pins that the anonymous identity and
 // gzip apply lane-wide, but the free-lane body synthesis does not: a
 // non-free anonymous request keeps the caller's messages/tools/stream flag
-// and gains no stream_options or budget default. Accept follows the
-// caller's stream flag (text/event-stream when streaming, */* otherwise) --
-// the Accept half overlaps TestAnonymousAcceptNonFree, which discards the
-// body; the shaping pins here are new.
+// and gains no stream_options or budget default. Accept is */* for both
+// stream flags -- the genuine CLI capture
+// (/tmp/opencode/authcap/captures/4-headers.json) sends "*/*" even on
+// streamed requests. The Accept half overlaps TestAnonymousAcceptNonFree,
+// which discards the body; the shaping pins here are new.
 func TestContractAnonymousNonFreeChatLane(t *testing.T) {
 	srv, cap := newContractServer(t)
 	t.Setenv("HOME", t.TempDir())
@@ -451,7 +455,7 @@ func TestContractAnonymousNonFreeChatLane(t *testing.T) {
 		wantAccept string
 	}{
 		{"non-streaming caller gets */*", false, "*/*"},
-		{"streaming caller gets event-stream", true, "text/event-stream"},
+		{"streaming caller gets */* (capture value)", true, "*/*"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -537,6 +541,9 @@ func TestContractResponsesLane(t *testing.T) {
 			h := req.header
 			// Identity per auth class; Accept is always text/event-stream on
 			// the Responses surface (set by doResponses before applyHeaders).
+			// No genuine CLI /responses capture exists in
+			// /tmp/opencode/authcap/captures/, so this is retained as-is,
+			// unlike the captured */* on chat/completions.
 			if tc.anonymous {
 				assertAnonymousIdentity(t, h, "text/event-stream")
 				if got := h.Get("Content-Encoding"); got != "gzip" {
@@ -666,9 +673,9 @@ func TestContractMessagesLane(t *testing.T) {
 			inbound: http.Header{"Anthropic-Version": []string{"2024-10-22"}, "Anthropic-Beta": []string{"contract-beta"}},
 		},
 		{
-			name:      "anonymous streaming gets event-stream accept",
+			name:      "anonymous streaming gets */* accept (capture value)",
 			anonymous: true, stream: true, wantVersion: "2023-06-01",
-			wantAccept: "text/event-stream", wantEncoding: "gzip",
+			wantAccept: "*/*", wantEncoding: "gzip",
 		},
 	}
 	for _, tc := range cases {

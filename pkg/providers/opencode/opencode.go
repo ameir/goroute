@@ -904,11 +904,15 @@ func newTraceContext() (traceID, spanID string) {
 // sends a bearer token; with no configured key it sends the free-tier
 // placeholder "public".
 //
-// Accept on the anonymous lane mirrors 9router/the CLI: call sites that
-// stream upstream preset text/event-stream (which wins here); otherwise
-// the anonymous default is */*. Authenticated requests keep whatever
-// the call site set (usually nothing on chat, text/event-stream on
-// responses).
+// Accept on the anonymous lane is always */*: the genuine OpenCode CLI
+// 2.4.6 sends "*/*" even on streamed inference requests
+// (/tmp/opencode/authcap/captures/4-headers.json: POST
+// /inference/openai/v1/chat/completions with stream:true carries
+// "Accept: */*") -- never text/event-stream. A call-site preset still
+// wins here (the Responses surface presets text/event-stream; no
+// genuine CLI capture of that surface exists, so it is unchanged).
+// Authenticated requests keep whatever the call site set (usually
+// nothing on chat/messages, text/event-stream on responses).
 func (p *Provider) applyHeaders(req *http.Request, key, sessionID, orgID, project string) {
 	anonymous := isAnonymousKey(key)
 	if key == "" {
@@ -1069,11 +1073,9 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 			firstText = contentText(req.Messages[0].Content)
 		}
 		sessionID, convKey := p.upstreamSessionID(project, req.SessionID, firstRole, firstText)
-		// The free lane always streams upstream (the gate rejects
-		// non-streaming free-model requests); other lanes mirror the
-		// caller's stream flag. Anonymous Accept follows the upstream
-		// shape: text/event-stream when streaming, */* otherwise.
-		upstreamStream := freeLane || req.Stream
+		// No Accept preset here: applyHeaders defaults the anonymous
+		// lane to */* (the genuine CLI's value even when the upstream
+		// stream is forced on the free lane -- see applyHeaders).
 		build := func() (*http.Request, error) {
 			httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
 			if err != nil {
@@ -1082,13 +1084,6 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 			httpReq.Header.Set("Content-Type", "application/json")
 			if gzipped {
 				httpReq.Header.Set("Content-Encoding", "gzip")
-			}
-			if anonymous {
-				if upstreamStream {
-					httpReq.Header.Set("Accept", "text/event-stream")
-				} else {
-					httpReq.Header.Set("Accept", "*/*")
-				}
 			}
 			// Signed out, the CLI sends Bearer public; a keyed credential replaces it.
 			// applyHeaders defaults to PublicKey when the key is empty and gives
@@ -1155,15 +1150,11 @@ func (p *Provider) AnthropicMessages(ctx context.Context, body []byte, incomingH
 	// carry the model inline. The CLI sends the caller's own body, so the free
 	// lane only changes the base URL and the auth (Bearer public).
 	freeLane := false
-	upstreamStream := false
 	firstRole, firstText := "", ""
 	var probe map[string]interface{}
 	if json.Unmarshal(body, &probe) == nil {
 		if m, _ := probe["model"].(string); m != "" {
 			freeLane = isFreeLaneModel(m)
-		}
-		if s, _ := probe["stream"].(bool); s {
-			upstreamStream = true
 		}
 		firstRole, firstText = firstAnthropicMessageIdentity(probe)
 	}
@@ -1192,13 +1183,9 @@ func (p *Provider) AnthropicMessages(ctx context.Context, body []byte, incomingH
 		if gzipped {
 			httpReq.Header.Set("Content-Encoding", "gzip")
 		}
-		if anonymous {
-			if upstreamStream {
-				httpReq.Header.Set("Accept", "text/event-stream")
-			} else {
-				httpReq.Header.Set("Accept", "*/*")
-			}
-		}
+		// No Accept preset here either: applyHeaders defaults the
+		// anonymous lane to */* regardless of the caller's stream
+		// flag (see applyHeaders, citing the genuine CLI capture).
 		if v := incomingHeaders.Get("anthropic-version"); v != "" {
 			httpReq.Header.Set("anthropic-version", v)
 		} else {

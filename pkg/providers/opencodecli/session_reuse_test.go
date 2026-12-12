@@ -34,6 +34,12 @@ type fakeSvcMessage struct {
 	msgType string
 	created float64
 	text    string
+	// finish and completed mark a completed assistant row, as the
+	// real service writes them when a row finishes. Both zero on a
+	// partial (mid-turn) row. The hybrid safety net resolves a
+	// turn only on a complete row.
+	finish    string
+	completed float64
 }
 
 type fakeSvcSession struct {

@@ -162,6 +162,12 @@ func (p *Provider) doResponses(ctx context.Context, req *providers.ChatRequest) 
 		if gzipped {
 			httpReq.Header.Set("Content-Encoding", "gzip")
 		}
+		// Responses lane only: text/event-stream is preset here and
+		// wins over applyHeaders' anonymous */* default. No genuine
+		// CLI /responses capture exists in
+		// /tmp/opencode/authcap/captures/ (chat/completions only, all
+		// "*/*"), so this behaviour is retained unchanged pending
+		// one -- do not "align" it without capture evidence.
 		httpReq.Header.Set("Accept", "text/event-stream")
 		p.applyHeaders(httpReq, key, sessionID, orgID, project)
 		return httpReq, nil

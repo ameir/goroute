@@ -330,14 +330,62 @@ func (f *fakeEventService) emitSessionError(sessionID string, errVal any) {
 	f.emit(sessionID, "session.error", map[string]any{"error": errVal})
 }
 
-// appendAssistant records an assistant row on the session (message
-// list realism for sessionExists / the long-session test).
+// appendAssistant records a COMPLETE assistant row on the session
+// (message list realism for sessionExists / the long-session test):
+// finish + time.completed set, as the real service leaves a
+// finished row.
 func (f *fakeEventService) appendAssistant(sessionID, text string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.clock += 1000
 	if s, ok := f.sessions[sessionID]; ok {
+		s.messages = append(s.messages, fakeSvcMessage{msgType: "assistant", created: f.clock, text: text, finish: "stop", completed: f.clock})
+	}
+}
+
+// appendPartialAssistant records a mid-turn assistant row: the row
+// exists but has no finish and no time.completed (the shape
+// measured on the real service DB for rows written before their
+// content). A hybrid safety-net read must not resolve on it.
+func (f *fakeEventService) appendPartialAssistant(sessionID, text string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.clock += 1000
+	if s, ok := f.sessions[sessionID]; ok {
 		s.messages = append(s.messages, fakeSvcMessage{msgType: "assistant", created: f.clock, text: text})
+	}
+}
+
+// setLastAssistantText rewrites the newest assistant row's text
+// without completing it (the row is still streaming).
+func (f *fakeEventService) setLastAssistantText(sessionID, text string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if s, ok := f.sessions[sessionID]; ok {
+		for i := len(s.messages) - 1; i >= 0; i-- {
+			if s.messages[i].msgType == "assistant" {
+				s.messages[i].text = text
+				return
+			}
+		}
+	}
+}
+
+// completeLastAssistant finishes the newest assistant row in
+// place: final text, finish + time.completed set.
+func (f *fakeEventService) completeLastAssistant(sessionID, text string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.clock += 1000
+	if s, ok := f.sessions[sessionID]; ok {
+		for i := len(s.messages) - 1; i >= 0; i-- {
+			if s.messages[i].msgType == "assistant" {
+				s.messages[i].text = text
+				s.messages[i].finish = "stop"
+				s.messages[i].completed = f.clock
+				return
+			}
+		}
 	}
 }
 
@@ -452,7 +500,7 @@ func (f *fakeEventService) handleSyncPrompt(w http.ResponseWriter, r *http.Reque
 	}
 	f.pollReplyN++
 	f.clock += 1000
-	s.messages = append(s.messages, fakeSvcMessage{msgType: "assistant", created: f.clock, text: fmt.Sprintf("reply-%d", f.pollReplyN)})
+	s.messages = append(s.messages, fakeSvcMessage{msgType: "assistant", created: f.clock, text: fmt.Sprintf("reply-%d", f.pollReplyN), finish: "stop", completed: f.clock})
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -483,11 +531,19 @@ func (f *fakeEventService) handleMessage(w http.ResponseWriter, r *http.Request,
 	}
 	data := make([]map[string]any, 0, len(msgs))
 	for _, m := range msgs {
-		data = append(data, map[string]any{
+		tm := map[string]any{"created": m.created}
+		if m.completed != 0 {
+			tm["completed"] = m.completed
+		}
+		row := map[string]any{
 			"type":    m.msgType,
-			"time":    map[string]any{"created": m.created},
+			"time":    tm,
 			"content": []map[string]any{{"type": "text", "text": m.text}},
-		})
+		}
+		if m.finish != "" {
+			row["finish"] = m.finish
+		}
+		data = append(data, row)
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
 }
@@ -547,7 +603,7 @@ func (f *fakeEventService) padMessages(sessionID string, n int) {
 	s := f.sessions[sessionID]
 	for i := 0; i < n; i++ {
 		f.clock += 1000
-		s.messages = append(s.messages, fakeSvcMessage{msgType: "assistant", created: f.clock, text: "padding"})
+		s.messages = append(s.messages, fakeSvcMessage{msgType: "assistant", created: f.clock, text: "padding", finish: "stop", completed: f.clock})
 	}
 }
 

@@ -39,11 +39,19 @@ import (
 //   - otherwise, once the prompt POST has returned 2xx, an
 //     inactivity watchdog arms: every received frame re-arms it,
 //     and if no frame arrives for blockingPromptTrailingTimeout the
-//     turn checkpoints to ONE safety-net message-list read. A reply
-//     (or error) there completes the turn; if the read is still
-//     empty the watchdog re-arms and consumption resumes within the
-//     same budget (the generation may simply be slow between
-//     frames — seen live: multi-second gaps between steps).
+//     turn checkpoints to ONE safety-net message-list read. An
+//     error row there completes the turn, and so does a COMPLETE reply
+//     row (one carrying a finish value or time.completed; an
+//     empty-but-complete row is a legitimate empty reply). A row
+//     with neither marker is still streaming -- the real service
+//     materialises assistant rows mid-turn before content exists
+//     (measured: 3 of the 3,000 newest DB rows lacked both markers
+//     and all 3 had empty content) -- so the turn must NOT resolve
+//     on it: the watchdog re-arms and consumption resumes within
+//     the same budget (the generation may simply be slow between
+//     frames — seen live: multi-second gaps between steps). With
+//     no assistant row at all, an already-collected reply resolves
+//     at the checkpoint as before.
 //
 // The prompt goroutine's context is a child of the budget context
 // and every exit path cancels and drains it (buffered result
@@ -151,16 +159,77 @@ func (p *Provider) runHybridSubscribed(args eventTurnParams) (io.ReadCloser, boo
 // safetyNetReply performs the one message-list read used when the
 // hybrid turn ends without a terminal event (or ends terminally
 // but the collector is empty): newest-first paging, baselines
-// applied, error rows surfaced like the poll path.
-func (p *Provider) safetyNetReply(ctx context.Context, sessionID string, after int64, before int) (text string, status int, msg string) {
+// applied, error rows surfaced like the poll path. It also reports
+// the completeness of the relevant assistant rows: complete when
+// the newest relevant row carries a finish value or
+// time.completed, incomplete when such a row exists but carries
+// neither (still streaming -- see the file comment).
+func (p *Provider) safetyNetReply(ctx context.Context, sessionID string, after int64, before int) (text string, status int, msg string, complete, incomplete bool) {
 	var msgRaw json.RawMessage
 	_, _ = p.do(ctx, http.MethodGet, messageListPath(sessionID), nil, &msgRaw)
 	msgRaw = reverseDescMessageList(msgRaw)
 	skip := effectivePollSkip(msgRaw, after, before)
 	if st, emsg := extractErrorAfter(msgRaw, after, skip); st != 0 {
-		return "", st, emsg
+		return "", st, emsg, false, false
 	}
-	return extractReplyFrom(msgRaw, after, skip), 0, ""
+	hasRow, rowComplete := safetyAssistantCompleteness(msgRaw, after, skip)
+	return extractReplyFrom(msgRaw, after, skip), 0, "", rowComplete, hasRow && !rowComplete
+}
+
+// safetyAssistantCompleteness reports whether the reply window
+// (the same assistant rows extractReplyFrom would read: position
+// >= skip, created at/after `after`) holds an assistant row, and
+// whether the NEWEST such row is complete. A row is complete only
+// when it has a finish value or a time.completed marker; a row
+// with neither is a mid-turn partial (the real service writes the
+// row before its content). Judging by the newest row keeps an
+// earlier finished step row from resolving a turn whose current
+// row is still streaming.
+func safetyAssistantCompleteness(raw json.RawMessage, after int64, skip int) (hasRow, complete bool) {
+	raw = unwrap(raw)
+	var m map[string]interface{}
+	if json.Unmarshal(raw, &m) != nil {
+		return false, false
+	}
+	arr, _ := m["data"].([]interface{})
+	if arr == nil {
+		if json.Unmarshal(raw, &arr) != nil {
+			return false, false
+		}
+	}
+	for idx, e := range arr {
+		if idx < skip {
+			continue
+		}
+		em, ok := e.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if t, _ := em["type"].(string); t != "assistant" {
+			continue
+		}
+		if tm, ok := em["time"].(map[string]interface{}); ok {
+			if f, ok := tm["created"].(float64); ok && int64(f) < after {
+				continue
+			}
+		}
+		rowComplete := false
+		if fv, ok := em["finish"]; ok && fv != nil {
+			if s, isStr := fv.(string); !isStr || s != "" {
+				rowComplete = true
+			}
+		}
+		if tm, ok := em["time"].(map[string]interface{}); ok {
+			if cv, ok := tm["completed"]; ok && cv != nil {
+				if f, isNum := cv.(float64); !isNum || f != 0 {
+					rowComplete = true
+				}
+			}
+		}
+		hasRow = true
+		complete = rowComplete
+	}
+	return hasRow, complete
 }
 
 type blockingConsumeOutcome struct {
@@ -283,10 +352,13 @@ func (p *Provider) consumeBlockingTurn(args eventTurnParams, c *turnCollector, p
 
 // runBlockingConsume drives consumeBlockingTurn through its
 // safety-net checkpoints: on a no-terminal outcome it performs one
-// message-list read; a reply/error there resolves the turn,
-// otherwise consumption resumes (watchdog re-armed) within the same
-// budget. Returns (outcome, safetyText); outcome.terminal means
-// the collected/safety reply is ready to build.
+// message-list read; an error or a COMPLETE reply row there
+// resolves the turn, otherwise consumption resumes (watchdog
+// re-armed) within the same budget. A partial assistant row (no
+// finish, no time.completed) never resolves the turn -- the
+// generation is still in flight. Returns (outcome, safetyText);
+// outcome.terminal means the collected/safety reply is ready to
+// build.
 func (p *Provider) runBlockingConsume(args eventTurnParams, c *turnCollector, promptDone <-chan promptResult, promptCancel func(), onAccepted func()) (blockingConsumeOutcome, string) {
 	received := false
 	for {
@@ -299,22 +371,35 @@ func (p *Provider) runBlockingConsume(args eventTurnParams, c *turnCollector, pr
 			p.abortSession(args.sessionID)
 			return blockingConsumeOutcome{status: status, err: exp}, ""
 		}
-		text, st, msg := p.safetyNetReply(args.ctx, args.sessionID, args.after, args.before)
+		text, st, msg, complete, incomplete := p.safetyNetReply(args.ctx, args.sessionID, args.after, args.before)
 		if st != 0 {
 			p.abortSession(args.sessionID)
 			return blockingConsumeOutcome{status: st, err: fmt.Errorf("opencode: %s", msg)}, ""
 		}
 		collected, _, _ := c.result()
-		if text != "" {
+		switch {
+		case incomplete:
+			// A partial assistant row exists (no finish, no
+			// time.completed): the service is still generating.
+			// Resolving here would truncate the reply and
+			// release the conversation lock into a busy
+			// session, so fall through to resumed consumption.
+		case complete:
+			// The stored reply is finished (possibly empty --
+			// a legitimate empty reply). The collector wins
+			// when it has text (frames already streamed cannot
+			// be retracted); otherwise the safety text is the
+			// reply.
 			if collected == "" {
 				return blockingConsumeOutcome{terminal: true}, text
 			}
 			return blockingConsumeOutcome{terminal: true}, ""
-		}
-		if collected != "" || len(c.toolCallsResult()) > 0 {
+		case collected != "" || len(c.toolCallsResult()) > 0:
+			// No assistant row at all, but frames already
+			// assembled a reply: resolve on the collector.
 			return blockingConsumeOutcome{terminal: true}, ""
 		}
-		// Still nothing anywhere: the generation may be slow
+		// Nothing resolvable yet: the generation may be slow
 		// between frames. Resume consuming events (budget
 		// remains the hard bound); the next watchdog firing
 		// checkpoints again.

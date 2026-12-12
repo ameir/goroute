@@ -266,6 +266,48 @@ func TestHybridNoTerminalSafetyNetRead(t *testing.T) {
 	assertBusDrained(t, p)
 }
 
+// B2 regression: the safety-net read must not resolve a turn on a
+// PARTIAL assistant row. The real service materialises the row
+// mid-turn before content exists (measured on its DB: rows with
+// neither finish nor time.completed and empty content), and while
+// streaming the same row later carries partial text. The script
+// below walks one row through empty-partial -> text-partial ->
+// complete with no events at all, so only safety-net reads can
+// resolve the turn; the reply must be the later COMPLETE row's
+// text, not a truncated snapshot.
+func TestHybridSafetyNetPartialRowDoesNotTruncate(t *testing.T) {
+	shrinkEventSeams(t)
+	shrinkTrailing(t, 150*time.Millisecond)
+	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "5000")
+	srv, fake := newFakeEventService(t)
+	fake.setPromptAsyncStatus(http.StatusNotFound)
+	fake.onSyncPrompt = func(f *fakeEventService, sid, text string) {
+		// Phase 1: row exists mid-turn, empty, no finish/completed.
+		f.appendPartialAssistant(sid, "")
+		time.Sleep(400 * time.Millisecond) // >=2 watchdog checkpoints
+		// Phase 2: same row now carries a partial prefix.
+		f.setLastAssistantText(sid, "partial-")
+		time.Sleep(400 * time.Millisecond) // >=2 more checkpoints
+		// Phase 3: generation finishes; the row completes.
+		f.completeLastAssistant(sid, "partial-complete reply")
+	}
+	p := New("opencode-cli", srv.URL, "", nil)
+
+	m := eventChatBody(t, p, cliReq(userMessages("hello")))
+	msg, _ := choiceOf(t, m)["message"].(map[string]any)
+	if msg["content"] != "partial-complete reply" {
+		t.Fatalf("content = %v, want the later complete row's text (safety net must not truncate on a partial row)", msg["content"])
+	}
+	if n := len(fake.messageQueriesSnapshot()); n < 3 {
+		t.Errorf("message-list reads = %d, want >=3 (repeated safety-net checkpoints while partial)", n)
+	}
+	_, _, syncPrompts, _ := fake.snapshot()
+	if len(syncPrompts) != 1 {
+		t.Errorf("sync prompts = %v, want exactly 1", syncPrompts)
+	}
+	assertBusDrained(t, p)
+}
+
 // Prompt returns, no terminal event, but the collector already has
 // the reply from early deltas: the safety read finds nothing new
 // and the collected text wins.

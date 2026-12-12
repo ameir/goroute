@@ -51,9 +51,11 @@ func captureChatServer(t *testing.T, model string) (*httptest.Server, **http.Req
 // shape captured live: Bearer public, 2.4.6 UA, four-segment b3,
 // project "global" (9router fallback when the downstream sends none),
 // gzipped body with stream_options + max_completion_tokens, and no
-// reasoning_effort. Accept is text/event-stream because the free lane
-// always streams upstream (9router's Accept rule), even when the
-// caller asked for a collapsed non-streaming response.
+// reasoning_effort. Accept is */* -- the genuine CLI capture
+// (/tmp/opencode/authcap/captures/4-headers.json, stream:true) sends
+// "*/*", never text/event-stream, even though the free lane always
+// streams upstream and even when the caller asked for a collapsed
+// non-streaming response.
 func TestAnonymousFreeChatMatchesGenuineCLIShape(t *testing.T) {
 	srv, lastReq, lastBody := captureChatServer(t, "hy4-flash-free")
 	t.Setenv("HOME", t.TempDir()) // no local CLI credential anywhere
@@ -89,8 +91,8 @@ func TestAnonymousFreeChatMatchesGenuineCLIShape(t *testing.T) {
 	if got := h.Get("b3"); !b3FourSegRe.MatchString(got) {
 		t.Errorf("b3 = %q, want four-segment trace-span-1-parent", got)
 	}
-	if got := h.Get("Accept"); got != "text/event-stream" {
-		t.Errorf("Accept = %q, want text/event-stream (upstream streams on the free lane)", got)
+	if got := h.Get("Accept"); got != "*/*" {
+		t.Errorf("Accept = %q, want */* (genuine CLI capture 4-headers.json, even though upstream streams)", got)
 	}
 	if got := h.Get("x-opencode-project"); got != "global" {
 		t.Errorf("x-opencode-project = %q, want literal global fallback", got)
@@ -451,8 +453,9 @@ func TestAnonymousResponsesGzipAndIdentity(t *testing.T) {
 
 // assertAnonymousIdentity pins the headers every anonymous surface must
 // carry when the effective key is empty/"public" (wantAccept is the
-// call-site Accept: text/event-stream when upstream streams, */*
-// otherwise).
+// per-surface Accept: */* on chat/messages per the genuine CLI
+// capture, text/event-stream on Responses where doResponses presets
+// it and no capture exists yet).
 func assertAnonymousIdentity(t *testing.T, h http.Header, wantAccept string) {
 	t.Helper()
 	if got := h.Get("Authorization"); got != "Bearer public" {
@@ -515,7 +518,7 @@ func TestLiteralPublicKeyChatAnonymousLane(t *testing.T) {
 	}
 
 	h := (*lastReq).Header
-	assertAnonymousIdentity(t, h, "text/event-stream")
+	assertAnonymousIdentity(t, h, "*/*")
 	if got := h.Get("Content-Encoding"); got != "gzip" {
 		t.Errorf("Content-Encoding = %q, want gzip for literal-public chat", got)
 	}

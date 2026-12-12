@@ -2,6 +2,7 @@ package opencode
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -227,8 +228,8 @@ func TestOverloadRetrySucceeds(t *testing.T) {
 		t.Errorf("overload retries must keep the same session, got %v", sessions)
 	}
 	for _, a := range accepts {
-		if a != "text/event-stream" {
-			t.Errorf("Accept = %q, want text/event-stream on streamed free lane", a)
+		if a != "*/*" {
+			t.Errorf("Accept = %q, want */* on the free lane (genuine CLI capture 4-headers.json, even though upstream streams)", a)
 		}
 	}
 }
@@ -306,7 +307,10 @@ func TestOverloadBackoffBounds(t *testing.T) {
 	}
 }
 
-// Anonymous non-free chat: Accept follows the caller's stream flag.
+// Anonymous non-free chat: Accept is always */*, whatever the
+// caller's stream flag -- the genuine CLI capture
+// (/tmp/opencode/authcap/captures/4-headers.json) sends "*/*" even on
+// streamed requests, never text/event-stream.
 func TestAnonymousAcceptNonFree(t *testing.T) {
 	var accepts []string
 	var mu sync.Mutex
@@ -316,11 +320,15 @@ func TestAnonymousAcceptNonFree(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			w.Write([]byte(`{"data":[]}`))
 		case "/chat/completions":
-			io.Copy(io.Discard, r.Body)
+			rawBody, _ := io.ReadAll(r.Body)
+			var probe struct {
+				Stream bool `json:"stream"`
+			}
+			_ = json.Unmarshal(rawBody, &probe)
 			mu.Lock()
 			accepts = append(accepts, r.Header.Get("Accept"))
 			mu.Unlock()
-			if strings.Contains(r.Header.Get("Accept"), "event-stream") {
+			if probe.Stream {
 				w.Header().Set("Content-Type", "text/event-stream")
 				fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n")
 				fmt.Fprint(w, "data: [DONE]\n\n")
@@ -350,8 +358,8 @@ func TestAnonymousAcceptNonFree(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(accepts) != 2 || accepts[0] != "text/event-stream" || accepts[1] != "*/*" {
-		t.Errorf("Accepts = %v, want [text/event-stream */*]", accepts)
+	if len(accepts) != 2 || accepts[0] != "*/*" || accepts[1] != "*/*" {
+		t.Errorf("Accepts = %v, want [*/* */*] (capture value regardless of stream flag)", accepts)
 	}
 }
 

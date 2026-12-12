@@ -253,66 +253,6 @@ func (p *Provider) Models(ctx context.Context) ([]providers.ModelInfo, error) {
 	return nil, fmt.Errorf("opencode: no models found")
 }
 
-func parseModels(raw json.RawMessage) []providers.ModelInfo {
-	raw = unwrap(raw)
-	var out []providers.ModelInfo
-	// Array of provider descriptors, each possibly with a "models" map/array.
-	var arr []map[string]interface{}
-	if json.Unmarshal(raw, &arr) == nil {
-		for _, item := range arr {
-			if id, ok := item["id"].(string); ok && id != "" {
-				out = append(out, providers.ModelInfo{ID: id, Object: "model"})
-			}
-			switch mm := item["models"].(type) {
-			case map[string]interface{}:
-				for mid := range mm {
-					out = append(out, providers.ModelInfo{ID: mid, Object: "model"})
-				}
-			case []interface{}:
-				for _, e := range mm {
-					if em, ok := e.(map[string]interface{}); ok {
-						if mid, ok := em["id"].(string); ok && mid != "" {
-							out = append(out, providers.ModelInfo{ID: mid, Object: "model"})
-						}
-					}
-				}
-			}
-		}
-		return dedupe(out)
-	}
-	// {providers:[...]} form.
-	var obj map[string]interface{}
-	if json.Unmarshal(raw, &obj) == nil {
-		if provs, ok := obj["providers"].([]interface{}); ok {
-			for _, e := range provs {
-				if em, ok := e.(map[string]interface{}); ok {
-					if mid, ok := em["modelID"].(string); ok && mid != "" {
-						out = append(out, providers.ModelInfo{ID: mid, Object: "model"})
-					}
-					if mm, ok := em["models"].(map[string]interface{}); ok {
-						for mid := range mm {
-							out = append(out, providers.ModelInfo{ID: mid, Object: "model"})
-						}
-					}
-				}
-			}
-		}
-	}
-	return dedupe(out)
-}
-
-func dedupe(in []providers.ModelInfo) []providers.ModelInfo {
-	seen := map[string]bool{}
-	var out []providers.ModelInfo
-	for _, m := range in {
-		if m.ID != "" && !seen[m.ID] {
-			seen[m.ID] = true
-			out = append(out, m)
-		}
-	}
-	return out
-}
-
 func contentToString(c interface{}) string {
 	switch v := c.(type) {
 	case string:
@@ -857,23 +797,6 @@ func jsonField(raw json.RawMessage, field string) string {
 	return ""
 }
 
-// jsonTime returns data.time.created (float ms) as int64.
-func jsonTime(raw json.RawMessage) int64 {
-	raw = unwrap(raw)
-	var m map[string]interface{}
-	if json.Unmarshal(raw, &m) != nil {
-		return 0
-	}
-	t, _ := m["time"].(map[string]interface{})
-	if t == nil {
-		return 0
-	}
-	if f, ok := t["created"].(float64); ok {
-		return int64(f)
-	}
-	return 0
-}
-
 // extractError returns (status, message) of the first error found in messages, or (0,"").
 // It checks multiple message types and error field structures for compatibility.
 func extractError(raw json.RawMessage) (int, string) {
@@ -1021,31 +944,6 @@ func codeOr(code, def int) int {
 		return code
 	}
 	return def
-}
-
-func extractText(raw json.RawMessage) string {
-	raw = unwrap(raw)
-	var m map[string]json.RawMessage
-	if json.Unmarshal(raw, &m) != nil {
-		return ""
-	}
-	partsRaw, ok := m["parts"]
-	if !ok {
-		return ""
-	}
-	var parts []map[string]interface{}
-	if json.Unmarshal(partsRaw, &parts) != nil {
-		return ""
-	}
-	var b strings.Builder
-	for _, p := range parts {
-		if t, ok := p["type"].(string); ok && (t == "text" || t == "") {
-			if txt, ok := p["text"].(string); ok {
-				b.WriteString(txt)
-			}
-		}
-	}
-	return b.String()
 }
 
 func (p *Provider) Embeddings(ctx context.Context, req *providers.EmbeddingRequest) (*providers.EmbeddingResponse, error) {
