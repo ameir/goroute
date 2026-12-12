@@ -32,75 +32,44 @@ var expectedProviderBunCiphers = []uint16{
 	0x009c, 0x009d, 0x002f, 0x0035,
 }
 
-// TestTLSImpersonateSwitchParsing pins the per-provider header switch,
-// including the default: with no header and no env value, impersonation is on.
-func TestTLSImpersonateSwitchParsing(t *testing.T) {
-	t.Setenv(TLSImpersonateEnv, "")
-
-	cases := []struct {
-		value string
-		want  bool
+// TestTLSImpersonationUnconditional pins that there is no opt-in/opt-out
+// surface left: the legacy env var and header values are ignored, the
+// free-lane uTLS client is always built, and the legacy header is
+// stripped so it never leaks upstream.
+func TestTLSImpersonationUnconditional(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		env     string
+		headers map[string]string
 	}{
-		{"bun", true},
-		{"BUN", true},
-		{"1", true},
-		{"true", true},
-		{"on", true},
-		{"off", false},
-		{"0", false},
-		{"false", false},
-		{"stock", false},
-		// No header at all and no env: impersonation is the default.
-		{"", true},
-	}
-	for _, tc := range cases {
-		headers := map[string]string{}
-		if tc.value != "" {
-			headers[TLSFingerprintHeader] = tc.value
-		}
-		prov := NewProvider("opencode", "https://opencode.ai/inference/openai/v1", "", headers)
-		if prov.tlsImpersonate != tc.want {
-			t.Errorf("header %q: tlsImpersonate = %v, want %v", tc.value, prov.tlsImpersonate, tc.want)
-		}
-		if (prov.freeClient != nil) != tc.want {
-			t.Errorf("header %q: freeClient present = %v, want %v", tc.value, prov.freeClient != nil, tc.want)
-		}
-		// Reserved config-only: never retained for upstream sending.
-		if v := headerValue(prov.headers, TLSFingerprintHeader); v != "" {
-			t.Errorf("header %q: %s retained in provider headers (%q), want stripped", tc.value, TLSFingerprintHeader, v)
-		}
-	}
-}
-
-func TestTLSImpersonateEnvSwitch(t *testing.T) {
-	t.Setenv(TLSImpersonateEnv, "")
-	provDefault := NewProvider("opencode", "https://opencode.ai/inference/openai/v1", "", nil)
-	if !provDefault.tlsImpersonate || provDefault.freeClient == nil {
-		t.Error("default (no env, no header) must enable the free-lane client")
-	}
-
-	t.Setenv(TLSImpersonateEnv, "1")
-	prov := NewProvider("opencode", "https://opencode.ai/inference/openai/v1", "", nil)
-	if !prov.tlsImpersonate || prov.freeClient == nil {
-		t.Error("GOROUTE_OPENCODE_TLS_IMPERSONATE=1 did not enable the free-lane client at construction")
-	}
-
-	t.Setenv(TLSImpersonateEnv, "0")
-	provOff := NewProvider("opencode", "https://opencode.ai/inference/openai/v1", "", nil)
-	if provOff.tlsImpersonate || provOff.freeClient != nil {
-		t.Error("GOROUTE_OPENCODE_TLS_IMPERSONATE=0 must not enable impersonation")
+		{"no env no header", "", nil},
+		{"legacy env off", "0", nil},
+		{"legacy env on", "1", nil},
+		{"legacy header off", "", map[string]string{"x-goroute-tls-fingerprint": "off"}},
+		{"legacy header on", "", map[string]string{"x-goroute-tls-fingerprint": "bun"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GOROUTE_OPENCODE_TLS_IMPERSONATE", tc.env)
+			prov := NewProvider("opencode", "https://opencode.ai/inference/openai/v1", "", tc.headers)
+			if prov.freeClient == nil {
+				t.Error("free-lane uTLS client must always be built (unconditional impersonation)")
+			}
+			if v := headerValue(prov.headers, "x-goroute-tls-fingerprint"); v != "" {
+				t.Errorf("legacy tls header retained in provider headers (%q), want stripped", v)
+			}
+		})
 	}
 }
 
 // TestInferenceClientSelection pins the routing matrix: only
-// free-lane + anonymous on an opted-in provider may touch the uTLS
-// client; authenticated and non-free calls always keep the stock client.
+// free-lane + anonymous may touch the uTLS client; authenticated and
+// non-free calls always keep the stock client. The legacy "off" header
+// no longer changes anything.
 func TestInferenceClientSelection(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	t.Setenv(TLSImpersonateEnv, "")
 
-	on := NewProvider("opencode", "https://opencode.ai/inference/openai/v1", "", map[string]string{
-		TLSFingerprintHeader: "bun",
+	prov := NewProvider("opencode", "https://opencode.ai/inference/openai/v1", "", map[string]string{
+		"x-goroute-tls-fingerprint": "off",
 	})
 	cases := []struct {
 		name     string
@@ -114,23 +83,13 @@ func TestInferenceClientSelection(t *testing.T) {
 		{"nonfree+authed uses stock", false, false, false},
 	}
 	for _, tc := range cases {
-		got := on.inferenceClient(tc.freeLane, tc.anon)
-		if tc.wantFree && got != on.freeClient {
+		got := prov.inferenceClient(tc.freeLane, tc.anon)
+		if tc.wantFree && got != prov.freeClient {
 			t.Errorf("%s: got stock client, want free-lane client", tc.name)
 		}
-		if !tc.wantFree && got != on.client {
+		if !tc.wantFree && got != prov.client {
 			t.Errorf("%s: got free-lane client, want stock client", tc.name)
 		}
-	}
-
-	off := NewProvider("opencode", "https://opencode.ai/inference/openai/v1", "", map[string]string{
-		TLSFingerprintHeader: "off",
-	})
-	if off.tlsImpersonate || off.freeClient != nil {
-		t.Fatal("explicit off header must suppress the free-lane client")
-	}
-	if got := off.inferenceClient(true, true); got != off.client {
-		t.Error("switch off: free+anon must use the stock client")
 	}
 }
 
@@ -241,16 +200,15 @@ func freeChatRequest() *providers.ChatRequest {
 	}
 }
 
-// TestFreeLaneUsesUTLSHelloWhenEnabled drives a real free-lane
-// ChatCompletion over the local capture server and asserts the *chat*
-// request's hello is the Bun list (the earlier /models fetch, which is
-// not a free-lane inference call, keeps the stock hello).
-func TestFreeLaneUsesUTLSHelloWhenEnabled(t *testing.T) {
+// TestFreeLaneUsesUTLSHello drives a real free-lane ChatCompletion
+// over the local capture server and asserts the *chat* request's hello
+// is the Bun list (the earlier /models fetch, which is not a free-lane
+// inference call, keeps the stock hello).
+func TestFreeLaneUsesUTLSHello(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	t.Setenv(TLSImpersonateEnv, "")
 	baseURL, cap, lastAuth := startProviderCaptureServer(t)
 
-	prov := NewProvider("opencode", baseURL, "", map[string]string{TLSFingerprintHeader: "bun"})
+	prov := NewProvider("opencode", baseURL, "", nil)
 	trustLocalTLS(prov)
 	prov.SetHarness("SYS", []interface{}{map[string]interface{}{"type": "function", "name": "edit"}})
 
@@ -284,16 +242,19 @@ func TestFreeLaneUsesUTLSHelloWhenEnabled(t *testing.T) {
 	}
 }
 
-// TestFreeLaneUsesUTLSHelloByDefault proves impersonation is the default:
-// no header, no env value, anonymous free-lane chat still sends the Bun hello.
-func TestFreeLaneUsesUTLSHelloByDefault(t *testing.T) {
+// TestFreeLaneUsesUTLSHelloWithLegacySwitchOff proves the removed
+// switches are inert: even with the legacy env var and header set to
+// off, anonymous free-lane chat still sends the Bun hello.
+func TestFreeLaneUsesUTLSHelloWithLegacySwitchOff(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	t.Setenv(TLSImpersonateEnv, "")
+	t.Setenv("GOROUTE_OPENCODE_TLS_IMPERSONATE", "0")
 	baseURL, cap, lastAuth := startProviderCaptureServer(t)
 
-	prov := NewProvider("opencode", baseURL, "", nil)
-	if !prov.tlsImpersonate || prov.freeClient == nil {
-		t.Fatal("default construction must build the free-lane uTLS client")
+	prov := NewProvider("opencode", baseURL, "", map[string]string{
+		"x-goroute-tls-fingerprint": "off",
+	})
+	if prov.freeClient == nil {
+		t.Fatal("construction must build the free-lane uTLS client unconditionally")
 	}
 	trustLocalTLS(prov)
 	prov.SetHarness("SYS", []interface{}{map[string]interface{}{"type": "function", "name": "edit"}})
@@ -320,49 +281,14 @@ func TestFreeLaneUsesUTLSHelloByDefault(t *testing.T) {
 	}
 }
 
-// TestFreeLaneUsesStockHelloWhenSwitchOff proves the escape hatch: with the
-// switch explicitly off there is no free client, and the free-lane request
-// reaches the server with Go's stock hello.
-func TestFreeLaneUsesStockHelloWhenSwitchOff(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv(TLSImpersonateEnv, "")
-	baseURL, cap, _ := startProviderCaptureServer(t)
-
-	prov := NewProvider("opencode", baseURL, "", map[string]string{
-		TLSFingerprintHeader: "off",
-	})
-	if prov.freeClient != nil {
-		t.Fatal("freeClient built despite explicit switch off")
-	}
-	trustLocalTLS(prov)
-	prov.SetHarness("SYS", []interface{}{map[string]interface{}{"type": "function", "name": "edit"}})
-
-	body, _, status, err := prov.ChatCompletion(context.Background(), freeChatRequest())
-	if err != nil {
-		t.Fatalf("ChatCompletion: %v", err)
-	}
-	io.Copy(io.Discard, body)
-	body.Close()
-	if status != http.StatusOK {
-		t.Fatalf("status = %d, want 200", status)
-	}
-	last := cap.all()
-	if len(last) == 0 {
-		t.Fatal("capture server saw no ClientHello")
-	}
-	if reflect.DeepEqual(last[len(last)-1].ciphers, expectedProviderBunCiphers) {
-		t.Error("switch-off free-lane request unexpectedly sent the Bun hello")
-	}
-}
-
 // TestAuthenticatedFreeModelKeepsStockHello proves a keyed free-lane
-// request stays on the stock transport even when the switch is on.
+// request stays on the stock transport even though impersonation is
+// unconditional for the anonymous lane.
 func TestAuthenticatedFreeModelKeepsStockHello(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	t.Setenv(TLSImpersonateEnv, "")
 	baseURL, cap, lastAuth := startProviderCaptureServer(t)
 
-	prov := NewProvider("opencode", baseURL, "real-key-123", map[string]string{TLSFingerprintHeader: "bun"})
+	prov := NewProvider("opencode", baseURL, "real-key-123", nil)
 	trustLocalTLS(prov)
 	prov.SetHarness("SYS", []interface{}{map[string]interface{}{"type": "function", "name": "edit"}})
 

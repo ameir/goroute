@@ -2,6 +2,8 @@ package opencode
 
 import (
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -113,18 +115,29 @@ func TestFreeLaneChatHarnessInjection(t *testing.T) {
 		if len(got.Messages) != 3 {
 			t.Fatalf("messages len = %d, want 3 (harness + caller system + user)", len(got.Messages))
 		}
-		if got.Messages[0].Role != "system" || got.Messages[0].Content != "HARNESS_PROMPT" {
-			t.Errorf("first message = %+v, want harness system prompt", got.Messages[0])
+		if got.Messages[0].Role != "system" || !strings.HasPrefix(fmt.Sprint(got.Messages[0].Content), "HARNESS_PROMPT") {
+			t.Errorf("first message = %+v, want harness system prompt (placeholder note may follow)", got.Messages[0])
 		}
 		if got.Messages[1].Content != "MY SYSTEM" {
 			t.Errorf("caller system message must be preserved, got %+v", got.Messages)
 		}
-		if len(got.Tools) != 1 {
-			t.Fatalf("caller tools must be preserved, got %d", len(got.Tools))
+		// Caller tools are preserved AND the harness fingerprint tools are
+		// merged in alongside them (free-lane gate), caller tool first.
+		if len(got.Tools) != 2 {
+			t.Fatalf("tools len = %d, want caller tool + merged harness tool", len(got.Tools))
 		}
 		fn := got.Tools[0].(map[string]interface{})["function"].(map[string]interface{})
 		if fn["name"] != "mine" {
-			t.Errorf("harness tools must not replace caller tools, got %v", fn["name"])
+			t.Errorf("caller tool must be preserved first, got %v", fn["name"])
+		}
+		hfn := got.Tools[1].(map[string]interface{})["function"].(map[string]interface{})
+		if hfn["name"] != "edit" {
+			t.Errorf("harness fingerprint tool must be merged in, got %v", hfn["name"])
+		}
+		// The merged-in placeholder gets the do-not-call note on the
+		// harness system message.
+		if sysText, _ := got.Messages[0].Content.(string); !strings.Contains(sysText, "placeholder") {
+			t.Errorf("harness system message must carry the placeholder note, got %q", sysText)
 		}
 	})
 

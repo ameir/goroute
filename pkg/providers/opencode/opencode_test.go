@@ -336,9 +336,10 @@ func TestChatCompletionSendsCLIHeaders(t *testing.T) {
 	if b3 := got.Get("b3"); !b3Re.MatchString(b3) {
 		t.Errorf("b3 = %q, want <32 hex>-<16 hex>-1", b3)
 	}
-	// The project id is a 40-char SHA-1 hex digest (or "global"), matching the CLI.
-	if pid := got.Get("x-opencode-project"); len(pid) != 40 {
-		t.Errorf("x-opencode-project = %q, want a 40-char sha1 hex id", pid)
+	// With no downstream x-opencode-project header, the fallback is the
+	// literal "global" (9router parity); our own cwd is never hashed in.
+	if pid := got.Get("x-opencode-project"); pid != "global" {
+		t.Errorf("x-opencode-project = %q, want global fallback", pid)
 	}
 }
 
@@ -369,7 +370,11 @@ func TestFreeTierSendsPublicBearer(t *testing.T) {
 	}
 }
 
-func TestSessionRotatesPerRequest(t *testing.T) {
+// The same conversation (same first message) reuses one stable
+// upstream session across calls; a different conversation gets a
+// different one. (Per-request minting burned free-tier quota — see
+// session.go.)
+func TestSessionStablePerConversation(t *testing.T) {
 	var sessions []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "/models") {
@@ -384,8 +389,8 @@ func TestSessionRotatesPerRequest(t *testing.T) {
 	defer server.Close()
 
 	prov := NewProvider("opencode", server.URL, "k", nil)
-	for i := 0; i < 2; i++ {
-		req := &providers.ChatRequest{Model: "m", Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}}}
+	call := func(content string) {
+		req := &providers.ChatRequest{Model: "m", Messages: []providers.ChatMessage{{Role: "user", Content: content}}}
 		body, _, _, err := prov.ChatCompletion(context.Background(), req)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -393,8 +398,17 @@ func TestSessionRotatesPerRequest(t *testing.T) {
 		io.Copy(io.Discard, body)
 		body.Close()
 	}
-	if len(sessions) != 2 || sessions[0] == sessions[1] {
-		t.Errorf("expected a fresh session per request, got %v", sessions)
+	call("hi")
+	call("hi")
+	call("a different first message")
+	if len(sessions) != 3 {
+		t.Fatalf("recorded %d upstream sessions, want 3", len(sessions))
+	}
+	if sessions[0] == "" || sessions[0] != sessions[1] {
+		t.Errorf("same conversation must reuse one session, got %v", sessions)
+	}
+	if sessions[2] == sessions[0] {
+		t.Errorf("different conversation must get a different session, got %v", sessions)
 	}
 }
 

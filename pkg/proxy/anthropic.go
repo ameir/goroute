@@ -195,6 +195,9 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	translatedMsgs := translateAnthropicMessagesToOpenAI(req.Messages)
 	chatReq.Messages = append(chatReq.Messages, translatedMsgs...)
 
+	// Capture downstream OpenCode identity headers for provider session keying.
+	chatReq.CaptureInboundHeaders(r.Header)
+
 	// Guardrail messages to prevent context overflow 400 errors
 	chatReq.Messages = SanitizeAndGuardrailMessages(chatReq.Messages, 0)
 

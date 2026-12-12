@@ -3,6 +3,7 @@ package opencode
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -48,7 +49,7 @@ func (p *Provider) fetchModelAPIs() map[string][]apiKind {
 		return nil
 	}
 	key, orgID := p.authForRequest()
-	p.applyHeaders(httpReq, key, newSessionID(), orgID)
+	p.applyHeaders(httpReq, key, newSessionID(), orgID, p.resolveProject(""))
 	resp, err := p.client.Do(httpReq)
 	if err != nil {
 		return nil
@@ -115,13 +116,19 @@ func hasKind(kinds []apiKind, want apiKind) bool {
 // doResponses sends the Responses API payload and translates the SSE stream
 // back into chat-completions chunks (or a single JSON completion when the
 // caller did not ask to stream).
-func (p *Provider) doResponses(req *providers.ChatRequest) (io.ReadCloser, bool, int, error) {
-	sessionID := newSessionID()
+func (p *Provider) doResponses(ctx context.Context, req *providers.ChatRequest) (io.ReadCloser, bool, int, error) {
 	harness := p.harnessConfig()
 	freeLane := isFreeLaneModel(req.Model)
+	project := p.resolveProject(req.ProjectID)
+	firstRole, firstText := "", ""
+	if len(req.Messages) > 0 {
+		firstRole = req.Messages[0].Role
+		firstText = contentText(req.Messages[0].Content)
+	}
+	sessionID, convKey := p.upstreamSessionID(req.Model, project, req.SessionID, firstRole, firstText)
 	// Always request an upstream stream: the Responses surface streams, and we
 	// can still collapse to a single JSON completion for non-streaming callers.
-	payload, err := buildResponsesRequest(req, sessionID, true, harness)
+	payload, err := buildResponsesRequest(req, sessionID, true, harness, freeLane)
 	if err != nil {
 		return nil, false, 0, fmt.Errorf("marshal responses request: %w", err)
 	}
@@ -131,8 +138,9 @@ func (p *Provider) doResponses(req *providers.ChatRequest) (io.ReadCloser, bool,
 	if key == "" {
 		key = PublicKey
 	}
+	anonymous := isAnonymousKey(key)
 	gzipped := false
-	if isAnonymousKey(key) {
+	if anonymous {
 		gz, isGzipped, gerr := gzipPayload(body)
 		if gerr != nil {
 			return nil, false, 0, fmt.Errorf("gzip responses request: %w", gerr)
@@ -144,18 +152,21 @@ func (p *Provider) doResponses(req *providers.ChatRequest) (io.ReadCloser, bool,
 	if freeLane {
 		base = p.freeLaneBaseURL()
 	}
-	httpReq, err := http.NewRequest(http.MethodPost, base+"/responses", bytes.NewReader(body))
-	if err != nil {
-		return nil, false, 0, err
+	build := func() (*http.Request, error) {
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/responses", bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		if gzipped {
+			httpReq.Header.Set("Content-Encoding", "gzip")
+		}
+		httpReq.Header.Set("Accept", "text/event-stream")
+		p.applyHeaders(httpReq, key, sessionID, orgID, project)
+		return httpReq, nil
 	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	if gzipped {
-		httpReq.Header.Set("Content-Encoding", "gzip")
-	}
-	httpReq.Header.Set("Accept", "text/event-stream")
-	p.applyHeaders(httpReq, key, sessionID, orgID)
 
-	resp, err := p.inferenceClient(freeLane, isAnonymousKey(key)).Do(httpReq)
+	resp, err := p.sendInference(ctx, freeLane, anonymous, convKey, build)
 	if err != nil {
 		return nil, false, http.StatusBadGateway, err
 	}

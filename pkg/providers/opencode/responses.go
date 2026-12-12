@@ -229,16 +229,30 @@ func prependHarnessPrompt(items []interface{}, prompt string) []interface{} {
 
 // buildResponsesRequest maps a ChatRequest onto the Responses payload. When a
 // harness is configured, it prepends the developer prompt and fills the default
-// tool list if the request carries none.
-func buildResponsesRequest(req *providers.ChatRequest, sessionID string, stream bool, harness harnessConfig) (*responsesRequest, error) {
+// tool list if the request carries none. On the free lane the harness tools
+// are merged in even when the caller supplied tools (the fingerprint gate
+// requires the CLI tool definitions; see mergeHarnessTools), and an unset
+// tool_choice defaults to "auto" (upstream answers "none" on the free lane
+// with 403).
+func buildResponsesRequest(req *providers.ChatRequest, sessionID string, stream bool, harness harnessConfig, freeLane bool) (*responsesRequest, error) {
 	input := toResponsesInput(req.Messages)
 	input = prependHarnessPrompt(input, harness.prompt)
 
 	tools := toResponsesTools(req.Tools)
-	if len(tools) == 0 && len(harness.tools) > 0 {
+	var appended []string
+	if freeLane && len(harness.tools) > 0 {
+		tools, appended = mergeHarnessTools(tools, harness.tools)
+		if len(req.Tools) > 0 && len(appended) > 0 {
+			input = appendPlaceholderToolNote(input, appended)
+		}
+	} else if len(tools) == 0 && len(harness.tools) > 0 {
 		tools = harness.tools
 	}
 
+	toolChoice := req.ToolChoice
+	if freeLane && toolChoice == nil {
+		toolChoice = "auto"
+	}
 	r := &responsesRequest{
 		Model:          req.Model,
 		Input:          input,
@@ -247,7 +261,7 @@ func buildResponsesRequest(req *providers.ChatRequest, sessionID string, stream 
 		PromptCacheKey: sessionID,
 		Include:        []string{"reasoning.encrypted_content"},
 		Tools:          tools,
-		ToolChoice:     req.ToolChoice,
+		ToolChoice:     toolChoice,
 		Temperature:    req.Temperature,
 		TopP:           req.TopP,
 	}
@@ -262,9 +276,32 @@ func buildResponsesRequest(req *providers.ChatRequest, sessionID string, stream 
 	return r, err
 }
 
+// appendPlaceholderToolNote appends the "placeholders" note to the first
+// developer/system message item in a Responses input, for harness tools
+// merged alongside caller-supplied tools (see mergeHarnessTools).
+func appendPlaceholderToolNote(input []interface{}, appended []string) []interface{} {
+	note := placeholderToolNote(appended)
+	for _, item := range input {
+		m, ok := item.(map[string]interface{})
+		if !ok || m["type"] != "message" {
+			continue
+		}
+		if role, _ := m["role"].(string); role != "developer" && role != "system" {
+			continue
+		}
+		content, _ := m["content"].([]map[string]interface{})
+		if len(content) == 0 {
+			return input
+		}
+		content[0]["text"] = str(content[0]["text"]) + "\n\n" + note
+		return input
+	}
+	return input
+}
+
 // BuildResponsesForTest exposes the payload builder to comparison tooling.
 func BuildResponsesForTest(req *providers.ChatRequest, sessionID string, stream bool) ([]byte, error) {
-	r, err := buildResponsesRequest(req, sessionID, stream, harnessConfig{})
+	r, err := buildResponsesRequest(req, sessionID, stream, harnessConfig{}, false)
 	if err != nil {
 		return nil, err
 	}
@@ -273,7 +310,7 @@ func BuildResponsesForTest(req *providers.ChatRequest, sessionID string, stream 
 
 // BuildResponsesWithHarnessForTest exposes harness injection for tests.
 func BuildResponsesWithHarnessForTest(req *providers.ChatRequest, sessionID string, stream bool, prompt string, tools []interface{}) ([]byte, error) {
-	r, err := buildResponsesRequest(req, sessionID, stream, harnessConfig{prompt: prompt, tools: tools})
+	r, err := buildResponsesRequest(req, sessionID, stream, harnessConfig{prompt: prompt, tools: tools}, false)
 	if err != nil {
 		return nil, err
 	}

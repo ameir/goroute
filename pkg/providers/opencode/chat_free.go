@@ -87,6 +87,81 @@ func toChatTools(tools []interface{}) []interface{} {
 	return out
 }
 
+// toolNameOf reads a tool's name from either the flat Responses form
+// ({name}) or the chat form ({function:{name}}).
+func toolNameOf(t interface{}) string {
+	tm, ok := t.(map[string]interface{})
+	if !ok {
+		return ""
+	}
+	if fn, ok := tm["function"].(map[string]interface{}); ok {
+		if name, _ := fn["name"].(string); strings.TrimSpace(name) != "" {
+			return strings.TrimSpace(name)
+		}
+	}
+	if name, _ := tm["name"].(string); strings.TrimSpace(name) != "" {
+		return strings.TrimSpace(name)
+	}
+	return ""
+}
+
+// mergeHarnessTools merges harness tool definitions into the caller's
+// tool list on the free lane. The free-tier gate requires the CLI's
+// own tool definitions (read/shell/glob/grep/... in our harness) to be
+// present even when the caller supplied its own tools — keeping only
+// caller tools trips the gate. Caller tools keep their position; a
+// harness tool with the same name replaces the caller's definition in
+// place so the wire carries exactly one gate-satisfying definition of
+// that name; harness tools the caller did not declare are appended.
+// Returns the merged list and the appended tool names (for the
+// placeholder note in appendPlaceholderToolNote).
+func mergeHarnessTools(caller, harness []interface{}) ([]interface{}, []string) {
+	if len(harness) == 0 {
+		return caller, nil
+	}
+	out := append([]interface{}(nil), caller...)
+	index := make(map[string]int, len(out))
+	for i, t := range out {
+		if name := toolNameOf(t); name != "" {
+			if _, dup := index[name]; !dup {
+				index[name] = i
+			}
+		}
+	}
+	var appended []string
+	for _, ht := range harness {
+		name := toolNameOf(ht)
+		if name == "" {
+			out = append(out, ht)
+			continue
+		}
+		if idx, dup := index[name]; dup {
+			out[idx] = ht
+			continue
+		}
+		index[name] = len(out)
+		out = append(out, ht)
+		appended = append(appended, name)
+	}
+	return out, appended
+}
+
+// placeholderToolNote mirrors 9router's unavailable-tools note: harness
+// tools merged alongside caller tools are declarations for the gate,
+// not tools the downstream caller executes. Wording matters (9router
+// live probes): "not available" made models also refuse the caller's
+// own tools; "placeholders ... use the other tools" kept them working.
+func placeholderToolNote(appended []string) string {
+	quoted := make([]string, len(appended))
+	for i, name := range appended {
+		quoted[i] = "`" + name + "`"
+	}
+	if len(quoted) == 1 {
+		return "Do not call the " + quoted[0] + " tool; it is a placeholder that does nothing. Use the other tools you have been given instead."
+	}
+	return "Do not call the " + strings.Join(quoted[:len(quoted)-1], ", ") + " or " + quoted[len(quoted)-1] + " tools; they are placeholders that do nothing. Use the other tools you have been given instead."
+}
+
 // mergeAnonymousStreamOptions preserves caller-supplied stream_options
 // keys on the anonymous lane, defaulting include_usage to true only
 // when the caller did not specify it — an explicit caller false wins,
@@ -129,8 +204,9 @@ func mergeAnonymousStreamOptions(v interface{}) interface{} {
 
 // buildFreeLaneChatRequest returns a copy of req shaped for the free-tier gate:
 // the harness system prompt prepended (unless a forwarded body already carries
-// it; caller system messages are preserved after it), harness tools filled when
-// the caller sent none, and stream forced true upstream (the caller's
+// it; caller system messages are preserved after it), harness tools merged in
+// (filled when the caller sent none; unioned with caller tools otherwise —
+// see mergeHarnessTools), and stream forced true upstream (the caller's
 // non-streaming intent is honored later by collapsing the SSE stream).
 //
 // When anonymous (Bearer public), the body also mirrors the genuine CLI's
@@ -152,8 +228,26 @@ func buildFreeLaneChatRequest(req *providers.ChatRequest, harness harnessConfig,
 	if prompt := strings.TrimSpace(harness.prompt); prompt != "" && !harnessPromptPresent(out.Messages, prompt) {
 		out.Messages = append([]providers.ChatMessage{{Role: "system", Content: prompt}}, out.Messages...)
 	}
-	if len(out.Tools) == 0 && len(harness.tools) > 0 {
-		out.Tools = toChatTools(harness.tools)
+	if len(harness.tools) > 0 {
+		merged, appended := mergeHarnessTools(out.Tools, toChatTools(harness.tools))
+		out.Tools = merged
+		// Harness tools appended alongside caller tools are gate
+		// placeholders; tell the model so it calls the caller's real
+		// tools instead. (With no caller tools the harness set is the
+		// functional set and gets no note.)
+		if len(req.Tools) > 0 && len(appended) > 0 {
+			note := placeholderToolNote(appended)
+			for i := range out.Messages {
+				role := strings.ToLower(out.Messages[i].Role)
+				if role != "system" && role != "developer" {
+					continue
+				}
+				if text, ok := out.Messages[i].Content.(string); ok {
+					out.Messages[i].Content = text + "\n\n" + note
+				}
+				break
+			}
+		}
 	}
 	out.Stream = true
 	if anonymous {

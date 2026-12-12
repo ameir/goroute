@@ -3,6 +3,7 @@ package providers
 import (
 	"context"
 	"io"
+	"net/http"
 	"os"
 	"regexp"
 	"strconv"
@@ -132,6 +133,58 @@ type ChatRequest struct {
 	PresencePenalty  *float64    `json:"presence_penalty,omitempty"`
 	FrequencyPenalty *float64    `json:"frequency_penalty,omitempty"`
 	User             string      `json:"user,omitempty"`
+	// SessionID and ProjectID carry the downstream caller's inbound
+	// OpenCode identity headers (see CaptureInboundHeaders). They exist
+	// so providers that account quota per session/project (the OpenCode
+	// free lane) can key their stable upstream session and stamp the
+	// caller's project instead of inventing their own. They are local
+	// routing metadata only and are never serialized upstream.
+	SessionID string `json:"-"`
+	ProjectID string `json:"-"`
+}
+
+// InboundSessionID returns the downstream session identity from inbound
+// headers, in precedence order: the OpenCode session headers a genuine
+// CLI sends, then the generic session/conversation headers.
+func InboundSessionID(h http.Header) string {
+	if h == nil {
+		return ""
+	}
+	for _, name := range []string{
+		"x-opencode-session",
+		"x-opencode-session-id",
+		"x-session-id",
+		"x-session-affinity",
+		"x-conversation-id",
+	} {
+		if v := strings.TrimSpace(h.Get(name)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// InboundProjectID returns the downstream x-opencode-project header, if any.
+func InboundProjectID(h http.Header) string {
+	if h == nil {
+		return ""
+	}
+	return strings.TrimSpace(h.Get("x-opencode-project"))
+}
+
+// CaptureInboundHeaders copies the downstream OpenCode session/project
+// identity headers onto the request. Proxies call this right after
+// decoding so router clones of the request keep the identity.
+func (req *ChatRequest) CaptureInboundHeaders(h http.Header) {
+	if req == nil || h == nil {
+		return
+	}
+	if v := InboundSessionID(h); v != "" {
+		req.SessionID = v
+	}
+	if v := InboundProjectID(h); v != "" {
+		req.ProjectID = v
+	}
 }
 
 type ModelInfo struct {

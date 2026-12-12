@@ -95,10 +95,21 @@ func randomBase62(n int) string {
 
 // newSessionID returns an id shaped like the CLI's session ids:
 // "ses_" + 12 ascending hex characters + 14 random base62 characters.
+//
+// The per-millisecond counter is kept small (<=16): upstream decodes
+// the prefix and rejects sessions with a non-small counter (9router
+// live probes: counter 0-16 pass, >=100 fail). When a burst would
+// exceed that within one millisecond, minting waits for the next
+// millisecond instead. Stable per-conversation minting (see
+// session.go) makes this rare in practice.
 func newSessionID() string {
 	genMu.Lock()
 	defer genMu.Unlock()
 	now := time.Now().UnixMilli()
+	for now == genLast && genCount >= 16 {
+		time.Sleep(time.Millisecond)
+		now = time.Now().UnixMilli()
+	}
 	if now != genLast {
 		genLast = now
 		genCount = 0
@@ -274,19 +285,24 @@ type Provider struct {
 	accountKeys map[string]string
 	strategy    string
 	counter     uint64
-	projectID   string
 	headers     map[string]string
 	apiCache    *modelAPIs
 	harness     harnessConfig
 	localCred   localOpenCodeCredential
 	localCredAt time.Time
 	client      *http.Client
-	// tlsImpersonate/freeClient implement the opt-in TLS fingerprint
-	// impersonation for the anonymous free lane (see
-	// tls_fingerprint.go). freeClient is nil unless the switch was on at
-	// construction; both are immutable afterwards.
-	tlsImpersonate bool
-	freeClient     *http.Client
+	// freeClient is the uTLS TLS-fingerprint client used unconditionally
+	// for anonymous free-lane inference (see tls_fingerprint.go). Built
+	// at construction and immutable afterwards.
+	freeClient *http.Client
+	// sess holds the stable per-conversation upstream session ids (see
+	// session.go); lazily created for zero-value providers.
+	sess *sessionStore
+	// retry* bound the free-lane transient-overload retry (see
+	// retry.go). Zero means the defaults; set at construction.
+	retryMaxAttempts int
+	retryBaseDelay   time.Duration
+	retryMaxDelay    time.Duration
 	// uaOverridden records that the caller configured User-Agent, so the
 	// anonymous-lane CLI identity must not replace it.
 	uaOverridden bool
@@ -346,7 +362,6 @@ func NewProviderWithKeys(id, baseURL string, apiKeys []string, headers map[strin
 			h[k] = v
 		}
 	}
-	wd, _ := os.Getwd()
 	transportOpts := netx.TransportOptions{
 		ProviderID:            id,
 		ResponseHeaderTimeout: 300 * time.Second,
@@ -357,33 +372,32 @@ func NewProviderWithKeys(id, baseURL string, apiKeys []string, headers map[strin
 		baseURL:      baseURL,
 		apiKeys:      apiKeys,
 		accountKeys:  make(map[string]string),
-		projectID:    ProjectID(wd),
 		headers:      h,
 		uaOverridden: uaOverridden,
+		sess:         newSessionStore(),
 		client: &http.Client{
 			// netx applies the configured proxy (global or per-provider) so a
 			// SOCKS5 egress hop needs no per-provider plumbing.
 			Transport: netx.NewTransport(transportOpts),
 			Timeout:   0,
 		},
-	}
-	// Opt-in TLS fingerprint impersonation for the anonymous free lane
-	// only (see tls_fingerprint.go). Built eagerly so inferenceClient
-	// never has to race-construct a client; absent (nil) when off, in
-	// which case every call keeps the stock client above.
-	if tlsImpersonateEnabled(h) {
-		p.tlsImpersonate = true
-		p.freeClient = &http.Client{
+		// TLS fingerprint impersonation for the anonymous free lane is
+		// unconditional (see tls_fingerprint.go): no env/header switch.
+		// Built eagerly so inferenceClient never has to race-construct
+		// a client.
+		freeClient: &http.Client{
 			Transport: netx.NewUTLSTransport(transportOpts),
 			Timeout:   0,
-		}
+		},
 	}
 	p.loadHarnessFromEnv()
-	// Reserved config-only keys: used to load harness files or select the
-	// TLS fingerprint, never sent upstream.
+	// Reserved config-only keys: used to load harness files, never sent
+	// upstream. The legacy x-goroute-tls-fingerprint key is stripped the
+	// same way: the switch it used to control no longer exists, and the
+	// header must not leak upstream.
 	for k := range p.headers {
 		lk := strings.ToLower(k)
-		if lk == "x-goroute-harness-prompt-file" || lk == "x-goroute-harness-tools-file" || lk == TLSFingerprintHeader {
+		if lk == "x-goroute-harness-prompt-file" || lk == "x-goroute-harness-tools-file" || lk == "x-goroute-tls-fingerprint" {
 			delete(p.headers, k)
 		}
 	}
@@ -814,12 +828,15 @@ func (p *Provider) IsHealthy() bool { return true }
 // calls for one session. Captured from a real request: every session header
 // carries the full "ses_..." id (the CLI only strips the prefix when the id
 // matches ^ses_[0-9a-f]{64}$, which ours does not), the session header is
-// lowercase, and W3C/b3 trace context is propagated.
-func (p *Provider) cliHeaders(sessionID, orgID string, anonymous bool) map[string]string {
+// lowercase, and W3C/b3 trace context is propagated. project is the
+// already-resolved x-opencode-project value (see resolveProject).
+func (p *Provider) cliHeaders(sessionID, orgID string, anonymous bool, project string) map[string]string {
 	p.mu.RLock()
-	projectID := p.projectID
 	headers := p.headers
 	p.mu.RUnlock()
+	if strings.TrimSpace(project) == "" {
+		project = ProjectGlobal
+	}
 
 	out := make(map[string]string, len(headers)+9)
 	for k, v := range headers {
@@ -833,7 +850,7 @@ func (p *Provider) cliHeaders(sessionID, orgID string, anonymous bool) map[strin
 	out["x-opencode-session-id"] = sessionID
 	out["x-session-affinity"] = sessionID
 	out["x-session-id"] = sessionID
-	out["x-opencode-project"] = projectID
+	out["x-opencode-project"] = project
 	out["x-opencode-session"] = sessionID
 	out["x-opencode-client"] = ClientName
 	if org := p.orgID(); org != "" {
@@ -885,17 +902,21 @@ func newTraceContext() (traceID, spanID string) {
 // applyHeaders sets auth plus the CLI headers on a request. The CLI always
 // sends a bearer token; with no configured key it sends the free-tier
 // placeholder "public".
-func (p *Provider) applyHeaders(req *http.Request, key, sessionID, orgID string) {
+//
+// Accept on the anonymous lane mirrors 9router/the CLI: call sites that
+// stream upstream preset text/event-stream (which wins here); otherwise
+// the anonymous default is */*. Authenticated requests keep whatever
+// the call site set (usually nothing on chat, text/event-stream on
+// responses).
+func (p *Provider) applyHeaders(req *http.Request, key, sessionID, orgID, project string) {
 	anonymous := isAnonymousKey(key)
 	if key == "" {
 		key = PublicKey
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
-	for k, v := range p.cliHeaders(sessionID, orgID, anonymous) {
+	for k, v := range p.cliHeaders(sessionID, orgID, anonymous, project) {
 		req.Header.Set(k, v)
 	}
-	// The genuine CLI sends Accept: */* on anonymous inference calls; a
-	// caller/call-site Accept (e.g. text/event-stream) still wins.
 	if anonymous && req.Header.Get("Accept") == "" {
 		req.Header.Set("Accept", "*/*")
 	}
@@ -976,7 +997,7 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 	// /models catalog, falling back to name heuristics.
 	kinds := p.kindsFor(req.Model)
 	if hasKind(kinds, apiResponses) && !hasKind(kinds, apiChatCompletions) {
-		return p.doResponses(req)
+		return p.doResponses(ctx, req)
 	}
 
 	freeLane := isFreeLaneModel(req.Model)
@@ -986,7 +1007,10 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 		base = p.freeLaneBaseURL()
 	}
 	url := base + "/chat/completions"
-	sessionID := newSessionID()
+	// One stable upstream session per conversation (see session.go),
+	// resolved per key attempt so a session evicted by a 429/403 on an
+	// earlier key is re-minted for the failover attempt.
+	project := p.resolveProject(req.ProjectID)
 
 	p.mu.RLock()
 	keyCount := len(p.apiKeys)
@@ -1038,21 +1062,45 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 				return nil, false, 0, fmt.Errorf("gzip request: %w", err)
 			}
 		}
-		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
-		if err != nil {
-			return nil, false, 0, fmt.Errorf("create request: %w", err)
+		firstRole, firstText := "", ""
+		if len(req.Messages) > 0 {
+			firstRole = req.Messages[0].Role
+			firstText = contentText(req.Messages[0].Content)
 		}
-		httpReq.Header.Set("Content-Type", "application/json")
-		if gzipped {
-			httpReq.Header.Set("Content-Encoding", "gzip")
+		sessionID, convKey := p.upstreamSessionID(req.Model, project, req.SessionID, firstRole, firstText)
+		// The free lane always streams upstream (the gate rejects
+		// non-streaming free-model requests); other lanes mirror the
+		// caller's stream flag. Anonymous Accept follows the upstream
+		// shape: text/event-stream when streaming, */* otherwise.
+		upstreamStream := freeLane || req.Stream
+		build := func() (*http.Request, error) {
+			httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
+			if err != nil {
+				return nil, fmt.Errorf("create request: %w", err)
+			}
+			httpReq.Header.Set("Content-Type", "application/json")
+			if gzipped {
+				httpReq.Header.Set("Content-Encoding", "gzip")
+			}
+			if anonymous {
+				if upstreamStream {
+					httpReq.Header.Set("Accept", "text/event-stream")
+				} else {
+					httpReq.Header.Set("Accept", "*/*")
+				}
+			}
+			// Signed out, the CLI sends Bearer public; a keyed credential replaces it.
+			// applyHeaders defaults to PublicKey when the key is empty and gives
+			// anonymous requests the current genuine CLI identity.
+			p.applyHeaders(httpReq, key, sessionID, orgID, project)
+			return httpReq, nil
 		}
-		// Signed out, the CLI sends Bearer public; a keyed credential replaces it.
-		// applyHeaders defaults to PublicKey when the key is empty and gives
-		// anonymous requests the current genuine CLI identity.
-		p.applyHeaders(httpReq, key, sessionID, orgID)
 
-		resp, err := p.inferenceClient(freeLane, anonymous).Do(httpReq)
+		resp, err := p.sendInference(ctx, freeLane, anonymous, convKey, build)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, false, http.StatusBadGateway, ctx.Err()
+			}
 			lastErr = fmt.Errorf("upstream call failed: %w", err)
 			lastStatusCode = http.StatusBadGateway
 			continue
@@ -1097,24 +1145,34 @@ func (p *Provider) SupportsAnthropic() bool { return true }
 // AnthropicMessages forwards an Anthropic messages payload to the hosted
 // messages endpoint, attaching the same CLI headers as every other call.
 func (p *Provider) AnthropicMessages(ctx context.Context, body []byte, incomingHeaders http.Header) (io.ReadCloser, bool, int, error) {
-	sessionID := newSessionID()
 	key, orgID := p.authForRequest()
 	if key == "" {
 		key = PublicKey
 	}
+	anonymous := isAnonymousKey(key)
 	// Best-effort free-tier detection from the raw body model; Anthropic bodies
 	// carry the model inline. The CLI sends the caller's own body, so the free
 	// lane only changes the base URL and the auth (Bearer public).
 	freeLane := false
+	upstreamStream := false
+	model := ""
+	firstRole, firstText := "", ""
 	var probe map[string]interface{}
 	if json.Unmarshal(body, &probe) == nil {
 		if m, _ := probe["model"].(string); m != "" {
+			model = m
 			freeLane = isFreeLaneModel(m)
 		}
+		if s, _ := probe["stream"].(bool); s {
+			upstreamStream = true
+		}
+		firstRole, firstText = firstAnthropicMessageIdentity(probe)
 	}
+	project := p.resolveProject(providers.InboundProjectID(incomingHeaders))
+	sessionID, convKey := p.upstreamSessionID(model, project, providers.InboundSessionID(incomingHeaders), firstRole, firstText)
 	reqBody := body
 	gzipped := false
-	if isAnonymousKey(key) {
+	if anonymous {
 		gz, isGzipped, gerr := gzipPayload(reqBody)
 		if gerr != nil {
 			return nil, false, 0, fmt.Errorf("gzip request: %w", gerr)
@@ -1126,30 +1184,70 @@ func (p *Provider) AnthropicMessages(ctx context.Context, body []byte, incomingH
 	if freeLane {
 		base = p.freeLaneBaseURL()
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/messages", bytes.NewReader(reqBody))
-	if err != nil {
-		return nil, false, 0, err
+	build := func() (*http.Request, error) {
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/messages", bytes.NewReader(reqBody))
+		if err != nil {
+			return nil, err
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		if gzipped {
+			httpReq.Header.Set("Content-Encoding", "gzip")
+		}
+		if anonymous {
+			if upstreamStream {
+				httpReq.Header.Set("Accept", "text/event-stream")
+			} else {
+				httpReq.Header.Set("Accept", "*/*")
+			}
+		}
+		if v := incomingHeaders.Get("anthropic-version"); v != "" {
+			httpReq.Header.Set("anthropic-version", v)
+		} else {
+			httpReq.Header.Set("anthropic-version", "2023-06-01")
+		}
+		if v := incomingHeaders.Get("anthropic-beta"); v != "" {
+			httpReq.Header.Set("anthropic-beta", v)
+		}
+		p.applyHeaders(httpReq, key, sessionID, orgID, project)
+		return httpReq, nil
 	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	if gzipped {
-		httpReq.Header.Set("Content-Encoding", "gzip")
-	}
-	if v := incomingHeaders.Get("anthropic-version"); v != "" {
-		httpReq.Header.Set("anthropic-version", v)
-	} else {
-		httpReq.Header.Set("anthropic-version", "2023-06-01")
-	}
-	if v := incomingHeaders.Get("anthropic-beta"); v != "" {
-		httpReq.Header.Set("anthropic-beta", v)
-	}
-	p.applyHeaders(httpReq, key, sessionID, orgID)
 
-	resp, err := p.inferenceClient(freeLane, isAnonymousKey(key)).Do(httpReq)
+	resp, err := p.sendInference(ctx, freeLane, anonymous, convKey, build)
 	if err != nil {
 		return nil, false, http.StatusBadGateway, err
 	}
 	isStream := strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream")
 	return resp.Body, isStream, resp.StatusCode, nil
+}
+
+// firstAnthropicMessageIdentity extracts the role and plain text of the
+// first message in a raw Anthropic messages body, for conversation
+// session keying. Content may be a string or text blocks.
+func firstAnthropicMessageIdentity(probe map[string]interface{}) (role, text string) {
+	msgs, _ := probe["messages"].([]interface{})
+	if len(msgs) == 0 {
+		return "", ""
+	}
+	first, _ := msgs[0].(map[string]interface{})
+	if first == nil {
+		return "", ""
+	}
+	role, _ = first["role"].(string)
+	switch c := first["content"].(type) {
+	case string:
+		text = c
+	case []interface{}:
+		var b strings.Builder
+		for _, part := range c {
+			if pm, ok := part.(map[string]interface{}); ok {
+				if t, ok := pm["text"].(string); ok {
+					b.WriteString(t)
+				}
+			}
+		}
+		text = b.String()
+	}
+	return role, text
 }
 
 func (p *Provider) Models(ctx context.Context) ([]providers.ModelInfo, error) {
@@ -1158,7 +1256,7 @@ func (p *Provider) Models(ctx context.Context) ([]providers.ModelInfo, error) {
 		return nil, err
 	}
 	key, orgID := p.authForRequest()
-	p.applyHeaders(httpReq, key, newSessionID(), orgID)
+	p.applyHeaders(httpReq, key, newSessionID(), orgID, p.resolveProject(""))
 
 	resp, err := p.client.Do(httpReq)
 	if err != nil {
@@ -1191,7 +1289,7 @@ func (p *Provider) Embeddings(ctx context.Context, req *providers.EmbeddingReque
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	key, orgID := p.authForRequest()
-	p.applyHeaders(httpReq, key, newSessionID(), orgID)
+	p.applyHeaders(httpReq, key, newSessionID(), orgID, p.resolveProject(""))
 
 	resp, err := p.client.Do(httpReq)
 	if err != nil {

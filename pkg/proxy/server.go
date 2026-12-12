@@ -1878,6 +1878,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request json: "+err.Error(), http.StatusBadRequest)
 		return
 	}
+	// Capture the downstream OpenCode identity (session/project headers)
+	// so providers can key stable sessions and stamp the caller's project.
+	chatReq.CaptureInboundHeaders(r.Header)
 	// Apply model alias resolution (deprecated / custom alias rewriting)
 	chatReq.Model = storage.ResolveModelAlias(chatReq.Model)
 	log.Printf("[GoRoute] trace=%s Incoming /v1/chat/completions model=%s stream=%v messages=%d", traceFrom(r.Context()), chatReq.Model, chatReq.Stream, len(chatReq.Messages))
