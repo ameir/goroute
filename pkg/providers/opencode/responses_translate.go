@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"reflect"
 	"strings"
 	"time"
 
@@ -178,7 +179,7 @@ func (p *Provider) doResponses(ctx context.Context, req *providers.ChatRequest) 
 		return translateResponsesStream(resp.Body, req.Model), true, http.StatusOK, nil
 	}
 	defer resp.Body.Close()
-	text, finishReason, err := responsesTextFromSSE(resp.Body)
+	text, finishReason, toolCalls, err := responsesTextFromSSE(resp.Body)
 	if err != nil {
 		// A failed Responses stream must surface as an error, not a fake
 		// stop completion: pass through its status/body when carried, else
@@ -193,6 +194,10 @@ func (p *Provider) doResponses(ctx context.Context, req *providers.ChatRequest) 
 		finishReason = "stop"
 	}
 	created := int(time.Now().Unix())
+	message := map[string]interface{}{"role": "assistant", "content": text}
+	if len(toolCalls) > 0 {
+		message["tool_calls"] = toolCalls
+	}
 	out, _ := json.Marshal(map[string]interface{}{
 		"id":      fmt.Sprintf("chatcmpl-%d", created),
 		"object":  "chat.completion",
@@ -200,11 +205,189 @@ func (p *Provider) doResponses(ctx context.Context, req *providers.ChatRequest) 
 		"model":   req.Model,
 		"choices": []map[string]interface{}{{
 			"index":         0,
-			"message":       map[string]interface{}{"role": "assistant", "content": text},
+			"message":       message,
 			"finish_reason": finishReason,
 		}},
 	})
 	return io.NopCloser(bytes.NewReader(out)), false, http.StatusOK, nil
+}
+
+// responsesToolCallState tracks one function call while a Responses stream
+// is translated (streaming) or collapsed (non-streaming).
+//
+// The real service delivers one call's arguments in overlapping forms: a
+// response.function_call_arguments.delta (fragments that concatenate to the
+// full arguments), then the same full arguments again as a snapshot on
+// response.function_call_arguments.done / response.output_item.done.
+// Forwarding both forms verbatim corrupts a streaming client into
+// "{...}{...}" (invalid JSON). The state therefore records what has already
+// been emitted downstream (streaming) / the concatenated fragments and the
+// latest snapshot (non-streaming), and snapshot handling applies the same
+// semantic-equality dedup as the cli provider (see sameJSONArgs /
+// setSnapshot in pkg/providers/opencodecli/eventturn.go): a snapshot that
+// decodes to the same JSON value as what was already sent is never
+// re-emitted, a snapshot extending what was sent forwards only the new
+// tail, and only a genuinely different snapshot forwards (again) in full.
+type responsesToolCallState struct {
+	index         int
+	itemID        string
+	callID        string
+	name          string
+	emitted       string // streaming: argument text already forwarded
+	delta         strings.Builder
+	snap          string
+	hasSnap       bool
+	headerEmitted bool
+}
+
+func (tc *responsesToolCallState) id() string {
+	if tc.callID != "" {
+		return tc.callID
+	}
+	return tc.itemID
+}
+
+// setSnapshot records a full-arguments snapshot. Among semantically
+// identical snapshots the first representation wins (see sameJSONArgs); a
+// genuinely different snapshot replaces it, so the non-streaming assembly
+// always uses the latest distinct arguments.
+func (tc *responsesToolCallState) setSnapshot(args string) {
+	if tc.hasSnap && sameJSONArgs(args, tc.snap) {
+		return
+	}
+	tc.snap, tc.hasSnap = args, true
+}
+
+func (tc *responsesToolCallState) currentArgs() string {
+	if tc.hasSnap {
+		return tc.snap
+	}
+	return tc.delta.String()
+}
+
+// assembled renders the OpenAI message.tool_calls entry for this call.
+func (tc *responsesToolCallState) assembled() map[string]interface{} {
+	args := tc.currentArgs()
+	if args == "" {
+		args = "{}"
+	}
+	return map[string]interface{}{
+		"id":   tc.id(),
+		"type": "function",
+		"function": map[string]interface{}{
+			"name":      tc.name,
+			"arguments": args,
+		},
+	}
+}
+
+// sameJSONArgs reports whether two argument strings decode to the same JSON
+// value. Identical text short-circuits; otherwise both sides must parse and
+// be DeepEqual (so `{"command":"x"}` and `{"command": "x"}` are the same
+// arguments even though their bytes differ).
+func sameJSONArgs(a, b string) bool {
+	if a == b {
+		return true
+	}
+	var va, vb any
+	if json.Unmarshal([]byte(a), &va) != nil || json.Unmarshal([]byte(b), &vb) != nil {
+		return false
+	}
+	return reflect.DeepEqual(va, vb)
+}
+
+// responsesSnapshotTail computes what part of a full-arguments snapshot
+// still needs forwarding given the argument text already emitted
+// downstream: nothing for a textual or semantic repeat of what was sent,
+// the unseen tail for a prefix extension, and the full snapshot for a
+// genuine rewrite (a stream cannot retract bytes already sent, mirroring
+// the cli provider's partTextEmission semantics).
+func responsesSnapshotTail(emitted, snap string) (string, bool) {
+	if snap == "" || snap == emitted || sameJSONArgs(snap, emitted) {
+		return "", false
+	}
+	if emitted == "" {
+		return snap, true
+	}
+	if strings.HasPrefix(snap, emitted) {
+		tail := snap[len(emitted):]
+		return tail, tail != ""
+	}
+	return snap, true
+}
+
+// responsesToolCollector owns the per-call states of one Responses stream,
+// keyed by item id, call id, and output index, in first-sight order. The
+// first non-empty id/name wins per call, so ids and names stay stable
+// across a call's frames; indexes are dense (0, 1, ...) in arrival order.
+type responsesToolCollector struct {
+	byKey    map[string]*responsesToolCallState
+	byOutput map[int]*responsesToolCallState
+	order    []*responsesToolCallState
+}
+
+func newResponsesToolCollector() *responsesToolCollector {
+	return &responsesToolCollector{
+		byKey:    make(map[string]*responsesToolCallState),
+		byOutput: make(map[int]*responsesToolCallState),
+	}
+}
+
+func (c *responsesToolCollector) ensure(itemID, callID, name string, outputIndex int, hasOutputIndex bool) *responsesToolCallState {
+	var tc *responsesToolCallState
+	if itemID != "" {
+		tc = c.byKey[itemID]
+	}
+	if tc == nil && callID != "" {
+		tc = c.byKey[callID]
+	}
+	if tc == nil && hasOutputIndex {
+		tc = c.byOutput[outputIndex]
+	}
+	if tc == nil {
+		tc = &responsesToolCallState{index: len(c.order), itemID: itemID, callID: callID, name: name}
+		c.order = append(c.order, tc)
+	}
+	if tc.itemID == "" {
+		tc.itemID = itemID
+	}
+	if tc.callID == "" {
+		tc.callID = callID
+	}
+	if tc.name == "" {
+		tc.name = name
+	}
+	if tc.itemID != "" {
+		c.byKey[tc.itemID] = tc
+	}
+	if tc.callID != "" {
+		c.byKey[tc.callID] = tc
+	}
+	if itemID != "" {
+		c.byKey[itemID] = tc
+	}
+	if callID != "" {
+		c.byKey[callID] = tc
+	}
+	if hasOutputIndex {
+		c.byOutput[outputIndex] = tc
+	}
+	return tc
+}
+
+func (c *responsesToolCollector) assembled() []map[string]interface{} {
+	if len(c.order) == 0 {
+		return nil
+	}
+	out := make([]map[string]interface{}, 0, len(c.order))
+	for _, tc := range c.order {
+		out = append(out, tc.assembled())
+	}
+	return out
+}
+
+func (c *responsesToolCollector) hasTools() bool {
+	return len(c.order) > 0
 }
 
 // translateResponsesStream rewrites Responses SSE events into chat-completions
@@ -224,9 +407,72 @@ func translateResponsesStream(r io.ReadCloser, model string) io.ReadCloser {
 			b, _ := json.Marshal(ev)
 			fmt.Fprintf(pw, "data: %s\n\n", b)
 		}
-		toolIndex := map[string]int{} // output item id -> tool_call index
-		nextTool := 0
+		tools := newResponsesToolCollector()
 		finishReason := "stop"
+
+		// outputIndexOf reads an event's output_index, when present.
+		outputIndexOf := func(ev map[string]interface{}) (int, bool) {
+			if oi, ok := ev["output_index"].(float64); ok {
+				return int(oi), true
+			}
+			return 0, false
+		}
+		// emitToolHeader forwards a call's header chunk exactly once.
+		emitToolHeader := func(tc *responsesToolCallState) {
+			if tc.headerEmitted {
+				return
+			}
+			tc.headerEmitted = true
+			chunk(map[string]interface{}{
+				"tool_calls": []map[string]interface{}{{
+					"index": tc.index,
+					"id":    tc.id(),
+					"type":  "function",
+					"function": map[string]interface{}{
+						"name":      tc.name,
+						"arguments": "",
+					},
+				}},
+			}, nil)
+		}
+		// emitToolSnapshot forwards only the part of a full-arguments
+		// snapshot that was not already streamed for this call (see
+		// responsesSnapshotTail). A snapshot-only backend (no header or
+		// deltas yet) gets one chunk carrying id/name plus the arguments,
+		// as before; a repeat of already-streamed arguments emits nothing.
+		emitToolSnapshot := func(tc *responsesToolCallState, snap string) {
+			tail, emit := responsesSnapshotTail(tc.emitted, snap)
+			if !emit {
+				if !tc.headerEmitted {
+					emitToolHeader(tc)
+				}
+				return
+			}
+			if !tc.headerEmitted {
+				tc.headerEmitted = true
+				chunk(map[string]interface{}{
+					"tool_calls": []map[string]interface{}{{
+						"index": tc.index,
+						"id":    tc.id(),
+						"type":  "function",
+						"function": map[string]interface{}{
+							"name":      tc.name,
+							"arguments": tail,
+						},
+					}},
+				}, nil)
+			} else {
+				chunk(map[string]interface{}{
+					"tool_calls": []map[string]interface{}{{
+						"index": tc.index,
+						"function": map[string]interface{}{
+							"arguments": tail,
+						},
+					}},
+				}, nil)
+			}
+			tc.emitted = snap
+		}
 
 		chunk(map[string]interface{}{"role": "assistant"}, nil)
 
@@ -277,29 +523,15 @@ func translateResponsesStream(r io.ReadCloser, model string) io.ReadCloser {
 				if item["type"] == "function_call" {
 					id, _ := item["id"].(string)
 					callID, _ := item["call_id"].(string)
-					if callID == "" {
-						callID = id
-					}
 					name, _ := item["name"].(string)
-					idx := nextTool
-					if id != "" {
-						toolIndex[id] = idx
+					oi, hasOI := outputIndexOf(ev)
+					tc := tools.ensure(id, callID, name, oi, hasOI)
+					emitToolHeader(tc)
+					// A backend may carry arguments on the added item
+					// already; forward them through the snapshot dedup.
+					if args, _ := item["arguments"].(string); args != "" {
+						emitToolSnapshot(tc, args)
 					}
-					if callID != "" {
-						toolIndex[callID] = idx
-					}
-					nextTool++
-					chunk(map[string]interface{}{
-						"tool_calls": []map[string]interface{}{{
-							"index": idx,
-							"id":    callID,
-							"type":  "function",
-							"function": map[string]interface{}{
-								"name":      name,
-								"arguments": "",
-							},
-						}},
-					}, nil)
 					finishReason = "tool_calls"
 				}
 			case "response.function_call_arguments.delta":
@@ -311,51 +543,57 @@ func translateResponsesStream(r io.ReadCloser, model string) io.ReadCloser {
 					continue
 				}
 				itemID, _ := ev["item_id"].(string)
-				idx, ok := toolIndex[itemID]
-				if !ok {
-					// Fall back to output_index when present.
-					if oi, ok2 := ev["output_index"].(float64); ok2 {
-						idx = int(oi)
-						ok = true
-					}
+				callID, _ := ev["call_id"].(string)
+				name, _ := ev["name"].(string)
+				oi, hasOI := outputIndexOf(ev)
+				tc := tools.ensure(itemID, callID, name, oi, hasOI)
+				// A delta that repeats, in full, arguments already
+				// streamed for this call (textually identical or the
+				// same JSON value in a different textual form) is a
+				// re-emission, not a new fragment: suppress it so the
+				// concatenated arguments stay one JSON object.
+				if tc.emitted == "" || !sameJSONArgs(d, tc.emitted) {
+					chunk(map[string]interface{}{
+						"tool_calls": []map[string]interface{}{{
+							"index": tc.index,
+							"function": map[string]interface{}{
+								"arguments": d,
+							},
+						}},
+					}, nil)
+					tc.emitted += d
 				}
-				if !ok {
-					idx = 0
-				}
-				chunk(map[string]interface{}{
-					"tool_calls": []map[string]interface{}{{
-						"index": idx,
-						"function": map[string]interface{}{
-							"arguments": d,
-						},
-					}},
-				}, nil)
 				finishReason = "tool_calls"
+			case "response.function_call_arguments.done":
+				// Full-arguments snapshot for one call. It repeats what
+				// the deltas already streamed on the observed service,
+				// so it goes through the same dedup as output_item.done
+				// below instead of being forwarded verbatim.
+				args, _ := ev["arguments"].(string)
+				if args != "" {
+					itemID, _ := ev["item_id"].(string)
+					callID, _ := ev["call_id"].(string)
+					name, _ := ev["name"].(string)
+					oi, hasOI := outputIndexOf(ev)
+					tc := tools.ensure(itemID, callID, name, oi, hasOI)
+					emitToolSnapshot(tc, args)
+					finishReason = "tool_calls"
+				}
 			case "response.output_item.done":
 				item, _ := ev["item"].(map[string]interface{})
 				if item != nil && item["type"] == "function_call" {
 					finishReason = "tool_calls"
-					// Some backends only include full arguments at done.
+					// Some backends only include full arguments at done;
+					// the observed service repeats the delta-streamed
+					// arguments here, which the snapshot dedup absorbs.
 					args, _ := item["arguments"].(string)
 					id, _ := item["id"].(string)
 					callID, _ := item["call_id"].(string)
 					name, _ := item["name"].(string)
+					oi, hasOI := outputIndexOf(ev)
+					tc := tools.ensure(id, callID, name, oi, hasOI)
 					if args != "" {
-						idx, ok := toolIndex[id]
-						if !ok {
-							idx, ok = toolIndex[callID]
-						}
-						if !ok {
-							idx = nextTool
-							nextTool++
-						}
-						tc := map[string]interface{}{"index": idx, "function": map[string]interface{}{"arguments": args}}
-						if callID != "" {
-							tc["id"] = callID
-							tc["type"] = "function"
-							tc["function"].(map[string]interface{})["name"] = name
-						}
-						chunk(map[string]interface{}{"tool_calls": []map[string]interface{}{tc}}, nil)
+						emitToolSnapshot(tc, args)
 					}
 				}
 			case "response.completed":
@@ -400,35 +638,47 @@ func translateResponsesStream(r io.ReadCloser, model string) io.ReadCloser {
 
 // responsesTextFromSSE collects assistant text from a Responses SSE stream.
 // We always request stream=true upstream (the free-tier gate requires it) and
-// collapse to text for non-streaming callers. The returned finish reason
+// collapse to text for non-streaming callers. It also assembles the tool
+// calls the stream carried (delta fragments concatenated, full-arguments
+// snapshots deduplicated via setSnapshot) in arrival order, so a caller
+// receiving finish_reason="tool_calls" gets the matching message.tool_calls
+// instead of an empty stop-shaped message. The returned finish reason
 // mirrors the streaming translator (translateResponsesStream): "stop" for a
 // completed response, "length" for a max_output_tokens/max_tokens
-// truncation, and "tool_calls" when function calls were emitted.
-func responsesTextFromSSE(r io.Reader) (string, string, error) {
+// truncation, and "tool_calls" when function calls were emitted. Failed /
+// generic error events return no text or tool calls and surface as errors,
+// exactly as before.
+func responsesTextFromSSE(r io.Reader) (string, string, []map[string]interface{}, error) {
 	reader := bufio.NewReaderSize(r, 64*1024)
 	var b strings.Builder
-	hasToolCalls := false
+	tools := newResponsesToolCollector()
 	finishNow := func() string {
-		if hasToolCalls {
+		if tools.hasTools() {
 			return "tool_calls"
 		}
 		return "stop"
+	}
+	outputIndexOf := func(ev map[string]interface{}) (int, bool) {
+		if oi, ok := ev["output_index"].(float64); ok {
+			return int(oi), true
+		}
+		return 0, false
 	}
 	for {
 		line, err := reader.ReadString('\n')
 		if len(line) == 0 && err != nil {
 			if err == io.EOF {
-				return b.String(), finishNow(), nil
+				return b.String(), finishNow(), tools.assembled(), nil
 			}
-			return b.String(), finishNow(), err
+			return b.String(), finishNow(), tools.assembled(), err
 		}
 		line = strings.TrimRight(line, "\r\n")
 		if !strings.HasPrefix(line, "data:") {
 			if err != nil {
 				if err == io.EOF {
-					return b.String(), finishNow(), nil
+					return b.String(), finishNow(), tools.assembled(), nil
 				}
-				return b.String(), finishNow(), err
+				return b.String(), finishNow(), tools.assembled(), err
 			}
 			continue
 		}
@@ -436,9 +686,9 @@ func responsesTextFromSSE(r io.Reader) (string, string, error) {
 		if data == "" || data == "[DONE]" {
 			if err != nil {
 				if err == io.EOF {
-					return b.String(), finishNow(), nil
+					return b.String(), finishNow(), tools.assembled(), nil
 				}
-				return b.String(), finishNow(), err
+				return b.String(), finishNow(), tools.assembled(), err
 			}
 			continue
 		}
@@ -446,16 +696,16 @@ func responsesTextFromSSE(r io.Reader) (string, string, error) {
 		if json.Unmarshal([]byte(data), &ev) != nil {
 			if err != nil {
 				if err == io.EOF {
-					return b.String(), finishNow(), nil
+					return b.String(), finishNow(), tools.assembled(), nil
 				}
-				return b.String(), finishNow(), err
+				return b.String(), finishNow(), tools.assembled(), err
 			}
 			continue
 		}
 		// Generic error events ({"type":"error",...} or a top-level "error")
 		// are upstream failures, not completions.
 		if serr := sseErrorFromEvent(ev, data); serr != nil {
-			return "", "", serr
+			return "", "", nil, serr
 		}
 		switch ev["type"] {
 		case "response.output_text.delta":
@@ -469,20 +719,47 @@ func responsesTextFromSSE(r io.Reader) (string, string, error) {
 			if resp, ok := ev["response"].(map[string]interface{}); ok {
 				status = sseStatusFromMap(resp)
 			}
-			return "", "", &sseUpstreamError{
+			return "", "", nil, &sseUpstreamError{
 				Status: status,
 				Body:   []byte(data),
 				Msg:    responsesEventError(ev),
 			}
 		case "response.output_item.added", "response.output_item.done":
 			if item, _ := ev["item"].(map[string]interface{}); item != nil && item["type"] == "function_call" {
-				hasToolCalls = true
+				id, _ := item["id"].(string)
+				callID, _ := item["call_id"].(string)
+				name, _ := item["name"].(string)
+				oi, hasOI := outputIndexOf(ev)
+				tc := tools.ensure(id, callID, name, oi, hasOI)
+				if args, _ := item["arguments"].(string); args != "" {
+					tc.setSnapshot(args)
+				}
 			}
 		case "response.function_call_arguments.delta":
-			hasToolCalls = true
+			d, _ := ev["delta"].(string)
+			itemID, _ := ev["item_id"].(string)
+			callID, _ := ev["call_id"].(string)
+			name, _ := ev["name"].(string)
+			oi, hasOI := outputIndexOf(ev)
+			tc := tools.ensure(itemID, callID, name, oi, hasOI)
+			// Suppress a full-form repeat of the already-accumulated
+			// arguments (same JSON value, possibly spaced differently),
+			// mirroring the streaming translator's delta guard.
+			if acc := tc.delta.String(); acc == "" || !sameJSONArgs(d, acc) {
+				tc.delta.WriteString(d)
+			}
+		case "response.function_call_arguments.done":
+			if args, _ := ev["arguments"].(string); args != "" {
+				itemID, _ := ev["item_id"].(string)
+				callID, _ := ev["call_id"].(string)
+				name, _ := ev["name"].(string)
+				oi, hasOI := outputIndexOf(ev)
+				tc := tools.ensure(itemID, callID, name, oi, hasOI)
+				tc.setSnapshot(args)
+			}
 		case "response.completed":
 			// A completed response is a normal stop unless tool calls were emitted.
-			return b.String(), finishNow(), nil
+			return b.String(), finishNow(), tools.assembled(), nil
 		case "response.incomplete":
 			// Incomplete is a truncation with usable partial text (the
 			// streaming translator likewise ends it with length/stop, not
@@ -490,16 +767,16 @@ func responsesTextFromSSE(r io.Reader) (string, string, error) {
 			// reason with the streaming translator instead of always
 			// reporting stop.
 			mapped := finishNow()
-			if reason := responsesIncompleteReason(ev); !hasToolCalls && (reason == "max_output_tokens" || reason == "max_tokens") {
+			if reason := responsesIncompleteReason(ev); !tools.hasTools() && (reason == "max_output_tokens" || reason == "max_tokens") {
 				mapped = "length"
 			}
-			return b.String(), mapped, nil
+			return b.String(), mapped, tools.assembled(), nil
 		}
 		if err != nil {
 			if err == io.EOF {
-				return b.String(), finishNow(), nil
+				return b.String(), finishNow(), tools.assembled(), nil
 			}
-			return b.String(), finishNow(), err
+			return b.String(), finishNow(), tools.assembled(), err
 		}
 	}
 }
