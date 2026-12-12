@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"reflect"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -25,9 +27,45 @@ import (
 // delta transcript when no snapshot ever arrived. `session.idle`
 // ends the turn; `session.error` (or an error recorded on the
 // assistant message) fails it.
+// toolCallState is one in-flight tool call keyed by its part/call id.
+// Arguments arrive either as snapshot values (the latest snapshot
+// wins, mirroring text parts) or as delta fragments (concatenated);
+// the effective arguments are the snapshot when one was ever seen,
+// otherwise the concatenated deltas.
+type toolCallState struct {
+	partID  string
+	callID  string
+	name    string
+	owner   string
+	index   int
+	delta   strings.Builder
+	snap    string
+	hasSnap bool
+
+	headerEmitted bool
+	emittedArgs   string
+}
+
+func (tc *toolCallState) currentArgs() string {
+	if tc.hasSnap {
+		return tc.snap
+	}
+	return tc.delta.String()
+}
+
+func (tc *toolCallState) id() string {
+	if tc.callID != "" {
+		return tc.callID
+	}
+	return tc.partID
+}
+
 type turnCollector struct {
 	onText      func(string)
 	onReasoning func(string)
+	// onTool, when set, receives OpenAI-shaped tool_call deltas as
+	// tool parts arrive (streaming callers only).
+	onTool func(map[string]interface{})
 	// forwardErr is set by the sink closures when writing a chunk to
 	// the caller fails (e.g. the caller closed the stream). The
 	// consume loop checks it after every frame and aborts the turn.
@@ -62,6 +100,8 @@ type turnCollector struct {
 	emittedReasoning map[string]string
 	deltaText        []string
 	deltaReasoning   []string
+	tools            map[string]*toolCallState
+	toolOrder        []*toolCallState
 
 	finish  string
 	sawTool bool
@@ -93,6 +133,7 @@ func newTurnCollector(onText, onReasoning func(string)) *turnCollector {
 		reasoningParts:   make(map[string]string),
 		emittedText:      make(map[string]string),
 		emittedReasoning: make(map[string]string),
+		tools:            make(map[string]*toolCallState),
 	}
 }
 
@@ -161,7 +202,30 @@ func pendingMessageID(typ string, payload map[string]any) string {
 		}
 		return evString(part, "messageID", "messageId", "message_id")
 	}
+	// The v2 session.* frames name the owning assistant message in
+	// assistantMessageID.
+	if v := evString(payload, "assistantMessageID"); v != "" {
+		return v
+	}
 	return evString(payload, "messageID", "messageId", "message_id")
+}
+
+// evOrdinal reads an ordinal carried as float64 (JSON numbers) or string.
+func evOrdinal(m map[string]any) string {
+	switch v := m["ordinal"].(type) {
+	case float64:
+		return formatOrdinal(v)
+	case string:
+		return v
+	}
+	return "0"
+}
+
+func formatOrdinal(f float64) string {
+	if f == float64(int64(f)) {
+		return strconv.FormatInt(int64(f), 10)
+	}
+	return "0"
 }
 
 // flushPending applies held frames in arrival order. With all=false
@@ -186,6 +250,18 @@ func (c *turnCollector) flushPending(onlyID string, all bool) {
 			c.applyPartDelta(it.payload)
 		case "message.part.updated":
 			c.applyPartUpdated(it.payload)
+		case "session.text.delta":
+			c.applySessionPart(it.payload, false, true)
+		case "session.text.ended", "session.text.started":
+			c.applySessionPart(it.payload, false, false)
+		case "session.reasoning.delta":
+			c.applySessionPart(it.payload, true, true)
+		case "session.reasoning.ended", "session.reasoning.started":
+			c.applySessionPart(it.payload, true, false)
+		default:
+			if strings.HasPrefix(it.typ, "session.tool.") {
+				c.applySessionTool(it.payload, it.typ)
+			}
 		}
 	}
 }
@@ -222,6 +298,275 @@ func partTextEmission(seen string, seenOK bool, text string) (chunk string, emit
 	return "", false, true
 }
 
+// registerPart records a text/reasoning part's first sighting so
+// result() joins snapshots in arrival order.
+func (c *turnCollector) registerPart(key, owner, typ string) {
+	if key == "" {
+		return
+	}
+	if !c.seenPart[key] {
+		c.seenPart[key] = true
+		c.partOrder = append(c.partOrder, key)
+	}
+	c.partOwner[key] = owner
+	c.partType[key] = typ
+}
+
+// applyTextLikeDelta folds one text or reasoning delta for a settled
+// part (known assistant, empty id, or flushed from pending).
+func (c *turnCollector) applyTextLikeDelta(key, owner, typ, delta string) {
+	if delta == "" {
+		return
+	}
+	c.registerPart(key, owner, typ)
+	if isReasoningPartType(typ) {
+		appendTo(c.emittedReasoning, key, delta)
+		c.deltaReasoning = append(c.deltaReasoning, delta)
+		if c.onReasoning != nil {
+			c.onReasoning(delta)
+		}
+		return
+	}
+	appendTo(c.emittedText, key, delta)
+	c.deltaText = append(c.deltaText, delta)
+	if c.onText != nil {
+		c.onText(delta)
+	}
+}
+
+// applyTextLikeSnapshot folds one growing text/reasoning snapshot,
+// forwarding only the unseen tail.
+func (c *turnCollector) applyTextLikeSnapshot(key, owner, typ, text string) {
+	c.registerPart(key, owner, typ)
+	if isReasoningPartType(typ) {
+		c.reasoningParts[key] = text
+		seen, seenOK := c.emittedReasoning[key]
+		chunk, emit, counts := partTextEmission(seen, seenOK, text)
+		c.emittedReasoning[key] = text
+		if !emit {
+			return
+		}
+		if counts {
+			c.deltaReasoning = append(c.deltaReasoning, chunk)
+		}
+		if c.onReasoning != nil {
+			c.onReasoning(chunk)
+		}
+		return
+	}
+	c.textParts[key] = text
+	seen, seenOK := c.emittedText[key]
+	chunk, emit, counts := partTextEmission(seen, seenOK, text)
+	c.emittedText[key] = text
+	if !emit {
+		return
+	}
+	if counts {
+		c.deltaText = append(c.deltaText, chunk)
+	}
+	if c.onText != nil {
+		c.onText(chunk)
+	}
+}
+
+// ensureTool returns the state for one tool call, creating it (in
+// arrival order) on first sight. callID and name are filled in from
+// any later frame that carries them; the first non-empty values win
+// so the emitted id/name stay stable across a call's frames.
+func (c *turnCollector) ensureTool(partID, callID, name, owner string) *toolCallState {
+	key := partID
+	if key == "" {
+		key = callID
+	}
+	if key == "" {
+		key = "__tool__"
+	}
+	tc := c.tools[key]
+	if tc == nil {
+		if c.tools == nil {
+			c.tools = make(map[string]*toolCallState)
+		}
+		tc = &toolCallState{partID: key, callID: callID, name: name, owner: owner, index: len(c.toolOrder)}
+		c.tools[key] = tc
+		c.toolOrder = append(c.toolOrder, tc)
+	}
+	if tc.callID == "" {
+		tc.callID = callID
+	}
+	if tc.name == "" {
+		tc.name = name
+	}
+	if tc.owner == "" {
+		tc.owner = owner
+	}
+	c.sawTool = true
+	c.registerPart(key, owner, "tool")
+	return tc
+}
+
+// maybeEmitTool forwards a tool call's header (once, when its name is
+// known) and any not-yet-forwarded argument tail to the streaming
+// sink. force emits the header even without a name (turn end).
+func (c *turnCollector) maybeEmitTool(tc *toolCallState, force bool) {
+	if c.onTool == nil {
+		return
+	}
+	if !tc.headerEmitted {
+		if tc.name == "" && !force {
+			return
+		}
+		c.onTool(map[string]interface{}{
+			"index": tc.index,
+			"id":    tc.id(),
+			"type":  "function",
+			"function": map[string]interface{}{
+				"name":      tc.name,
+				"arguments": "",
+			},
+		})
+		tc.headerEmitted = true
+		tc.emittedArgs = ""
+	}
+	args := tc.currentArgs()
+	if args == tc.emittedArgs || sameJSONArgs(args, tc.emittedArgs) {
+		// Same arguments in a different textual representation:
+		// never re-emit (that is the "{...}{...}" corruption).
+		tc.emittedArgs = args
+		return
+	}
+	chunk, emit, _ := partTextEmission(tc.emittedArgs, true, args)
+	if !emit {
+		return
+	}
+	c.onTool(map[string]interface{}{
+		"index": tc.index,
+		"function": map[string]interface{}{
+			"arguments": chunk,
+		},
+	})
+	tc.emittedArgs = args
+}
+
+// flushToolEmission emits any held tool headers/argument tails at
+// turn end (streaming callers).
+func (c *turnCollector) flushToolEmission() {
+	for _, tc := range c.toolOrder {
+		c.maybeEmitTool(tc, true)
+	}
+}
+
+// toolCallsResult assembles the final OpenAI tool_calls list: one
+// entry per tool call, in arrival order, with the stable service
+// call id (falling back to the part id), the function name, and the
+// complete arguments exactly once.
+func (c *turnCollector) toolCallsResult() []map[string]interface{} {
+	if len(c.toolOrder) == 0 {
+		return nil
+	}
+	out := make([]map[string]interface{}, 0, len(c.toolOrder))
+	for _, tc := range c.toolOrder {
+		if tc.owner != "" && c.userIDs[tc.owner] {
+			continue
+		}
+		if tc.owner != "" && len(c.assistantIDs) > 0 && !c.assistantIDs[tc.owner] {
+			continue
+		}
+		args := tc.currentArgs()
+		if args == "" {
+			args = "{}"
+		}
+		out = append(out, map[string]interface{}{
+			"id":   tc.id(),
+			"type": "function",
+			"function": map[string]interface{}{
+				"name":      tc.name,
+				"arguments": args,
+			},
+		})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// sameJSONArgs reports whether two argument strings decode to the
+// same JSON value. A service may deliver one call's arguments first
+// as a text snapshot (`{"command": "echo hi"}`) and then as a
+// structured input object (marshalled `{"command":"echo hi"}`):
+// semantically identical, textually different. Treating the second
+// as a rewrite would re-emit the full arguments downstream,
+// corrupting the stream into "{...}{...}".
+func sameJSONArgs(a, b string) bool {
+	if a == b {
+		return true
+	}
+	var va, vb any
+	if json.Unmarshal([]byte(a), &va) != nil || json.Unmarshal([]byte(b), &vb) != nil {
+		return false
+	}
+	return reflect.DeepEqual(va, vb)
+}
+
+// setToolSnapshot records a tool arguments snapshot. The first
+// representation wins among semantically identical snapshots (see
+// sameJSONArgs); a genuinely different snapshot replaces it
+// (non-streaming results always use the latest).
+func (tc *toolCallState) setSnapshot(args string) {
+	if tc.hasSnap {
+		if args == tc.snap || sameJSONArgs(args, tc.snap) {
+			return
+		}
+	}
+	tc.snap, tc.hasSnap = args, true
+}
+
+// argsString renders a snapshot arguments value: strings pass
+// through, structured values are JSON-marshalled.
+func argsString(v any) (string, bool) {
+	switch t := v.(type) {
+	case nil:
+		return "", false
+	case string:
+		return t, true
+	default:
+		b, err := json.Marshal(t)
+		if err != nil {
+			return "", false
+		}
+		return string(b), true
+	}
+}
+
+// toolSnapshotFromPart extracts (name, callID, arguments, hasArgs)
+// from a legacy message.part.updated tool part. Observed shapes:
+// {tool|name, callID, state:{input}} and {function:{name,arguments}}.
+func toolSnapshotFromPart(part map[string]any) (name, callID, args string, hasArgs bool) {
+	name = evString(part, "tool", "name")
+	if fn := evMap(part, "function"); fn != nil && name == "" {
+		name = evString(fn, "name")
+	}
+	state := evMap(part, "state")
+	if state != nil && name == "" {
+		name = evString(state, "tool", "name")
+	}
+	callID = evString(part, "callID", "callId", "call_id", "toolCallId", "tool_call_id")
+	candidates := []any{}
+	if state != nil {
+		candidates = append(candidates, state["input"], state["args"], state["arguments"])
+	}
+	candidates = append(candidates, part["input"], part["args"], part["arguments"])
+	if fn := evMap(part, "function"); fn != nil {
+		candidates = append(candidates, fn["arguments"], fn["input"])
+	}
+	for _, cand := range candidates {
+		if s, ok := argsString(cand); ok {
+			return name, callID, s, true
+		}
+	}
+	return name, callID, "", false
+}
+
 func (c *turnCollector) handle(ev eventFrame) {
 	payload := ev.Payload
 	switch ev.Type {
@@ -231,7 +576,7 @@ func (c *turnCollector) handle(ev eventFrame) {
 		c.onPartDelta(payload)
 	case "message.part.updated":
 		c.onPartUpdated(payload)
-	case "session.error":
+	case "session.error", "session.execution.failed":
 		errVal := payload["error"]
 		if errVal == nil {
 			errVal = payload
@@ -241,7 +586,124 @@ func (c *turnCollector) handle(ev eventFrame) {
 			c.sessErrStatus = st
 			c.sessErrMsg = msg
 		}
+	default:
+		// The v2 service (2.4.6) streams the turn as session.*
+		// frames (step/text/reasoning/tool/execution) instead of
+		// message.* part frames; both shapes feed the same
+		// collector state.
+		if strings.HasPrefix(ev.Type, "session.") {
+			c.handleSessionFrame(ev.Type, payload)
+		}
 	}
+}
+
+// sessionPartKey builds the stable part key for one v2 text/reasoning
+// segment: the owning assistant message plus the segment ordinal.
+func sessionPartKey(payload map[string]any, prefix string) (key, owner string) {
+	owner = evString(payload, "assistantMessageID", "messageID", "messageId", "message_id")
+	if owner == "" {
+		owner = "__stream__"
+	}
+	return owner + "/" + prefix + evOrdinal(payload), owner
+}
+
+// handleSessionFrame folds one session.* frame into the collector.
+// Frames for an as-yet-unannounced assistant message are held in
+// pending exactly like legacy part frames; step.started announces.
+func (c *turnCollector) handleSessionFrame(typ string, payload map[string]any) {
+	owner := evString(payload, "assistantMessageID", "messageID", "messageId", "message_id")
+	switch typ {
+	case "session.step.started":
+		if owner != "" {
+			c.onMessageUpdated(map[string]any{"info": map[string]any{"id": owner, "role": "assistant"}})
+		}
+		return
+	case "session.step.ended":
+		f := evString(payload, "rawFinish")
+		if f == "" {
+			f = evString(payload, "finish")
+		}
+		if f != "" {
+			c.finish = f
+		}
+		return
+	}
+	isText := typ == "session.text.started" || typ == "session.text.delta" || typ == "session.text.ended"
+	isReasoning := typ == "session.reasoning.started" || typ == "session.reasoning.delta" || typ == "session.reasoning.ended"
+	isTool := strings.HasPrefix(typ, "session.tool.")
+	if !isText && !isReasoning && !isTool {
+		return // execution/model/inbox/usage frames carry no reply content
+	}
+	if c.mustStash(owner) {
+		c.pending = append(c.pending, pendingFrame{typ: typ, payload: payload})
+		return
+	}
+	if !c.accepted(owner) {
+		return
+	}
+	switch {
+	case isText:
+		c.applySessionPart(payload, false, typ == "session.text.delta")
+	case isReasoning:
+		c.applySessionPart(payload, true, typ == "session.reasoning.delta")
+	case isTool:
+		c.applySessionTool(payload, typ)
+	}
+}
+
+// applySessionPart folds one v2 text/reasoning frame: delta frames
+// append, started/ended frames are snapshots (ended carries the
+// segment's full text; started registers the segment).
+func (c *turnCollector) applySessionPart(payload map[string]any, reasoning, isDelta bool) {
+	prefix := "t"
+	typ := "text"
+	if reasoning {
+		prefix = "r"
+		typ = "reasoning"
+	}
+	key, owner := sessionPartKey(payload, prefix)
+	if !c.accepted(owner) {
+		return
+	}
+	if isDelta {
+		c.applyTextLikeDelta(key, owner, typ, evString(payload, "delta", "text"))
+		return
+	}
+	c.applyTextLikeSnapshot(key, owner, typ, evString(payload, "text"))
+}
+
+// applySessionTool folds one v2 tool frame. Observed sequence per
+// call: session.tool.input.started {id, name} ->
+// session.tool.input.ended {id, text: <JSON arguments>} ->
+// session.tool.called {id, input:{...}} -> progress/success. The
+// call id is stable across all of them; the latest argument
+// snapshot wins so arguments are emitted exactly once.
+func (c *turnCollector) applySessionTool(payload map[string]any, typ string) {
+	owner := evString(payload, "assistantMessageID", "messageID", "messageId", "message_id")
+	if !c.accepted(owner) {
+		return
+	}
+	callID := evString(payload, "id", "callID", "callId", "call_id")
+	partID := evString(payload, "partID", "partId")
+	key := partID
+	if key == "" {
+		key = callID
+	}
+	name := evString(payload, "name", "tool")
+	tc := c.ensureTool(key, callID, name, owner)
+	switch typ {
+	case "session.tool.input.delta":
+		tc.delta.WriteString(evString(payload, "delta", "text"))
+	case "session.tool.input.ended":
+		if s, ok := payload["text"].(string); ok {
+			tc.setSnapshot(s)
+		}
+	case "session.tool.called":
+		if s, ok := argsString(payload["input"]); ok {
+			tc.setSnapshot(s)
+		}
+	}
+	c.maybeEmitTool(tc, false)
 }
 
 func (c *turnCollector) onMessageUpdated(payload map[string]any) {
@@ -313,21 +775,26 @@ func (c *turnCollector) applyPartDelta(payload map[string]any) {
 	if field == "" && isReasoningPartType(c.partType[partID]) {
 		field = c.partType[partID]
 	}
+	owner := evString(payload, "messageID", "messageId", "message_id")
 	switch {
 	case isToolPartType(field):
-		c.sawTool = true
+		name, callID := evString(payload, "tool", "name"), evString(payload, "callID", "callId", "call_id")
+		if part := evMap(payload, "part"); part != nil {
+			n, cid, _, _ := toolSnapshotFromPart(part)
+			if name == "" {
+				name = n
+			}
+			if callID == "" {
+				callID = cid
+			}
+		}
+		tc := c.ensureTool(partID, callID, name, owner)
+		tc.delta.WriteString(delta)
+		c.maybeEmitTool(tc, false)
 	case isReasoningPartType(field):
-		appendTo(c.emittedReasoning, partID, delta)
-		c.deltaReasoning = append(c.deltaReasoning, delta)
-		if c.onReasoning != nil {
-			c.onReasoning(delta)
-		}
+		c.applyTextLikeDelta(partID, owner, "reasoning", delta)
 	default: // "text", empty, or unknown field treated as text
-		appendTo(c.emittedText, partID, delta)
-		c.deltaText = append(c.deltaText, delta)
-		if c.onText != nil {
-			c.onText(delta)
-		}
+		c.applyTextLikeDelta(partID, owner, "text", delta)
 	}
 }
 
@@ -354,17 +821,29 @@ func (c *turnCollector) applyPartUpdated(payload map[string]any) {
 	if part == nil {
 		part = payload
 	}
-	text, ok := part["text"].(string)
-	if !ok {
-		return
-	}
 	messageID := evString(part, "messageID", "messageId", "message_id")
 	if !c.accepted(messageID) {
 		return
 	}
 	typ := evString(part, "type")
 	if isToolPartType(typ) {
-		c.sawTool = true
+		name, callID, args, hasArgs := toolSnapshotFromPart(part)
+		key := evString(part, "id")
+		if key == "" {
+			key = callID
+		}
+		if key == "" {
+			key = "__tool__"
+		}
+		tc := c.ensureTool(key, callID, name, messageID)
+		if hasArgs {
+			tc.setSnapshot(args)
+		}
+		c.maybeEmitTool(tc, false)
+		return
+	}
+	text, ok := part["text"].(string)
+	if !ok {
 		return
 	}
 	key := evString(part, "id")
@@ -375,42 +854,11 @@ func (c *turnCollector) applyPartUpdated(payload map[string]any) {
 			key = "__stream__"
 		}
 	}
-	if !c.seenPart[key] {
-		c.seenPart[key] = true
-		c.partOrder = append(c.partOrder, key)
-	}
-	c.partOwner[key] = messageID
-	c.partType[key] = typ
-
 	if isReasoningPartType(typ) {
-		c.reasoningParts[key] = text
-		seen, seenOK := c.emittedReasoning[key]
-		chunk, emit, counts := partTextEmission(seen, seenOK, text)
-		c.emittedReasoning[key] = text
-		if !emit {
-			return
-		}
-		if counts {
-			c.deltaReasoning = append(c.deltaReasoning, chunk)
-		}
-		if c.onReasoning != nil {
-			c.onReasoning(chunk)
-		}
+		c.applyTextLikeSnapshot(key, messageID, "reasoning", text)
 		return
 	}
-	c.textParts[key] = text
-	seen, seenOK := c.emittedText[key]
-	chunk, emit, counts := partTextEmission(seen, seenOK, text)
-	c.emittedText[key] = text
-	if !emit {
-		return
-	}
-	if counts {
-		c.deltaText = append(c.deltaText, chunk)
-	}
-	if c.onText != nil {
-		c.onText(chunk)
-	}
+	c.applyTextLikeSnapshot(key, messageID, "text", text)
 }
 
 func (c *turnCollector) joinParts(parts map[string]string) string {
@@ -452,7 +900,7 @@ func (c *turnCollector) result() (text, reasoning, finishReason string) {
 
 func derivedFinishReason(infoFinish string, sawTool bool) string {
 	f := strings.ToLower(strings.TrimSpace(infoFinish))
-	if sawTool || f == "tool_calls" || f == "tool_call" || f == "tools" {
+	if sawTool || f == "tool_calls" || f == "tool_call" || f == "tools" || f == "tool-calls" || f == "tool-call" {
 		return "tool_calls"
 	}
 	switch f {
@@ -530,7 +978,7 @@ func (p *Provider) consumeEventTurn(ctx, parentCtx context.Context, budget time.
 				p.abortSession(sessionID)
 				return http.StatusBadGateway, fmt.Errorf("opencode: stream sink failed: %v", c.forwardErr)
 			}
-			if ev.Type == "session.error" {
+			if ev.Type == "session.error" || ev.Type == "session.execution.failed" {
 				p.abortSession(sessionID)
 				st, msg := http.StatusBadGateway, "session error"
 				if c.hasSessErr {
@@ -538,7 +986,10 @@ func (p *Provider) consumeEventTurn(ctx, parentCtx context.Context, budget time.
 				}
 				return st, fmt.Errorf("opencode: %s", msg)
 			}
-			if ev.Type == "session.idle" {
+			// session.idle ends prompt_async turns; the v2 service
+			// instead emits session.execution.succeeded when the
+			// agent loop finishes (no idle frame follows).
+			if ev.Type == "session.idle" || ev.Type == "session.execution.succeeded" {
 				if c.hasSessErr {
 					p.abortSession(sessionID)
 					return c.sessErrStatus, fmt.Errorf("opencode: %s", c.sessErrMsg)
@@ -571,6 +1022,13 @@ type eventTurnParams struct {
 	sub            *eventSubscriber
 	unsubscribe    func()
 	promptSent     *bool
+	// after/before are the poll baselines (see session.go), used only
+	// by the blocking-prompt hybrid path's safety-net message read;
+	// fresh marks a miss-created session (abandoned-cleanup in the
+	// streaming goroutine). Zero on the prompt_async path.
+	after  int64
+	before int
+	fresh  bool
 	// markTransferred/releaseAll move ownership of the conversation
 	// lock and the budget cancel to the streaming goroutine (see
 	// ChatCompletion). Unused on the non-streaming path.
@@ -629,11 +1087,12 @@ func streamChunkBytes(id string, created int64, model string, delta map[string]i
 //
 // The fallback return is true exactly when prompt_async proved
 // absent on this service (404/405): the provider settles on the
-// poll path (one log line, cached) and the caller runs this same
-// turn through the legacy /prompt poll instead. That happens before
+// hybrid capability (one log line, cached; see hybridturn.go) and
+// the caller re-runs this same turn as a blocking-/prompt +
+// event-assembly turn on a fresh subscription. That happens before
 // acceptance — no prompt was accepted, no session state recorded,
 // the subscription is released by the deferred unsubscribe — so the
-// poll re-posts the identical prompt on the identical session.
+// hybrid re-posts the identical prompt on the identical session.
 // Every other prompt failure is a real turn error, unchanged.
 func (p *Provider) finishEventTurn(args eventTurnParams) (body io.ReadCloser, stream bool, fallback bool, status int, err error) {
 	// The subscription is released on every exit owned by this
@@ -667,14 +1126,15 @@ func (p *Provider) finishEventTurn(args eventTurnParams) (body io.ReadCloser, st
 		if code == http.StatusNotFound || code == http.StatusMethodNotAllowed {
 			// Route absent on this service version (e.g. the
 			// 2.4.6-era local service: /api/event streams fine
-			// but prompt_async does not exist). Settle the poll
-			// capability once (one log line, no re-probe on
-			// later turns; /prompt is blocking, so the poll —
-			// not /prompt + events — is the coherent fallback)
-			// and let the caller run this turn through it. The
-			// prompt was not accepted and no session state was
-			// recorded, so nothing is lost or duplicated.
-			p.degradeToPoll(fmt.Sprintf("POST prompt_async (status %d)", code))
+			// but prompt_async does not exist). Settle the
+			// hybrid capability once (one log line, no
+			// re-probe on later turns) and let the caller run
+			// this turn through the blocking-/prompt +
+			// event assembly (hybridturn.go) on a fresh
+			// subscription. The prompt was not accepted and
+			// no session state was recorded, so nothing is
+			// lost or duplicated.
+			p.settleHybridPrompt(fmt.Sprintf("POST prompt_async (status %d)", code))
 			return nil, false, true, 0, nil
 		}
 		return nil, false, false, codeOr(code, http.StatusBadGateway), fmt.Errorf("opencode: prompt failed: %v", err)
@@ -693,6 +1153,9 @@ func (p *Provider) finishEventTurn(args eventTurnParams) (body io.ReadCloser, st
 		message := map[string]interface{}{"role": "assistant", "content": text}
 		if reasoning != "" {
 			message["reasoning_content"] = reasoning
+		}
+		if tcs := c.toolCallsResult(); len(tcs) > 0 {
+			message["tool_calls"] = tcs
 		}
 		resp := map[string]interface{}{
 			"id": chatID, "object": "chat.completion", "created": created0, "model": args.respModel,
@@ -740,6 +1203,14 @@ func (p *Provider) finishEventTurn(args eventTurnParams) (body io.ReadCloser, st
 			writeDelta(d)
 		},
 	)
+	c.onTool = func(tcDelta map[string]interface{}) {
+		d := map[string]interface{}{"tool_calls": []map[string]interface{}{tcDelta}}
+		if firstChunk {
+			d["role"] = "assistant"
+			firstChunk = false
+		}
+		writeDelta(d)
+	}
 	args.markTransferred()
 	ownedByGoroutine = true
 	// Deferred execution is registration-reversed: pw.Close (EOF
@@ -773,6 +1244,7 @@ func (p *Provider) finishEventTurn(args eventTurnParams) (body io.ReadCloser, st
 			return
 		}
 		_, _, finish := c.result()
+		c.flushToolEmission()
 		finalDelta := map[string]interface{}{}
 		if firstChunk {
 			finalDelta["role"] = "assistant"

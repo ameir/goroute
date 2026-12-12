@@ -51,14 +51,16 @@ import (
 // the newest turn entirely (a stale prior reply, or an empty one).
 // Descending order is verified against the live 2.4.6 service.
 //
-// On top of that, a poll-settled provider applies a reuse size
-// guard: a stored session whose newest-window count reaches
+// On top of that, a settled provider that can fall back to message
+// reads (pure poll, or the hybrid blocking-prompt + event path
+// whose safety net reads the list) applies a reuse size guard: a
+// stored session whose newest-window count reaches
 // reuseSizeThreshold is treated as a MISS (evicted, fresh session,
-// full history). The guard is poll-only — the event path has no
-// message-list window, so event-capable providers keep reusing
-// long sessions — and it bounds the risk if ordering ever
-// regresses, while keeping turns fast on huge sessions. A provider
-// that has not settled yet and degrades to the poll mid-turn is
+// full history). The guard is not applied to prompt_async event
+// providers — that path has no message-list window at all, so they
+// keep reusing long sessions — and it bounds the risk if ordering
+// ever regresses, while keeping turns fast on huge sessions. A
+// provider that has not settled yet and degrades mid-turn is
 // covered by the descending read for that turn and by the guard
 // from the next turn on.
 // How the prompt is sent then depends on the model:
@@ -129,9 +131,9 @@ const (
 	// adds, and keeps poll turns fast on huge sessions. The count
 	// is the newest-window length, so a session with more than 200
 	// rows reports 200 and trips the guard exactly as one with
-	// 160 does. Only providers settled on the poll path are
-	// guarded (see sessionExists/ChatCompletion): the event path
-	// has no such window.
+	// 160 does. Only providers settled on a message-read path
+	// (pure poll or hybrid; see sessionExists/ChatCompletion) are
+	// guarded: the prompt_async event path has no such window.
 	reuseSizeThreshold = 160
 )
 

@@ -56,23 +56,53 @@ type Provider struct {
 	bus   *eventBus
 
 	// Turn-path capability, settled once per provider (process
-	// lifetime). The preferred path needs BOTH prompt_async and
-	// /api/event on the service; if either is absent (404/405) the
-	// provider degrades permanently to the legacy blocking /prompt +
-	// message poll (see degradeToPoll). Older services (verified
-	// live against service 2.4.6: /api/event present and streaming,
-	// prompt_async absent) therefore never re-probe a missing route
-	// on every turn, and the poll stays the proven path for them.
-	// pollFallbackOnce also guarantees the single degradation log
-	// line. Concurrent first turns may still race the first probe
-	// before the flag lands; every such turn falls back identically.
+	// lifetime). Three shapes are possible:
+	//
+	//   - prompt_async + /api/event: the preferred event path.
+	//   - /api/event without prompt_async (verified live against
+	//     service 2.4.6): the hybrid path (hybridturn.go) runs the
+	//     blocking /prompt concurrently with event assembly, so
+	//     replies keep part-level fidelity (tool calls included)
+	//     instead of the poll's flattened rows. Settled by
+	//     settleHybridPrompt on the first prompt_async 404/405.
+	//   - neither (or /api/event 404s): the legacy blocking /prompt
+	//     + message poll, settled by degradeToPoll.
+	//
+	// Each settlement logs exactly once (its Once) and is never
+	// re-probed. pollFallback (pure poll) outranks hybrid: if a
+	// hybrid-settled provider later loses /api/event, degradeToPoll
+	// settles it on the poll for good. Concurrent first turns may
+	// race the first probe before a flag lands; every such turn
+	// settles identically.
 	pollFallback     atomic.Bool
 	pollFallbackOnce sync.Once
+	hybridPrompt     atomic.Bool
+	hybridPromptOnce sync.Once
 }
 
 // pollPath reports whether the provider has settled on the legacy
-// poll turn path (see degradeToPoll).
+// pure-poll turn path (see degradeToPoll). It outranks the hybrid
+// path: once true, no turn subscribes to /api/event again.
 func (p *Provider) pollPath() bool { return p.pollFallback.Load() }
+
+// hybridPath reports whether the provider has settled on the
+// blocking-/prompt + event-assembly path (see settleHybridPrompt):
+// prompt_async proved absent while /api/event streams. Pure poll
+// (pollPath) still outranks it when both flags are set.
+func (p *Provider) hybridPath() bool { return p.hybridPrompt.Load() && !p.pollPath() }
+
+// settleHybridPrompt settles the provider on the hybrid path after
+// prompt_async proved absent (404/405) on a service whose /api/event
+// stream is live (the caller holds a ready subscription). Idempotent
+// and thread-safe: the first caller wins and logs exactly one line.
+// Later turns skip the prompt_async probe entirely and run
+// finishHybridTurn directly.
+func (p *Provider) settleHybridPrompt(missing string) {
+	p.hybridPromptOnce.Do(func() {
+		p.hybridPrompt.Store(true)
+		log.Printf("[opencode-cli] %s unavailable; assembling replies from /api/event alongside the blocking prompt", missing)
+	})
+}
 
 // degradeToPoll settles the provider on the legacy poll path after
 // the named event-path feature proved absent (404/405: route not
@@ -539,17 +569,18 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 		candidate := !sameModel || (prefixOK && delta != "")
 		if candidate {
 			if exists, watermark, count := p.sessionExists(ctx, entry.sessionID); exists {
-				// Reuse size guard (poll path only): once the
-				// provider has settled on the message poll, a
-				// session at reuseSizeThreshold rows is a miss —
-				// evict it below and resend the full history on a
-				// fresh session. The descending poll read keeps
-				// the newest rows visible regardless, so this
-				// bounds the residual risk (e.g. a service that
+				// Reuse size guard (message-read paths only): once
+				// the provider has settled on the pure poll or
+				// the hybrid path, a session at
+				// reuseSizeThreshold rows is a miss — evict it
+				// below and resend the full history on a fresh
+				// session. The descending poll read keeps the
+				// newest rows visible regardless, so this bounds
+				// the residual risk (e.g. a service that
 				// regresses to asc paging) and keeps turns fast;
-				// event-capable providers are not guarded because
-				// the event path has no message-list window.
-				if p.pollPath() && count >= reuseSizeThreshold {
+				// prompt_async event providers are not guarded
+				// because that path has no message-list window.
+				if (p.pollPath() || p.hybridPrompt.Load()) && count >= reuseSizeThreshold {
 					log.Printf("[opencode-cli] session size guard: reused session has %d messages (threshold %d, poll window %d); replacing with fresh session", count, reuseSizeThreshold, messagePollLimit)
 				} else {
 					sessionID = entry.sessionID
@@ -646,68 +677,39 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 		crossModel = false
 	}
 
-	// 4. Preferred path (capability permitting): subscribe to the
-	// shared /api/event stream for this session, wait until it is
-	// live (server.connected or a first heartbeat — the service
+	// 4. Event-assembly paths (capability permitting): subscribe to
+	// the shared /api/event stream for this session, wait until it
+	// is live (server.connected or a first heartbeat — the service
 	// does not replay, so the prompt must not be posted before
-	// this), then POST prompt_async and collect the turn from
-	// pushed events until session.idle/session.error (see
-	// eventturn.go). This has no message-list window at all, so
-	// long-lived reused sessions cannot outgrow it the way the
-	// poll's newest-200 list (plus its reuse size guard) can.
-	//
-	// Capability order, settled once per provider (degradeToPoll):
-	// (a) prompt_async + /api/event when both work; (b) otherwise
-	// the legacy poll below. /prompt is BLOCKING (it returns after
-	// the agent loop finishes), so pairing it with events would
-	// collect frames only after they have all arrived — strictly
-	// worse than the poll; a missing prompt_async therefore routes
-	// to the poll even on services that do serve /api/event. A 404
-	// from /api/event (bus) or from prompt_async (finishEventTurn)
-	// settles (b), logs one line, and this same turn continues into
-	// the poll below unchanged. A ready timeout or budget expiry
-	// before the stream goes live fails the turn (interrupt +
-	// unsubscribe) instead of hanging.
+	// this), then collect the turn from pushed frames with the
+	// turnCollector (see eventturn.go for prompt_async turns and
+	// hybridturn.go for the blocking-/prompt hybrid used when
+	// prompt_async is absent). Capability order, settled once per
+	// provider: (a) prompt_async + /api/event; (b) /api/event with
+	// the blocking prompt run concurrently (hybrid); (c) neither —
+	// the legacy poll below. A 404 from /api/event settles (c) via
+	// the bus; a prompt_async 404 settles (b) and this same turn is
+	// re-run hybrid on a fresh subscription; a settled hybrid whose
+	// stream never readies (timeout) degrades to (c) for this turn;
+	// an unsettled ready timeout or budget expiry before the stream
+	// goes live fails the turn (interrupt + unsubscribe).
 	if !p.pollPath() {
-		bus := p.events()
-		sub, unsubscribe := bus.subscribe(sessionID)
-		switch outcome := bus.waitReady(ctx); outcome {
-		case readyConnected:
-			body, isStream, fallback, status, err := p.finishEventTurn(eventTurnParams{
-				ctx: ctx, parentCtx: parentCtx, budget: budget, deadline: deadline,
-				sessionID: sessionID, promptToSend: promptToSend, fullPrompt: prompt,
-				modelSpec: modelSpec, respModel: respModel, stream: req.Stream,
-				convKey: convKey, sub: sub, unsubscribe: unsubscribe,
-				promptSent:      &promptSent,
-				markTransferred: func() { transferred = true },
-				releaseAll:      releaseAll,
-			})
-			if !fallback {
-				return body, isStream, status, err
-			}
-			// prompt_async absent (404/405): finishEventTurn has
-			// settled the poll capability and released the
-			// subscription without accepting the prompt or
-			// recording session state, so this turn falls
-			// through to the poll below with the same session,
-			// prompt and baselines.
-		case readyUnavailable:
-			unsubscribe()
-			// The bus already settled the poll capability (one
-			// log line) in markUnavailable; fall through.
-		case readyTimeout:
-			unsubscribe()
-			p.abortSession(sessionID)
-			return nil, false, http.StatusGatewayTimeout, fmt.Errorf("opencode: event stream not ready within %s: %w", eventReadyTimeout(), context.DeadlineExceeded)
-		default: // readyCtxDone
-			unsubscribe()
-			if status, exp, ok := generationCtxError(parentCtx, ctx, budget, deadline); ok {
-				p.abortSession(sessionID)
-				return nil, false, status, exp
-			}
-			p.abortSession(sessionID)
-			return nil, false, http.StatusGatewayTimeout, generationTimeoutError(budget)
+		body, isStream, handled, status, err := p.runEventAssemblyTurn(eventTurnParams{
+			ctx: ctx, parentCtx: parentCtx, budget: budget, deadline: deadline,
+			sessionID: sessionID, promptToSend: promptToSend, fullPrompt: prompt,
+			modelSpec: modelSpec, respModel: respModel, stream: req.Stream,
+			convKey: convKey, promptSent: &promptSent,
+			after: after, before: before, fresh: fresh,
+			markTransferred: func() { transferred = true },
+			releaseAll:      releaseAll,
+		})
+		if handled {
+			return body, isStream, status, err
 		}
+		// Event capability absent/settled away: this turn continues
+		// into the pure poll below with the same session, prompt
+		// and baselines (nothing was accepted on the event paths
+		// that fell through).
 	}
 
 	// 4b. Poll path (event capability absent or settled away in

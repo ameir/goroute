@@ -80,6 +80,21 @@ type fakeEventService struct {
 	connectedDelay    time.Duration
 	promptAsyncStatus int // !=0: prompt_async answers this status, no script runs
 
+	// syncPromptStatus, when !=0, makes /prompt answer this status
+	// (after recording the attempt) with no script and no rows.
+	syncPromptStatus int
+	// onSyncPrompt scripts a /prompt turn the way onPrompt scripts
+	// prompt_async; syncPromptBlocking runs it inside the handler
+	// before the response (events precede the prompt return),
+	// otherwise it runs in a goroutine (prompt returns first).
+	onSyncPrompt       func(f *fakeEventService, sessionID, text string)
+	syncPromptBlocking bool
+	// syncAborted counts sync handlers whose request context was
+	// cancelled by the client while a blocking script was parked.
+	syncAborted atomic.Int32
+	// eventHits counts every GET /api/event, including 404s.
+	eventHits atomic.Int32
+
 	onPrompt func(f *fakeEventService, sessionID, text string)
 }
 
@@ -160,8 +175,12 @@ func (f *fakeEventService) handle(w http.ResponseWriter, r *http.Request) {
 }
 
 func (f *fakeEventService) handleEvent(w http.ResponseWriter, r *http.Request) {
-	if f.eventStatus != 0 {
-		w.WriteHeader(f.eventStatus)
+	f.eventHits.Add(1)
+	f.mu.Lock()
+	eventStatus := f.eventStatus
+	f.mu.Unlock()
+	if eventStatus != 0 {
+		w.WriteHeader(eventStatus)
 		return
 	}
 	flusher, ok := w.(http.Flusher)
@@ -382,15 +401,47 @@ func (f *fakeEventService) handleSyncPrompt(w http.ResponseWriter, r *http.Reque
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	s, ok := f.sessions[id]
 	if !ok {
+		f.mu.Unlock()
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 	f.syncPrompts = append(f.syncPrompts, fakePrompt{sessionID: id, text: body.Text})
+	if f.syncPromptStatus != 0 {
+		status := f.syncPromptStatus
+		f.mu.Unlock()
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte("prompt boom"))
+		return
+	}
+	script, blocking := f.onSyncPrompt, f.syncPromptBlocking
 	f.clock += 1000
 	s.messages = append(s.messages, fakeSvcMessage{msgType: "user", created: f.clock, text: body.Text})
+	if script != nil {
+		f.mu.Unlock()
+		if blocking {
+			// Events precede the prompt response; a client
+			// cancellation aborts the handler (syncAborted)
+			// even while the script stays parked.
+			done := make(chan struct{})
+			go func() {
+				script(f, id, body.Text)
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-r.Context().Done():
+				f.syncAborted.Add(1)
+			}
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		go script(f, id, body.Text)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	defer f.mu.Unlock()
 	// One-shot mid-turn growth: tool rows between the user row
 	// and the reply, as an agentic turn would leave behind.
 	pad := f.syncPromptPad
@@ -466,6 +517,13 @@ func (f *fakeEventService) setSyncPromptPad(n int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.syncPromptPad = n
+}
+
+// setEventStatus flips /api/event between turns (race-safe).
+func (f *fakeEventService) setEventStatus(status int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.eventStatus = status
 }
 
 // setPromptAsyncStatus flips the fake's prompt_async behaviour

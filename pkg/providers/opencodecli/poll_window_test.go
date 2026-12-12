@@ -3,6 +3,7 @@ package opencodecli
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 )
@@ -24,9 +25,13 @@ func TestPollDescBeyondLimitReturnsNewReplyNotPrior(t *testing.T) {
 	shrinkEventSeams(t)
 	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "5000")
 	srv, fake := newFakeEventService(t)
-	// Production shape: prompt_async absent, so the poll path
-	// is the one that runs (settled after turn 1's probe).
+	// Both event routes absent: the pure poll is the one that
+	// runs (settled on turn 1), which is the path this desc-window
+	// test pins. (prompt_async absent WITH /api/event present now
+	// runs the hybrid event assembly instead — see
+	// hybridturn_test.go.)
 	fake.setPromptAsyncStatus(404)
+	fake.setEventStatus(http.StatusNotFound)
 	p := New("opencode-cli", srv.URL, "", nil)
 
 	m1 := eventChatBody(t, p, cliReq(userMessages("hello")))
@@ -87,9 +92,11 @@ func TestPollDescSaturatedSessionDegradesSameTurn(t *testing.T) {
 	}
 	fake.padMessages("sess-1", 250)
 
-	// The service "loses" prompt_async: this turn's event probe
-	// degrades it to the poll with the saturated session.
+	// The service "loses" both event routes: this turn's event
+	// probe degrades it to the pure poll with the saturated
+	// session (the bus 404 settles before any prompt_async probe).
 	fake.setPromptAsyncStatus(404)
+	fake.setEventStatus(http.StatusNotFound)
 	m2 := eventChatBody(t, p, cliReq(userMessages("hello", "again")))
 	msg2, _ := choiceOf(t, m2)["message"].(map[string]any)
 	if msg2["content"] != "reply-2" {
@@ -107,8 +114,8 @@ func TestPollDescSaturatedSessionDegradesSameTurn(t *testing.T) {
 	if got := promptTexts(syncPrompts); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("sync prompts = %v, want %v (delta on the degraded poll)", got, want)
 	}
-	if n := fake.promptAsyncAttempts.Load(); n != 2 {
-		t.Errorf("prompt_async attempts = %d, want 2 (event turn + degrading probe)", n)
+	if n := fake.promptAsyncAttempts.Load(); n != 1 {
+		t.Errorf("prompt_async attempts = %d, want 1 (event turn only; the /api/event 404 settles before any probe on turn 2)", n)
 	}
 	assertBusDrained(t, p)
 }
@@ -122,6 +129,7 @@ func TestReuseSizeGuardMissesAtThreshold(t *testing.T) {
 	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "5000")
 	srv, fake := newFakeEventService(t)
 	fake.setPromptAsyncStatus(404)
+	fake.setEventStatus(http.StatusNotFound)
 	p := New("opencode-cli", srv.URL, "", nil)
 	logs := captureDegradeLog(t)
 
