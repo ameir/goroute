@@ -258,7 +258,9 @@ func TestRouterComboGenericProviderTimeoutUnchanged(t *testing.T) {
 // the same global budget as the combo cascade: a hung non-cli provider
 // times out per GOROUTE_SLOW_RESPONSE_MS (300s default, pinned in
 // TestTargetTimeoutMsProviderAware) and fails over to the next candidate.
-// Candidate order is ID order, so a-direct-hung is tried first.
+// Candidate order is ID order, so a-direct-hung is tried first. This test
+// is path coverage for the direct-failover path rather than delta-pinning:
+// the delta itself is pinned by TestTargetTimeoutMsProviderAware.
 func TestRouterDirectGenericProviderTimeout(t *testing.T) {
 	t.Setenv("GOROUTE_SLOW_RESPONSE_MS", "100")
 	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "5000")

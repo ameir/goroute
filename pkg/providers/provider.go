@@ -28,12 +28,26 @@ const MuseMinOutputTokens = 16_384
 // paths) and the opencode-cli generation budget below.
 const DefaultSlowResponseTimeout = 300 * time.Second
 
+// maxPositiveMsEnv caps env-derived millisecond budgets at 1 hour.
+// Values above it are clamped to the cap (chosen over falling back to
+// the default) so an explicitly huge setting becomes a bounded long
+// timeout instead of wrapping: time.Duration(n)*time.Millisecond
+// overflows int64 near max int64 (e.g. 9223372036854775807ms wraps
+// negative), which would diverge the router's Milliseconds() budget
+// from the provider's Duration budget. Integers beyond int64 range
+// fail ParseInt and fall back per the usual precedence.
+const maxPositiveMsEnv = int64(time.Hour / time.Millisecond)
+
 // parsePositiveMsEnv parses a milliseconds env var. Only a non-empty,
 // parseable, strictly positive integer counts as set; unset, empty,
 // whitespace, invalid, zero, negative, or non-integer values fall back.
+// Positive values above maxPositiveMsEnv clamp to 1 hour.
 func parsePositiveMsEnv(name string) (time.Duration, bool) {
 	if v := strings.TrimSpace(os.Getenv(name)); v != "" {
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+			if n > maxPositiveMsEnv {
+				return time.Hour, true
+			}
 			return time.Duration(n) * time.Millisecond, true
 		}
 	}
@@ -62,6 +76,12 @@ func SlowResponseTimeout() time.Duration {
 // cli type inherits the global budget from SlowResponseTimeout
 // (GOROUTE_SLOW_RESPONSE_MS, else the 300s default). Invalid, zero, or
 // negative values in either variable fall back per that precedence.
+//
+// WARNING (footgun): setting a small GOROUTE_SLOW_RESPONSE_MS also
+// shrinks the opencode-cli generation budget when
+// GOROUTE_OPENCODE_CLI_TIMEOUT_MS is unset or invalid. Set the
+// cli-specific variable explicitly to keep the cli budget independent
+// of a small global slow-response budget.
 func OpenCodeCLIGenerationTimeout() time.Duration {
 	if d, ok := parsePositiveMsEnv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS"); ok {
 		return d
