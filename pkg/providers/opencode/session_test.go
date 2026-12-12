@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ziuus/goroute/pkg/providers"
+	"github.com/ziuus/goroute/pkg/sessionstore"
 )
 
 // freeLaneRecorder serves /models + /chat/completions, recording each
@@ -437,61 +438,123 @@ func TestFingerprintToolsAlwaysPresentFreeLane(t *testing.T) {
 	}
 }
 
-// Store TTL/LRU bounds and concurrency safety (exercised under -race).
-func TestSessionStoreTTLAndLRU(t *testing.T) {
-	s := newSessionStore()
-	s.maxEntries = 3
-	s.ttl = time.Hour
-	cur := time.Unix(1_700_000_000, 0)
-	s.now = func() time.Time { return cur }
-
-	a1 := s.getOrCreate("a")
-	cur = cur.Add(30 * time.Minute)
-	if got := s.getOrCreate("a"); got != a1 {
-		t.Error("idle-within-TTL access must reuse the session (and refresh last-used)")
+// Conversation-key scheme (direct side): this provider resolves the
+// shared model-free sessionstore.ConversationKey — the identical
+// formula the cli provider uses (its side is pinned in
+// pkg/providers/opencodecli TestConversationKeyParityCLI), so a model
+// switch in the same project+conversation reuses the same session.
+// The store's own capacity/LRU/concurrency behaviour is tested in
+// pkg/sessionstore.
+func TestConversationKeyParityDirect(t *testing.T) {
+	prov := NewProvider("opencode", "https://opencode.ai/inference/openai/v1", "", nil)
+	cases := []struct {
+		name                 string
+		project, inbound     string
+		firstRole, firstText string
+		wantKey              string
+		wantVerbatim         bool
+	}{
+		{
+			name:      "inbound identity",
+			project:   "proj-x",
+			inbound:   "conv-A",
+			firstRole: "user",
+			firstText: "one",
+			wantKey:   sessionstore.HashKey("inbound", "conv-A"),
+		},
+		{
+			name:      "model-free hash fallback",
+			project:   "proj-x",
+			inbound:   "",
+			firstRole: "user",
+			firstText: "one",
+			wantKey:   sessionstore.HashKey("conv", "proj-x", "user", "one"),
+		},
+		{
+			name:         "native verbatim bypass",
+			project:      "proj-x",
+			inbound:      newSessionID(),
+			firstRole:    "user",
+			firstText:    "one",
+			wantKey:      "",
+			wantVerbatim: true,
+		},
 	}
-	cur = cur.Add(2 * time.Hour)
-	if got := s.getOrCreate("a"); got == a1 {
-		t.Error("session idle past TTL must be re-minted")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			id, key := prov.upstreamSessionID(tc.project, tc.inbound, tc.firstRole, tc.firstText)
+			if key != tc.wantKey {
+				t.Errorf("convKey = %q, want %q", key, tc.wantKey)
+			}
+			if tc.wantVerbatim {
+				if id != tc.inbound {
+					t.Errorf("native id must pass through verbatim, got %q want %q", id, tc.inbound)
+				}
+			} else if !nativeSessionRe.MatchString(id) {
+				t.Errorf("minted id %q must match CLI shape", id)
+			}
+		})
 	}
-
-	// LRU bound: a accessed most-recently survives; b is the LRU victim.
-	s2 := newSessionStore()
-	s2.maxEntries = 3
-	s2.ttl = 0
-	s2.now = func() time.Time { return cur }
-	bOld := s2.getOrCreate("b")
-	s2.getOrCreate("c")
-	aOld := s2.getOrCreate("a")
-	s2.getOrCreate("a") // touch a -> most recent
-	s2.getOrCreate("d") // exceeds bound -> evicts b (LRU)
-	if s2.len() > 3 {
-		t.Errorf("store len = %d, want <= maxEntries 3", s2.len())
+	// Both branches are exactly the shared helper (which takes no
+	// model input at all).
+	if got := sessionstore.ConversationKey("proj-x", "conv-A", "user", "one"); got != sessionstore.HashKey("inbound", "conv-A") {
+		t.Errorf("shared inbound key drifted: %q", got)
 	}
-	if got := s2.getOrCreate("a"); got != aOld {
-		t.Error("recently-used session must survive LRU eviction")
-	}
-	if got := s2.getOrCreate("b"); got == bOld {
-		t.Error("LRU-evicted session must be re-minted on next use")
+	if got := sessionstore.ConversationKey("proj-x", "", "user", "one"); got != sessionstore.HashKey("conv", "proj-x", "user", "one") {
+		t.Errorf("shared fallback key drifted: %q", got)
 	}
 }
 
-func TestSessionStoreConcurrentSameKey(t *testing.T) {
-	s := newSessionStore()
-	var wg sync.WaitGroup
-	results := make([]string, 32)
-	for i := range results {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			results[i] = s.getOrCreate("same-conversation")
-		}(i)
+// A model switch in the same project+conversation reuses the SAME
+// session id (one mint: the second call is a store hit, so the store
+// still holds one entry and no new id is minted), while a different
+// project or a different first message still keys a new session.
+// Inbound-header keying is likewise model-independent.
+func TestSessionReusedAcrossModelSwitchDirect(t *testing.T) {
+	srv, rec := newFreeLaneRecorder(t, "hy4-flash-free", []int{http.StatusOK})
+	t.Setenv("HOME", t.TempDir())
+	prov := fastRetryProvider(srv.URL)
+	prov.SetHarness("SYS", nil)
+	call := func(model, project, session, first string) {
+		callFree(t, prov, &providers.ChatRequest{
+			Model:     model,
+			ProjectID: project,
+			SessionID: session,
+			Messages:  []providers.ChatMessage{{Role: "user", Content: first}},
+		})
 	}
-	wg.Wait()
-	for i, id := range results {
-		if id != results[0] {
-			t.Errorf("goroutine %d got %q, want the one stable %q", i, id, results[0])
-		}
+
+	call("hy4-flash-free", "proj-x", "", "same conversation")
+	call("mimo-v2.6-flash", "proj-x", "", "same conversation") // model switch, same conversation
+	if got := prov.sessions().Len(); got != 1 {
+		t.Fatalf("after model switch store len = %d, want 1 (one mint, reused)", got)
+	}
+	call("mimo-v2.6-flash", "proj-y", "", "same conversation")   // different project
+	call("hy4-flash-free", "proj-x", "", "another conversation") // different first message
+	call("hy4-flash-free", "", "conv-A", "one")                  // inbound identity...
+	call("mimo-v2.6-flash", "", "conv-A", "two")                 // ...across a model switch too
+
+	sessions, _, requests := rec.snapshot()
+	if requests != 6 {
+		t.Fatalf("upstream requests = %d, want 6", requests)
+	}
+	if sessions[1] != sessions[0] {
+		t.Errorf("model switch must reuse the same session id, got %v", sessions)
+	}
+	if sessions[2] == sessions[0] {
+		t.Errorf("different project must mint a different session, got %v", sessions)
+	}
+	if sessions[3] == sessions[0] || sessions[3] == sessions[2] {
+		t.Errorf("different first message must mint a different session, got %v", sessions)
+	}
+	if sessions[5] != sessions[4] {
+		t.Errorf("inbound-keyed conversation must be model-independent, got %v", sessions)
+	}
+	if sessions[4] == sessions[0] {
+		t.Errorf("inbound-keyed session must differ from fallback-keyed, got %v", sessions)
+	}
+	if got := prov.sessions().Len(); got != 4 {
+		t.Errorf("store len = %d, want 4 (fallback x3 + inbound x1; model switches mint nothing)", got)
 	}
 }
 

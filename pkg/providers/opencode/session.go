@@ -1,13 +1,10 @@
 package opencode
 
 import (
-	"container/list"
-	"crypto/sha256"
-	"encoding/hex"
 	"regexp"
 	"strings"
-	"sync"
-	"time"
+
+	"github.com/ziuus/goroute/pkg/sessionstore"
 )
 
 // Per-conversation stable upstream sessions for the OpenCode lane.
@@ -23,132 +20,33 @@ import (
 //     shape (ses_ + 12 hex + 14 base62) is used verbatim — it is the
 //     real CLI's own canonical session. It is not ours to evict.
 //   - Any other inbound session identity (x-opencode-session /
-//     x-session-id / x-conversation-id ...) keys the store directly.
-//   - Otherwise the key is a hash of (project, model, first-message
-//     role+text). Only the first message is turn-invariant: later
-//     turns append after it, so hashing deeper history would mint a
-//     new session per turn.
+//     x-session-id / x-conversation-id ...) keys the shared store
+//     directly via sessionstore.ConversationKey's inbound branch.
+//   - Otherwise the key is a hash of (project, first-message
+//     role+text) — WITHOUT the model (the shared helper takes no
+//     model input): this provider's session id is only a header /
+//     prompt_cache_key, nothing binds it to a model upstream, so
+//     switching models must reuse the same session instead of
+//     minting a new one and burning quota. Only the first message
+//     is turn-invariant: later turns append after it, so hashing
+//     deeper history would mint a new session per turn. The same
+//     model-free formula keys the cli provider's store.
 //
 // Ids are minted by newSessionID (real current time, small counter):
 // upstream decodes the timestamp prefix and rejects future/too-old
 // timestamps and non-small counters (9router live probes: counter
 // 0-16 pass, >=100 fail with 403 FreeTierError).
-const (
-	defaultSessionMaxEntries = 4096
-	defaultSessionIdleTTL    = time.Hour
-)
+//
+// The store itself (bounded LRU capacity, no time expiry, eviction)
+// lives in pkg/sessionstore, shared with the opencode-cli provider;
+// this file keeps only the native-id check and minting.
 
 // nativeSessionRe matches the CLI's session id shape exactly.
 var nativeSessionRe = regexp.MustCompile(`^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$`)
 
-type sessionEntry struct {
-	key      string
-	id       string
-	lastUsed time.Time
-}
-
-// sessionStore is a bounded LRU of conversation key -> upstream session
-// id with an idle TTL. Safe for concurrent use.
-type sessionStore struct {
-	mu         sync.Mutex
-	maxEntries int
-	ttl        time.Duration
-	now        func() time.Time
-	ll         *list.List // front = most recently used
-	items      map[string]*list.Element
-}
-
-func newSessionStore() *sessionStore {
-	return &sessionStore{
-		maxEntries: defaultSessionMaxEntries,
-		ttl:        defaultSessionIdleTTL,
-		now:        time.Now,
-		ll:         list.New(),
-		items:      make(map[string]*list.Element),
-	}
-}
-
-func (s *sessionStore) getOrCreate(key string) string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := s.now()
-	if el, ok := s.items[key]; ok {
-		e := el.Value.(*sessionEntry)
-		if s.ttl <= 0 || now.Sub(e.lastUsed) < s.ttl {
-			e.lastUsed = now
-			s.ll.MoveToFront(el)
-			return e.id
-		}
-		s.removeElementLocked(el)
-	}
-	id := newSessionID()
-	el := s.ll.PushFront(&sessionEntry{key: key, id: id, lastUsed: now})
-	s.items[key] = el
-	s.pruneLocked(now)
-	return id
-}
-
-// evict drops the session cached under key (a spent/flagged id after an
-// upstream 429/403), so the next request for the conversation mints a
-// fresh one.
-func (s *sessionStore) evict(key string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if el, ok := s.items[key]; ok {
-		s.removeElementLocked(el)
-	}
-}
-
-func (s *sessionStore) len() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.items)
-}
-
-func (s *sessionStore) removeElementLocked(el *list.Element) {
-	e := el.Value.(*sessionEntry)
-	delete(s.items, e.key)
-	s.ll.Remove(el)
-}
-
-// pruneLocked drops idle-expired entries (from the LRU tail, where the
-// stalest entries live) and enforces the max-entries bound the same way.
-func (s *sessionStore) pruneLocked(now time.Time) {
-	for el := s.ll.Back(); el != nil; {
-		e := el.Value.(*sessionEntry)
-		if s.ttl > 0 && now.Sub(e.lastUsed) >= s.ttl {
-			prev := el.Prev()
-			s.removeElementLocked(el)
-			el = prev
-			continue
-		}
-		break
-	}
-	max := s.maxEntries
-	if max <= 0 {
-		max = defaultSessionMaxEntries
-	}
-	for len(s.items) > max {
-		back := s.ll.Back()
-		if back == nil {
-			break
-		}
-		s.removeElementLocked(back)
-	}
-}
-
-func hashSessionKey(parts ...string) string {
-	h := sha256.New()
-	for _, part := range parts {
-		h.Write([]byte(part))
-		h.Write([]byte{0})
-	}
-	return hex.EncodeToString(h.Sum(nil))
-}
-
 // sessions returns the provider's session store, lazily creating it for
 // providers not built through the constructor.
-func (p *Provider) sessions() *sessionStore {
+func (p *Provider) sessions() *sessionstore.Store[string] {
 	p.mu.RLock()
 	s := p.sess
 	p.mu.RUnlock()
@@ -158,7 +56,7 @@ func (p *Provider) sessions() *sessionStore {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.sess == nil {
-		p.sess = newSessionStore()
+		p.sess = sessionstore.New[string]()
 	}
 	return p.sess
 }
@@ -166,18 +64,19 @@ func (p *Provider) sessions() *sessionStore {
 // upstreamSessionID resolves the stable upstream session for one
 // conversation. It returns the session id to stamp and the store key
 // it was resolved under ("" for a verbatim native downstream id, which
-// is never evicted).
-func (p *Provider) upstreamSessionID(model, project, inboundSession, firstRole, firstText string) (sessionID, convKey string) {
+// is never evicted). The key is sessionstore.ConversationKey — a pure,
+// model-free, timeless hash of the conversation identity (inbound id,
+// else project+first-role+first-text) — shared verbatim with the cli
+// provider, so both providers agree on what "same conversation"
+// means and a model switch never re-keys. The store applies no TTL:
+// the mapping is replaced only by capacity eviction or forgetSession.
+func (p *Provider) upstreamSessionID(project, inboundSession, firstRole, firstText string) (sessionID, convKey string) {
 	inboundSession = strings.TrimSpace(inboundSession)
 	if inboundSession != "" && nativeSessionRe.MatchString(inboundSession) {
 		return inboundSession, ""
 	}
-	if inboundSession != "" {
-		convKey = hashSessionKey("inbound", inboundSession)
-	} else {
-		convKey = hashSessionKey("conv", project, model, firstRole, firstText)
-	}
-	return p.sessions().getOrCreate(convKey), convKey
+	convKey = sessionstore.ConversationKey(project, inboundSession, firstRole, firstText)
+	return p.sessions().GetOrCreate(convKey, newSessionID), convKey
 }
 
 // forgetSession drops the cached session under convKey after an
@@ -187,7 +86,7 @@ func (p *Provider) forgetSession(convKey string) {
 	if convKey == "" {
 		return
 	}
-	p.sessions().evict(convKey)
+	p.sessions().Evict(convKey)
 }
 
 // resolveProject picks the x-opencode-project value for one request:

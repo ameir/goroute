@@ -26,6 +26,7 @@ import (
 	"github.com/ziuus/goroute/pkg/netx"
 	"github.com/ziuus/goroute/pkg/pool"
 	"github.com/ziuus/goroute/pkg/providers"
+	"github.com/ziuus/goroute/pkg/sessionstore"
 	_ "modernc.org/sqlite"
 )
 
@@ -297,7 +298,7 @@ type Provider struct {
 	freeClient *http.Client
 	// sess holds the stable per-conversation upstream session ids (see
 	// session.go); lazily created for zero-value providers.
-	sess *sessionStore
+	sess *sessionstore.Store[string]
 	// retry* bound the free-lane transient-overload retry (see
 	// retry.go). Zero means the defaults; set at construction.
 	retryMaxAttempts int
@@ -374,7 +375,7 @@ func NewProviderWithKeys(id, baseURL string, apiKeys []string, headers map[strin
 		accountKeys:  make(map[string]string),
 		headers:      h,
 		uaOverridden: uaOverridden,
-		sess:         newSessionStore(),
+		sess:         sessionstore.New[string](),
 		client: &http.Client{
 			// netx applies the configured proxy (global or per-provider) so a
 			// SOCKS5 egress hop needs no per-provider plumbing.
@@ -1067,7 +1068,7 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 			firstRole = req.Messages[0].Role
 			firstText = contentText(req.Messages[0].Content)
 		}
-		sessionID, convKey := p.upstreamSessionID(req.Model, project, req.SessionID, firstRole, firstText)
+		sessionID, convKey := p.upstreamSessionID(project, req.SessionID, firstRole, firstText)
 		// The free lane always streams upstream (the gate rejects
 		// non-streaming free-model requests); other lanes mirror the
 		// caller's stream flag. Anonymous Accept follows the upstream
@@ -1155,12 +1156,10 @@ func (p *Provider) AnthropicMessages(ctx context.Context, body []byte, incomingH
 	// lane only changes the base URL and the auth (Bearer public).
 	freeLane := false
 	upstreamStream := false
-	model := ""
 	firstRole, firstText := "", ""
 	var probe map[string]interface{}
 	if json.Unmarshal(body, &probe) == nil {
 		if m, _ := probe["model"].(string); m != "" {
-			model = m
 			freeLane = isFreeLaneModel(m)
 		}
 		if s, _ := probe["stream"].(bool); s {
@@ -1169,7 +1168,7 @@ func (p *Provider) AnthropicMessages(ctx context.Context, body []byte, incomingH
 		firstRole, firstText = firstAnthropicMessageIdentity(probe)
 	}
 	project := p.resolveProject(providers.InboundProjectID(incomingHeaders))
-	sessionID, convKey := p.upstreamSessionID(model, project, providers.InboundSessionID(incomingHeaders), firstRole, firstText)
+	sessionID, convKey := p.upstreamSessionID(project, providers.InboundSessionID(incomingHeaders), firstRole, firstText)
 	reqBody := body
 	gzipped := false
 	if anonymous {

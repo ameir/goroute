@@ -125,7 +125,7 @@ func (p *Provider) doResponses(ctx context.Context, req *providers.ChatRequest) 
 		firstRole = req.Messages[0].Role
 		firstText = contentText(req.Messages[0].Content)
 	}
-	sessionID, convKey := p.upstreamSessionID(req.Model, project, req.SessionID, firstRole, firstText)
+	sessionID, convKey := p.upstreamSessionID(project, req.SessionID, firstRole, firstText)
 	// Always request an upstream stream: the Responses surface streams, and we
 	// can still collapse to a single JSON completion for non-streaming callers.
 	payload, err := buildResponsesRequest(req, sessionID, true, harness, freeLane)

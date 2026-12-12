@@ -18,6 +18,7 @@ import (
 // of 0 means the DELETE handler answers 200.
 type sessionDeleteOpts struct {
 	createFail     bool
+	promptFail     bool
 	assistantError bool
 	reply          bool
 	deleteStatus   int
@@ -44,6 +45,11 @@ func newSessionDeleteTestServer(opts sessionDeleteOpts) (*httptest.Server, *atom
 		w.WriteHeader(http.StatusOK)
 	})
 	mux.HandleFunc("/api/session/sess-1/prompt", func(w http.ResponseWriter, r *http.Request) {
+		if opts.promptFail {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("prompt boom"))
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 	})
 	mux.HandleFunc("/api/session/sess-1/interrupt", func(w http.ResponseWriter, r *http.Request) {
@@ -81,9 +87,10 @@ func sessionDeleteChatRequest() *providers.ChatRequest {
 	}
 }
 
-// Success must delete the service session exactly once and never
-// interrupt it, leaving the returned body/status unchanged.
-func TestSessionDeletedExactlyOnceOnSuccess(t *testing.T) {
+// Success keeps the service session for reuse by the next turn of the
+// conversation: it must NOT be deleted (and never interrupted),
+// leaving the returned body/status unchanged.
+func TestSessionRetainedOnSuccess(t *testing.T) {
 	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "5000")
 
 	srv, deletes, interrupts := newSessionDeleteTestServer(sessionDeleteOpts{reply: true})
@@ -99,17 +106,19 @@ func TestSessionDeletedExactlyOnceOnSuccess(t *testing.T) {
 	if status != http.StatusOK || !strings.Contains(string(data), "late reply") {
 		t.Fatalf("status = %d, body = %s, want 200 with the reply", status, data)
 	}
-	if n := deletes.Load(); n != 1 {
-		t.Errorf("success must delete the session exactly once, got %d deletes", n)
+	if n := deletes.Load(); n != 0 {
+		t.Errorf("success must retain the session for reuse, got %d deletes", n)
 	}
 	if n := interrupts.Load(); n != 0 {
 		t.Errorf("successful request must not interrupt the session, got %d interrupts", n)
 	}
 }
 
-// An assistant error must still delete the session exactly once (after
-// the existing interrupt), with the extracted status/error unchanged.
-func TestSessionDeletedExactlyOnceOnAssistantError(t *testing.T) {
+// An assistant error after the prompt was accepted still interrupts
+// the session exactly once, but the session (whose service-side
+// history now holds this turn's prompt) is retained for reuse rather
+// than deleted. The extracted status/error is unchanged.
+func TestSessionRetainedOnAssistantError(t *testing.T) {
 	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "60000")
 
 	srv, deletes, interrupts := newSessionDeleteTestServer(sessionDeleteOpts{assistantError: true})
@@ -123,17 +132,17 @@ func TestSessionDeletedExactlyOnceOnAssistantError(t *testing.T) {
 	if status != http.StatusBadGateway {
 		t.Errorf("status = %d, want %d (assistant-error status unchanged)", status, http.StatusBadGateway)
 	}
-	if n := deletes.Load(); n != 1 {
-		t.Errorf("assistant error must delete the session exactly once, got %d deletes", n)
+	if n := deletes.Load(); n != 0 {
+		t.Errorf("assistant error must retain the session for reuse, got %d deletes", n)
 	}
 	if n := interrupts.Load(); n != 1 {
 		t.Errorf("assistant error must interrupt the session exactly once, got %d interrupts", n)
 	}
 }
 
-// Budget expiry while polling must delete the session exactly once
-// (after the interrupt), with the 504 generation-timeout unchanged.
-func TestSessionDeletedExactlyOnceOnExpiry(t *testing.T) {
+// Budget expiry while polling interrupts the session exactly once but
+// retains it for reuse, with the 504 generation-timeout unchanged.
+func TestSessionRetainedOnExpiry(t *testing.T) {
 	shrinkPollInterval(t)
 	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "250")
 
@@ -145,8 +154,8 @@ func TestSessionDeletedExactlyOnceOnExpiry(t *testing.T) {
 	if err == nil || status != http.StatusGatewayTimeout {
 		t.Fatalf("err = %v status = %d, want 504 generation timeout", err, status)
 	}
-	if n := deletes.Load(); n != 1 {
-		t.Errorf("expiry must delete the session exactly once, got %d deletes", n)
+	if n := deletes.Load(); n != 0 {
+		t.Errorf("expiry must retain the session for reuse, got %d deletes", n)
 	}
 	if n := interrupts.Load(); n != 1 {
 		t.Errorf("expiry must interrupt the session exactly once, got %d interrupts", n)
@@ -174,87 +183,79 @@ func TestSessionNotDeletedWhenCreationFails(t *testing.T) {
 	}
 }
 
-// A 404 from DELETE (session already gone) is treated as success: the
-// caller's status/body are exactly what a successful delete yields.
-func TestSessionDelete404TreatedAsSuccess(t *testing.T) {
-	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "5000")
+// A MISS-created session whose prompt was never accepted (prompt POST
+// fails) is abandoned: it is deleted exactly once, and the
+// prompt-failure status/error is unchanged. No interrupt fires on
+// this path (none did before reuse either).
+func TestAbandonedMissSessionDeletedExactlyOnce(t *testing.T) {
+	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "60000")
 
-	srv, deletes, _ := newSessionDeleteTestServer(sessionDeleteOpts{reply: true, deleteStatus: http.StatusNotFound})
+	srv, deletes, interrupts := newSessionDeleteTestServer(sessionDeleteOpts{promptFail: true})
 	defer srv.Close()
 
 	p := New("opencode-cli", srv.URL, "", nil)
-	body, _, status, err := p.ChatCompletion(context.Background(), sessionDeleteChatRequest())
-	if err != nil {
-		t.Fatalf("ChatCompletion: %v (status %d)", err, status)
+	_, _, status, err := p.ChatCompletion(context.Background(), sessionDeleteChatRequest())
+	if err == nil || !strings.Contains(err.Error(), "prompt failed") {
+		t.Fatalf("err = %v, want the prompt-failure error", err)
 	}
-	defer body.Close()
-	data, _ := io.ReadAll(body)
-	if status != http.StatusOK || !strings.Contains(string(data), "late reply") {
-		t.Fatalf("status = %d, body = %s, want 200 with the reply despite delete 404", status, data)
+	if status != http.StatusInternalServerError {
+		t.Errorf("status = %d, want %d (prompt status unchanged)", status, http.StatusInternalServerError)
 	}
 	if n := deletes.Load(); n != 1 {
-		t.Errorf("want exactly one delete attempt, got %d", n)
+		t.Errorf("abandoned miss-created session must be deleted exactly once, got %d deletes", n)
+	}
+	if n := interrupts.Load(); n != 0 {
+		t.Errorf("prompt failure must not interrupt, got %d interrupts", n)
 	}
 }
 
-// A failing DELETE must never mask the real result: success still
-// returns 200 with the reply body, and an assistant error still
-// returns its extracted status/error.
-func TestSessionDeleteFailureDoesNotChangeResult(t *testing.T) {
+// A failing DELETE of an abandoned session must never mask the real
+// result: a 404 (already gone) and a 500 both leave the
+// prompt-failure status/error exactly as-is.
+func TestAbandonedDeleteFailureDoesNotChangeResult(t *testing.T) {
 	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "60000")
 
-	t.Run("success", func(t *testing.T) {
-		srv, deletes, _ := newSessionDeleteTestServer(sessionDeleteOpts{reply: true, deleteStatus: http.StatusInternalServerError})
-		defer srv.Close()
+	for name, deleteStatus := range map[string]int{
+		"delete 404":              http.StatusNotFound,
+		"delete 500":              http.StatusInternalServerError,
+		"delete hangs then fails": http.StatusOK,
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv, deletes, _ := newSessionDeleteTestServer(sessionDeleteOpts{promptFail: true, deleteStatus: deleteStatus})
+			defer srv.Close()
 
-		p := New("opencode-cli", srv.URL, "", nil)
-		body, _, status, err := p.ChatCompletion(context.Background(), sessionDeleteChatRequest())
-		if err != nil {
-			t.Fatalf("ChatCompletion: %v (status %d)", err, status)
-		}
-		defer body.Close()
-		data, _ := io.ReadAll(body)
-		if status != http.StatusOK || !strings.Contains(string(data), "late reply") {
-			t.Fatalf("status = %d, body = %s, want 200 with the reply despite delete 500", status, data)
-		}
-		if n := deletes.Load(); n != 1 {
-			t.Errorf("want exactly one delete attempt, got %d", n)
-		}
-	})
-
-	t.Run("assistant error", func(t *testing.T) {
-		srv, deletes, _ := newSessionDeleteTestServer(sessionDeleteOpts{assistantError: true, deleteStatus: http.StatusInternalServerError})
-		defer srv.Close()
-
-		p := New("opencode-cli", srv.URL, "", nil)
-		_, _, status, err := p.ChatCompletion(context.Background(), sessionDeleteChatRequest())
-		if err == nil || !strings.Contains(err.Error(), "assistant exploded") {
-			t.Fatalf("err = %v, want the extracted assistant error despite delete 500", err)
-		}
-		if status != http.StatusBadGateway {
-			t.Errorf("status = %d, want %d despite delete 500", status, http.StatusBadGateway)
-		}
-		if n := deletes.Load(); n != 1 {
-			t.Errorf("want exactly one delete attempt, got %d", n)
-		}
-	})
+			p := New("opencode-cli", srv.URL, "", nil)
+			_, _, status, err := p.ChatCompletion(context.Background(), sessionDeleteChatRequest())
+			if err == nil || !strings.Contains(err.Error(), "prompt failed") {
+				t.Fatalf("err = %v, want the prompt-failure error despite delete %d", err, deleteStatus)
+			}
+			if status != http.StatusInternalServerError {
+				t.Errorf("status = %d, want %d despite delete %d", status, http.StatusInternalServerError, deleteStatus)
+			}
+			if n := deletes.Load(); n != 1 {
+				t.Errorf("want exactly one delete attempt, got %d", n)
+			}
+		})
+	}
 }
 
-// On the success path the delete happens before ChatCompletion
+// Deleting an abandoned session happens before ChatCompletion
 // returns, so it must stay cheap: a DELETE that hangs is cut off by
 // the ~3s cap instead of stalling the response indefinitely. (Kept
 // loose: just proves the call returns promptly after one attempt.)
-func TestSessionDeleteIsCapped(t *testing.T) {
+func TestAbandonedDeleteIsCapped(t *testing.T) {
 	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "5000")
 
 	var deletes atomic.Int32
-	reply := []byte(`{"data":[{"type":"assistant","time":{"created":1.0},"content":[{"type":"text","text":"late reply"}]}]}`)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/session", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"id": "sess-1"})
 	})
 	mux.HandleFunc("/api/session/sess-1/model", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
-	mux.HandleFunc("/api/session/sess-1/prompt", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	mux.HandleFunc("/api/session/sess-1/prompt", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte("prompt boom"))
+	})
 	mux.HandleFunc("/api/session/sess-1", func(w http.ResponseWriter, r *http.Request) {
 		deletes.Add(1)
 		select {
@@ -265,7 +266,9 @@ func TestSessionDeleteIsCapped(t *testing.T) {
 	mux.HandleFunc("/api/experimental/session/sess-1/wait", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{})
 	})
-	mux.HandleFunc("/api/session/sess-1/message", func(w http.ResponseWriter, r *http.Request) { w.Write(reply) })
+	mux.HandleFunc("/api/session/sess-1/message", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"data":[]}`))
+	})
 	srv := httptest.NewServer(mux)
 	defer func() {
 		srv.CloseClientConnections()
@@ -274,12 +277,11 @@ func TestSessionDeleteIsCapped(t *testing.T) {
 
 	p := New("opencode-cli", srv.URL, "", nil)
 	start := time.Now()
-	body, _, status, err := p.ChatCompletion(context.Background(), sessionDeleteChatRequest())
+	_, _, status, err := p.ChatCompletion(context.Background(), sessionDeleteChatRequest())
 	elapsed := time.Since(start)
-	if err != nil || status != http.StatusOK {
-		t.Fatalf("err = %v status = %d, want success despite hanging delete", err, status)
+	if err == nil || !strings.Contains(err.Error(), "prompt failed") || status != http.StatusInternalServerError {
+		t.Fatalf("err = %v status = %d, want the prompt failure despite hanging delete", err, status)
 	}
-	defer body.Close()
 	if elapsed > 5*time.Second {
 		t.Errorf("hanging delete took %s, want the ~3s cap to bound it", elapsed)
 	}

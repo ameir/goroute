@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/ziuus/goroute/pkg/providers"
+	"github.com/ziuus/goroute/pkg/sessionstore"
 )
 
 // Provider talks to a local OpenCode (v2) background service's session API and
@@ -40,6 +41,13 @@ type Provider struct {
 	disabled bool
 	regSeen  bool
 	healthy  bool
+
+	// sess holds one service session per conversation (see session.go);
+	// lazily created for zero-value providers.
+	sess *sessionstore.Store[cliSessionEntry]
+	// locksMu guards convLocks (per-conversation turn serialization).
+	locksMu   sync.Mutex
+	convLocks map[string]*convLock
 }
 
 // New creates the provider. baseURL/key may be blank (auto mode) or the
@@ -61,6 +69,7 @@ func New(id, baseURL, apiKey string, headers map[string]string) *Provider {
 		p.explicitURL = baseURL
 		p.explicitKey = apiKey
 	}
+	p.sess = p.sessions()
 	p.refreshAvailability()
 	return p
 }
@@ -274,11 +283,14 @@ func (p *Provider) abortSession(sessionID string) {
 
 // deleteSession best-effort deletes a session from the local service
 // (DELETE /api/session/{id}) so finished sessions do not accumulate in
-// its DB forever. It is the final cleanup in ChatCompletion (deferred
-// once a session id exists, so it runs exactly once on success,
-// assistant-error, and expiry/cancel paths, after any interrupt). It
-// runs on a fresh context.WithoutCancel context capped at 3s because
-// the caller's context may already be expired, and it never returns an
+// its DB forever. It is NOT called when a request finishes normally:
+// reused service sessions survive between turns (see session.go). It
+// runs only for a MISS-created session abandoned before any prompt was
+// accepted (deferred cleanup in ChatCompletion, after any interrupt)
+// and when the session store drops an entry (TTL/LRU eviction or an
+// explicit miss eviction, via the store's onEvict callback). It runs
+// on a fresh context.WithoutCancel context capped at 3s because the
+// caller's context may already be expired, and it never returns an
 // error, so it cannot mask the real status/error returned to the
 // caller. A 404 (already-gone session) is success. On other failures
 // it logs at most one line, without the session id or the request path
@@ -348,29 +360,14 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 	defer cancel()
 	deadline := time.Now().Add(budget)
 
-	// 1. Create a session.
-	var sessRaw json.RawMessage
-	if code, err := p.do(ctx, http.MethodPost, "/api/session", map[string]interface{}{}, &sessRaw); err != nil || code >= 300 {
-		if status, exp, ok := generationCtxError(parentCtx, ctx, budget, deadline); ok {
-			// No session id yet, so there is nothing to interrupt.
-			return nil, false, status, exp
-		}
-		return nil, false, codeOr(code, http.StatusBadGateway), fmt.Errorf("opencode: create session failed: %v", err)
-	}
-	sessionID := jsonField(sessRaw, "id")
-	if sessionID == "" {
-		return nil, false, http.StatusBadGateway, fmt.Errorf("opencode: session id missing")
-	}
-	// Final cleanup: delete the service session exactly once when the
-	// request finishes (success, assistant error, or expiry/cancel —
-	// after any abortSession interrupt above). On success this runs
-	// after the reply body below is assembled in memory, and the 3s
-	// cap in deleteSession bounds any added latency before returning.
-	defer p.deleteSession(sessionID)
-
-	// 2. Select the model (providerID/id split on first slash). The router
-	// passes the full client model spec through for this provider type, so
-	// strip our own routing prefix first: "opencode-cli/opencode/<id>"
+	// 1. Derive the model identity and the full flattened prompt. Both
+	// are pure functions of the request, so they are computed before
+	// any session work: the conversation key, the hit/miss prefix
+	// verification and the delta all need the full prompt up front.
+	//
+	// Model selection (providerID/id split on first slash). The router
+	// passes the full client model spec through for this provider type,
+	// so strip our own routing prefix first: "opencode-cli/opencode/<id>"
 	// must select provider "opencode" with id "<id>", not provider
 	// "opencode-cli" with id "opencode/<id>" (which the service accepts
 	// with 204 but then fails every prompt with provider.no-route).
@@ -391,16 +388,8 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 	if respModel == "" {
 		respModel = req.Model
 	}
-	if providerID != "" && modelID != "" {
-		_, _ = p.do(ctx, http.MethodPost, "/api/session/"+sessionID+"/model",
-			map[string]interface{}{"model": map[string]interface{}{"providerID": providerID, "id": modelID}}, nil)
-		if status, exp, ok := generationCtxError(parentCtx, ctx, budget, deadline); ok {
-			p.abortSession(sessionID)
-			return nil, false, status, exp
-		}
-	}
 
-	// 3. Build prompt text (system prepended).
+	// Build the full flattened prompt text (system prepended).
 	var system string
 	var b strings.Builder
 	for _, m := range req.Messages {
@@ -427,17 +416,184 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 		}
 	}
 
-	// 4. Send prompt and wait for the agent loop to finish. The prompt
-	// response may be empty/streamed, so don't JSON-decode it; a fresh session
-	// means we can read the assistant reply from the message list afterward.
-	if code, err := p.do(ctx, http.MethodPost, "/api/session/"+sessionID+"/prompt", map[string]interface{}{"text": prompt}, nil); err != nil || code >= 300 {
+	// 2. Resolve the service session for this conversation (see
+	// session.go for the full hit/miss contract). Turns of one
+	// conversation are serialized: a concurrent turn waits (bounded by
+	// this request's generation budget) instead of interleaving a
+	// second prompt into the same service session.
+	convKey := p.conversationKey(req)
+	releaseConv, acquired := p.acquireConversation(ctx, convKey)
+	if !acquired {
+		if status, exp, ok := generationCtxError(parentCtx, ctx, budget, deadline); ok {
+			return nil, false, status, exp
+		}
+		return nil, false, http.StatusGatewayTimeout, generationTimeoutError(budget)
+	}
+	defer releaseConv()
+
+	sessionID := ""
+	fresh := false
+	promptSent := false
+	// after/before are this turn's poll baselines into the session
+	// history: 0 on a fresh session, or (newest pre-existing created
+	// time + 1, pre-existing message count) on a verified hit, so
+	// earlier turns' replies/errors are ignored by the poll.
+	after := int64(0)
+	before := 0
+	promptToSend := prompt
+	// Abandoned-miss cleanup (registered after the lock release so it
+	// runs first, LIFO, while the conversation is still serialized):
+	// a session created for a MISS whose prompt was never accepted is
+	// deleted exactly once, after any abortSession interrupt on the
+	// way out. Reused sessions and sessions whose prompt was accepted
+	// (and recorded in the store below) are kept for the next turn.
+	defer func() {
+		if fresh && !promptSent && sessionID != "" {
+			p.deleteSession(sessionID)
+		}
+	}()
+
+	reused := false
+	crossModel := false
+	var storedEntry cliSessionEntry
+	if entry, hit := p.sessions().Get(convKey); hit {
+		storedEntry = entry
+		prefixOK := len(prompt) >= entry.sentLen &&
+			promptHash(prompt[:entry.sentLen]) == entry.sentHash
+		delta := ""
+		if prefixOK {
+			delta = strings.TrimPrefix(prompt[entry.sentLen:], "\n\n")
+		}
+		sameModel := entry.modelSpec == modelSpec
+		// Same-model turns keep the exact prefix/delta rule (an
+		// unchanged prompt extends nothing: resending it full or
+		// empty would duplicate the service-side history, so a
+		// replay is a miss like a diverged one). A model switch is
+		// NOT a miss: the session is kept, the new model is
+		// re-issued in step 3, and the full history is sent (delta
+		// continuity is not assumed across models).
+		candidate := !sameModel || (prefixOK && delta != "")
+		if candidate {
+			if exists, watermark, count := p.sessionExists(ctx, entry.sessionID); exists {
+				sessionID = entry.sessionID
+				after = watermark + 1
+				before = count
+				reused = true
+				crossModel = !sameModel
+				if !crossModel {
+					promptToSend = delta
+				}
+			} else if status, exp, ok := generationCtxError(parentCtx, ctx, budget, deadline); ok {
+				p.abortSession(entry.sessionID)
+				return nil, false, status, exp
+			}
+			// Non-context verification failure (incl. 404): fall
+			// through to the miss path with a fresh session rather
+			// than trusting a possibly-dead one.
+		}
+		if !reused {
+			// Diverged/identical same-model history, or a
+			// dead/unverifiable session: drop the entry. Eviction
+			// deletes the old service session best-effort in the
+			// background (~3s cap per delete).
+			p.sessions().Evict(convKey)
+		}
+	}
+	if !reused {
+		fresh = true
+		id, status, err := p.createServiceSession(ctx, parentCtx, budget, deadline)
+		if err != nil {
+			return nil, false, status, err
+		}
+		sessionID = id
+	}
+
+	// 3. Select the model on the resolved session (providerID/id split
+	// on first slash; see step 1 for the prefix stripping). This runs
+	// on hits too: it is idempotent for same-model hits, and for a
+	// cross-model reuse it is the re-issue that switches the reused
+	// session to the new model. A failed re-issue (non-context error)
+	// falls back to the old behaviour — log once, evict, fresh
+	// session, full history — while same-model/fresh calls keep the
+	// historical ignore-the-error behaviour.
+	if providerID != "" && modelID != "" {
+		code, mErr := p.do(ctx, http.MethodPost, "/api/session/"+sessionID+"/model",
+			map[string]interface{}{"model": map[string]interface{}{"providerID": providerID, "id": modelID}}, nil)
+		if status, exp, ok := generationCtxError(parentCtx, ctx, budget, deadline); ok {
+			p.abortSession(sessionID)
+			return nil, false, status, exp
+		}
+		if mErr != nil && crossModel {
+			log.Printf("[opencode-cli] model re-issue on reused session failed (status=%d); replacing session", code)
+			p.sessions().Evict(convKey)
+			fresh = true
+			crossModel = false
+			after, before = 0, 0
+			id, status, err := p.createServiceSession(ctx, parentCtx, budget, deadline)
+			if err != nil {
+				return nil, false, status, err
+			}
+			sessionID = id
+			// Select the model on the fresh session with the usual
+			// ignore-the-error semantics; promptToSend is already
+			// the full history on this path.
+			_, _ = p.do(ctx, http.MethodPost, "/api/session/"+sessionID+"/model",
+				map[string]interface{}{"model": map[string]interface{}{"providerID": providerID, "id": modelID}}, nil)
+			if status, exp, ok := generationCtxError(parentCtx, ctx, budget, deadline); ok {
+				p.abortSession(sessionID)
+				return nil, false, status, exp
+			}
+		} else if mErr == nil && crossModel {
+			// Successful switch: record the new model now, preserving
+			// the sent-prefix state (the post-prompt record below
+			// advances it only if the prompt is accepted).
+			p.sessions().Set(convKey, cliSessionEntry{
+				sessionID: sessionID,
+				modelSpec: modelSpec,
+				sentHash:  storedEntry.sentHash,
+				sentLen:   storedEntry.sentLen,
+			})
+			crossModel = false
+		}
+	} else if crossModel {
+		// Bare model spec: no selection call is issued for it (as
+		// before), so the reused session simply continues under the
+		// new label.
+		p.sessions().Set(convKey, cliSessionEntry{
+			sessionID: sessionID,
+			modelSpec: modelSpec,
+			sentHash:  storedEntry.sentHash,
+			sentLen:   storedEntry.sentLen,
+		})
+		crossModel = false
+	}
+
+	// 4. Send the prompt (full history on a miss or a cross-model
+	// reuse, only the appended delta on a verified same-model hit)
+	// and wait for the agent loop to finish.
+	// The prompt response may be empty/streamed, so don't JSON-decode
+	// it; the assistant reply is read from the message list afterward
+	// using the `after` watermark from step 2.
+	if code, err := p.do(ctx, http.MethodPost, "/api/session/"+sessionID+"/prompt", map[string]interface{}{"text": promptToSend}, nil); err != nil || code >= 300 {
 		if status, exp, ok := generationCtxError(parentCtx, ctx, budget, deadline); ok {
 			p.abortSession(sessionID)
 			return nil, false, status, exp
 		}
 		return nil, false, codeOr(code, http.StatusBadGateway), fmt.Errorf("opencode: prompt failed: %v", err)
 	}
-	after := int64(0)
+	promptSent = true
+	// The service has accepted this prompt: record the full flattened
+	// prompt (hash + length) and model alongside the session id so the
+	// next turn of this conversation can verify its prefix and send
+	// only its delta. From here on the session is retained for reuse
+	// even if /wait or the poll below fails (the interrupt stops the
+	// generation; the service-side history is the conversation).
+	p.sessions().Set(convKey, cliSessionEntry{
+		sessionID: sessionID,
+		modelSpec: modelSpec,
+		sentHash:  promptHash(prompt),
+		sentLen:   len(prompt),
+	})
 	var waitRaw json.RawMessage
 	waitCode, _ := p.do(ctx, http.MethodPost, "/api/experimental/session/"+sessionID+"/wait", map[string]interface{}{}, &waitRaw)
 	if waitCode >= 400 {
@@ -473,11 +629,11 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 		if pollCount == 1 || pollCount%10 == 0 {
 			log.Printf("[opencode-cli] poll %d for %s: status=%d", pollCount, req.Model, msgCode)
 		}
-		if st, emsg := extractError(msgRaw); st != 0 {
+		if st, emsg := extractErrorAfter(msgRaw, after, before); st != 0 {
 			p.abortSession(sessionID)
 			return nil, false, st, fmt.Errorf("opencode: %s", emsg)
 		}
-		text = extractReply(msgRaw, after)
+		text = extractReplyFrom(msgRaw, after, before)
 		if text != "" {
 			break
 		}
@@ -566,6 +722,15 @@ func jsonTime(raw json.RawMessage) int64 {
 // extractError returns (status, message) of the first error found in messages, or (0,"").
 // It checks multiple message types and error field structures for compatibility.
 func extractError(raw json.RawMessage) (int, string) {
+	return extractErrorAfter(raw, 0, 0)
+}
+
+// extractErrorAfter is extractError restricted to messages at position
+// >= skip in the list AND created at or after `after` (ms) when they
+// carry a timestamp. On a reused session this ignores error rows left
+// in the service-side history by earlier turns (fresh sessions pass
+// 0/0 and admit everything, as before).
+func extractErrorAfter(raw json.RawMessage, after int64, skip int) (int, string) {
 	raw = unwrap(raw)
 	var m map[string]interface{}
 	if json.Unmarshal(raw, &m) != nil {
@@ -577,10 +742,20 @@ func extractError(raw json.RawMessage) (int, string) {
 			return 0, ""
 		}
 	}
-	for _, e := range arr {
+	for idx, e := range arr {
+		if idx < skip {
+			continue // belongs to an earlier turn of a reused session
+		}
 		em, ok := e.(map[string]interface{})
 		if !ok {
 			continue
+		}
+		if after > 0 {
+			if tm, ok := em["time"].(map[string]interface{}); ok {
+				if f, ok := tm["created"].(float64); ok && int64(f) < after {
+					continue // belongs to an earlier turn of a reused session
+				}
+			}
 		}
 		// Check multiple message types that might contain errors. "idle"
 		// carries session-level failures (e.g. provider.no-route when the
@@ -635,6 +810,12 @@ func extractError(raw json.RawMessage) (int, string) {
 
 // extractReply joins assistant text parts created at/after `after`.
 func extractReply(raw json.RawMessage, after int64) string {
+	return extractReplyFrom(raw, after, 0)
+}
+
+// extractReplyFrom is extractReply restricted to messages at position
+// >= skip (see extractErrorAfter for the reused-session baselines).
+func extractReplyFrom(raw json.RawMessage, after int64, skip int) string {
 	raw = unwrap(raw)
 	var m map[string]interface{}
 	if json.Unmarshal(raw, &m) != nil {
@@ -648,7 +829,10 @@ func extractReply(raw json.RawMessage, after int64) string {
 		}
 	}
 	var b strings.Builder
-	for _, e := range arr {
+	for idx, e := range arr {
+		if idx < skip {
+			continue
+		}
 		em, ok := e.(map[string]interface{})
 		if !ok {
 			continue
