@@ -42,6 +42,11 @@ type fakeEventService struct {
 	pollReplyN  int
 
 	interrupts atomic.Int32
+	// promptAsyncAttempts counts EVERY prompt_async POST, including
+	// ones answered with promptAsyncStatus (route-absent probes), so
+	// capability tests can assert the settled poll path never
+	// re-probes. prompts only records accepted posts.
+	promptAsyncAttempts atomic.Int32
 
 	bmu           sync.Mutex // serializes broadcasts (frame order)
 	evtSeq        atomic.Int64
@@ -323,6 +328,7 @@ func (f *fakeEventService) handlePromptAsync(w http.ResponseWriter, r *http.Requ
 		Text string `json:"text"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
+	f.promptAsyncAttempts.Add(1)
 	if f.promptAsyncStatus != 0 {
 		w.WriteHeader(f.promptAsyncStatus)
 		_, _ = w.Write([]byte("prompt_async boom"))

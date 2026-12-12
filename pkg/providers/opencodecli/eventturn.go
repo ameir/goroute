@@ -626,7 +626,16 @@ func streamChunkBytes(id string, created int64, model string, delta map[string]i
 // a pipe whose goroutine forwards each delta as a chunk as it
 // arrives (ownership of the conversation lock and budget cancel
 // transfers to that goroutine).
-func (p *Provider) finishEventTurn(args eventTurnParams) (io.ReadCloser, bool, int, error) {
+//
+// The fallback return is true exactly when prompt_async proved
+// absent on this service (404/405): the provider settles on the
+// poll path (one log line, cached) and the caller runs this same
+// turn through the legacy /prompt poll instead. That happens before
+// acceptance — no prompt was accepted, no session state recorded,
+// the subscription is released by the deferred unsubscribe — so the
+// poll re-posts the identical prompt on the identical session.
+// Every other prompt failure is a real turn error, unchanged.
+func (p *Provider) finishEventTurn(args eventTurnParams) (body io.ReadCloser, stream bool, fallback bool, status int, err error) {
 	// The subscription is released on every exit owned by this
 	// goroutine; the streaming branch flips ownedByGoroutine off
 	// and transfers it (with the lock/budget release) to its
@@ -653,9 +662,22 @@ func (p *Provider) finishEventTurn(args eventTurnParams) (io.ReadCloser, bool, i
 	if code, err := p.do(args.ctx, http.MethodPost, "/api/session/"+url.PathEscape(args.sessionID)+"/prompt_async", map[string]interface{}{"text": args.promptToSend}, nil); err != nil || code >= 300 {
 		if status, exp, ok := generationCtxError(args.parentCtx, args.ctx, args.budget, args.deadline); ok {
 			p.abortSession(args.sessionID)
-			return nil, false, status, exp
+			return nil, false, false, status, exp
 		}
-		return nil, false, codeOr(code, http.StatusBadGateway), fmt.Errorf("opencode: prompt failed: %v", err)
+		if code == http.StatusNotFound || code == http.StatusMethodNotAllowed {
+			// Route absent on this service version (e.g. the
+			// 2.4.6-era local service: /api/event streams fine
+			// but prompt_async does not exist). Settle the poll
+			// capability once (one log line, no re-probe on
+			// later turns; /prompt is blocking, so the poll —
+			// not /prompt + events — is the coherent fallback)
+			// and let the caller run this turn through it. The
+			// prompt was not accepted and no session state was
+			// recorded, so nothing is lost or duplicated.
+			p.degradeToPoll(fmt.Sprintf("POST prompt_async (status %d)", code))
+			return nil, false, true, 0, nil
+		}
+		return nil, false, false, codeOr(code, http.StatusBadGateway), fmt.Errorf("opencode: prompt failed: %v", err)
 	}
 	setAccepted()
 
@@ -665,7 +687,7 @@ func (p *Provider) finishEventTurn(args eventTurnParams) (io.ReadCloser, bool, i
 	if !args.stream {
 		c := newTurnCollector(nil, nil)
 		if status, err := p.consumeEventTurn(args.ctx, args.parentCtx, args.budget, args.deadline, args.sessionID, args.sub.ch, c); err != nil {
-			return nil, false, status, err
+			return nil, false, false, status, err
 		}
 		text, reasoning, finish := c.result()
 		message := map[string]interface{}{"role": "assistant", "content": text}
@@ -677,7 +699,7 @@ func (p *Provider) finishEventTurn(args eventTurnParams) (io.ReadCloser, bool, i
 			"choices": []map[string]interface{}{{"index": 0, "message": message, "finish_reason": finish}},
 		}
 		eb, _ := json.Marshal(resp)
-		return io.NopCloser(strings.NewReader(string(eb))), false, http.StatusOK, nil
+		return io.NopCloser(strings.NewReader(string(eb))), false, false, http.StatusOK, nil
 	}
 
 	// Streaming: hand the pipe to the caller now; the goroutine
@@ -759,5 +781,5 @@ func (p *Provider) finishEventTurn(args eventTurnParams) (io.ReadCloser, bool, i
 		_ = writeStreamChunk(args.ctx, pw, streamChunkBytes(chatID, created0, args.respModel, finalDelta, &finish))
 		_ = writeStreamChunk(args.ctx, pw, []byte("data: [DONE]\n\n"))
 	}()
-	return pr, true, http.StatusOK, nil
+	return pr, true, false, http.StatusOK, nil
 }

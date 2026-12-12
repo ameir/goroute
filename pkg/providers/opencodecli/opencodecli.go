@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ziuus/goroute/pkg/providers"
@@ -53,6 +54,39 @@ type Provider struct {
 	// eventbus.go); lazily created like sess.
 	busMu sync.Mutex
 	bus   *eventBus
+
+	// Turn-path capability, settled once per provider (process
+	// lifetime). The preferred path needs BOTH prompt_async and
+	// /api/event on the service; if either is absent (404/405) the
+	// provider degrades permanently to the legacy blocking /prompt +
+	// message poll (see degradeToPoll). Older services (verified
+	// live against service 2.4.6: /api/event present and streaming,
+	// prompt_async absent) therefore never re-probe a missing route
+	// on every turn, and the poll stays the proven path for them.
+	// pollFallbackOnce also guarantees the single degradation log
+	// line. Concurrent first turns may still race the first probe
+	// before the flag lands; every such turn falls back identically.
+	pollFallback     atomic.Bool
+	pollFallbackOnce sync.Once
+}
+
+// pollPath reports whether the provider has settled on the legacy
+// poll turn path (see degradeToPoll).
+func (p *Provider) pollPath() bool { return p.pollFallback.Load() }
+
+// degradeToPoll settles the provider on the legacy poll path after
+// the named event-path feature proved absent (404/405: route not
+// present on this service version). Idempotent and thread-safe: the
+// first caller wins, logs exactly one line naming the missing
+// feature, and later calls (including concurrent turns racing the
+// first probe) are no-ops. Once settled, ChatCompletion skips the
+// event branch entirely — no /api/event subscription and no
+// prompt_async re-probe.
+func (p *Provider) degradeToPoll(missing string) {
+	p.pollFallbackOnce.Do(func() {
+		p.pollFallback.Store(true)
+		log.Printf("[opencode-cli] %s unavailable; falling back to message poll", missing)
+	})
 }
 
 // New creates the provider. baseURL/key may be blank (auto mode) or the
@@ -596,50 +630,72 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 		crossModel = false
 	}
 
-	// 4. Preferred path: subscribe to the shared /api/event stream
-	// for this session, wait until it is live (server.connected or
-	// a first heartbeat — the service does not replay, so the
-	// prompt must not be posted before this), then POST
-	// prompt_async and collect the turn from pushed events until
-	// session.idle/session.error (see eventturn.go). This has no
-	// message-list window, so long-lived reused sessions cannot
-	// outgrow it the way the poll's limit=200 list can.
+	// 4. Preferred path (capability permitting): subscribe to the
+	// shared /api/event stream for this session, wait until it is
+	// live (server.connected or a first heartbeat — the service
+	// does not replay, so the prompt must not be posted before
+	// this), then POST prompt_async and collect the turn from
+	// pushed events until session.idle/session.error (see
+	// eventturn.go). This has no message-list window, so
+	// long-lived reused sessions cannot outgrow it the way the
+	// poll's limit=200 list can.
 	//
-	// Fallback: a 404 from /api/event (service too old for the
-	// endpoint) unsubscribes and runs the legacy synchronous
-	// prompt + /wait + message poll below, unchanged. A ready
-	// timeout or budget expiry before the stream goes live fails
-	// the turn (interrupt + unsubscribe) instead of hanging.
-	bus := p.events()
-	sub, unsubscribe := bus.subscribe(sessionID)
-	switch outcome := bus.waitReady(ctx); outcome {
-	case readyConnected:
-		return p.finishEventTurn(eventTurnParams{
-			ctx: ctx, parentCtx: parentCtx, budget: budget, deadline: deadline,
-			sessionID: sessionID, promptToSend: promptToSend, fullPrompt: prompt,
-			modelSpec: modelSpec, respModel: respModel, stream: req.Stream,
-			convKey: convKey, sub: sub, unsubscribe: unsubscribe,
-			promptSent:      &promptSent,
-			markTransferred: func() { transferred = true },
-			releaseAll:      releaseAll,
-		})
-	case readyUnavailable:
-		unsubscribe()
-	case readyTimeout:
-		unsubscribe()
-		p.abortSession(sessionID)
-		return nil, false, http.StatusGatewayTimeout, fmt.Errorf("opencode: event stream not ready within %s: %w", eventReadyTimeout(), context.DeadlineExceeded)
-	default: // readyCtxDone
-		unsubscribe()
-		if status, exp, ok := generationCtxError(parentCtx, ctx, budget, deadline); ok {
+	// Capability order, settled once per provider (degradeToPoll):
+	// (a) prompt_async + /api/event when both work; (b) otherwise
+	// the legacy poll below. /prompt is BLOCKING (it returns after
+	// the agent loop finishes), so pairing it with events would
+	// collect frames only after they have all arrived — strictly
+	// worse than the poll; a missing prompt_async therefore routes
+	// to the poll even on services that do serve /api/event. A 404
+	// from /api/event (bus) or from prompt_async (finishEventTurn)
+	// settles (b), logs one line, and this same turn continues into
+	// the poll below unchanged. A ready timeout or budget expiry
+	// before the stream goes live fails the turn (interrupt +
+	// unsubscribe) instead of hanging.
+	if !p.pollPath() {
+		bus := p.events()
+		sub, unsubscribe := bus.subscribe(sessionID)
+		switch outcome := bus.waitReady(ctx); outcome {
+		case readyConnected:
+			body, isStream, fallback, status, err := p.finishEventTurn(eventTurnParams{
+				ctx: ctx, parentCtx: parentCtx, budget: budget, deadline: deadline,
+				sessionID: sessionID, promptToSend: promptToSend, fullPrompt: prompt,
+				modelSpec: modelSpec, respModel: respModel, stream: req.Stream,
+				convKey: convKey, sub: sub, unsubscribe: unsubscribe,
+				promptSent:      &promptSent,
+				markTransferred: func() { transferred = true },
+				releaseAll:      releaseAll,
+			})
+			if !fallback {
+				return body, isStream, status, err
+			}
+			// prompt_async absent (404/405): finishEventTurn has
+			// settled the poll capability and released the
+			// subscription without accepting the prompt or
+			// recording session state, so this turn falls
+			// through to the poll below with the same session,
+			// prompt and baselines.
+		case readyUnavailable:
+			unsubscribe()
+			// The bus already settled the poll capability (one
+			// log line) in markUnavailable; fall through.
+		case readyTimeout:
+			unsubscribe()
 			p.abortSession(sessionID)
-			return nil, false, status, exp
+			return nil, false, http.StatusGatewayTimeout, fmt.Errorf("opencode: event stream not ready within %s: %w", eventReadyTimeout(), context.DeadlineExceeded)
+		default: // readyCtxDone
+			unsubscribe()
+			if status, exp, ok := generationCtxError(parentCtx, ctx, budget, deadline); ok {
+				p.abortSession(sessionID)
+				return nil, false, status, exp
+			}
+			p.abortSession(sessionID)
+			return nil, false, http.StatusGatewayTimeout, generationTimeoutError(budget)
 		}
-		p.abortSession(sessionID)
-		return nil, false, http.StatusGatewayTimeout, generationTimeoutError(budget)
 	}
 
-	// 4b. Poll fallback (event stream unavailable): send the prompt
+	// 4b. Poll path (event capability absent or settled away in
+	// step 4): send the prompt
 	// (full history on a miss or a cross-model reuse, only the
 	// appended delta on a verified same-model hit) and wait for the
 	// agent loop to finish. The prompt response may be

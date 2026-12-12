@@ -4,8 +4,8 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -31,9 +31,10 @@ import (
 // budget remains the hard bound on the whole turn.
 //
 // A 404 from /api/event means the service predates the endpoint: the
-// bus marks itself unavailable (one log line per endpoint) so the
-// caller falls back to the legacy message poll for that turn. Any
-// other failure is transient and retried until the caller's deadline.
+// bus marks itself unavailable and settles the provider on the
+// legacy message poll for good (Provider.degradeToPoll: cached, one
+// log line; later turns never subscribe again). Any other failure
+// is transient and retried until the caller's deadline.
 type eventBus struct {
 	p *Provider
 
@@ -49,10 +50,6 @@ type eventBus struct {
 	unavailable bool
 	unavailEP   string
 	stateCh     chan struct{}
-
-	// One fallback log line per endpoint the bus has ever seen fail.
-	loggedUnavail   bool
-	loggedUnavailEP string
 }
 
 type eventSubscriber struct {
@@ -316,8 +313,10 @@ func (b *eventBus) startLoopLocked() {
 	gen := b.runGen
 	ctx, cancel := context.WithCancel(context.Background())
 	b.runCancel = cancel
-	// Fresh probe on every (re)start so a service upgraded while we
-	// were idle is picked up instead of being stuck on an old 404.
+	// Fresh probe on every (re)start so a transiently unreachable
+	// stream is retried from scratch. (A 404 that settled the
+	// provider on the poll path never reaches here again: settled
+	// providers stop subscribing — see degradeToPoll.)
 	b.connected = false
 	b.unavailable = false
 	b.unavailEP = ""
@@ -362,13 +361,8 @@ func (b *eventBus) clearConnected(gen int) {
 	}
 }
 
-func (b *eventBus) markUnavailable(gen int, endpoint string) {
+func (b *eventBus) markUnavailable(gen int, endpoint string, status int) {
 	b.mu.Lock()
-	logIt := !b.loggedUnavail || b.loggedUnavailEP != endpoint
-	if logIt {
-		b.loggedUnavail = true
-		b.loggedUnavailEP = endpoint
-	}
 	changed := b.isCurrentLocked(gen) && (!b.unavailable || b.unavailEP != endpoint)
 	if changed {
 		b.unavailable = true
@@ -377,9 +371,11 @@ func (b *eventBus) markUnavailable(gen int, endpoint string) {
 		b.broadcastLocked()
 	}
 	b.mu.Unlock()
-	if logIt {
-		log.Printf("[opencode-cli] /api/event unavailable at %s (404); falling back to message poll", endpoint)
-	}
+	// Settle the provider on the poll path (cached, one log line
+	// total across both missing-feature signals; see
+	// Provider.degradeToPoll). Once settled, later turns skip this
+	// bus entirely, so the 404 is never re-probed or re-logged.
+	b.p.degradeToPoll(fmt.Sprintf("/api/event at %s (status %d)", endpoint, status))
 }
 
 func (b *eventBus) run(gen int, ctx context.Context) {
@@ -436,8 +432,8 @@ func (b *eventBus) connectOnce(gen int, ctx context.Context) {
 		return
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound {
-		b.markUnavailable(gen, endpointURL)
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+		b.markUnavailable(gen, endpointURL, resp.StatusCode)
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
 		return
 	}
