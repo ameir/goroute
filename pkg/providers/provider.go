@@ -21,24 +21,52 @@ import (
 // muse-ember with a floor sized to the observed reasoning burn.
 const MuseMinOutputTokens = 16_384
 
-// OpenCodeCLIGenerationTimeout bounds one opencode-cli generation end to
-// end (session create/model, prompt, /wait, and the message poll that
-// follows). Large contexts legitimately take far longer than the router's
-// generic 30s slow-response budget, so this provider type gets its own
-// finite bound, shared by the router's per-target timeout and the
-// provider's whole-generation budget context so the two budgets cannot
-// drift apart. The default is 300s. Override with
-// GOROUTE_OPENCODE_CLI_TIMEOUT_MS (milliseconds), following the existing
-// GOROUTE_SLOW_RESPONSE_MS pattern in the router.
-const defaultOpenCodeCLIGenerationTimeout = 300 * time.Second
+// DefaultSlowResponseTimeout is the global default per-target /
+// slow-response timeout for ALL providers: 300s. It is the single source
+// of truth for that default, shared by the router's slow-response budget
+// (all provider types, on both the combo-cascade and direct-failover
+// paths) and the opencode-cli generation budget below.
+const DefaultSlowResponseTimeout = 300 * time.Second
 
-func OpenCodeCLIGenerationTimeout() time.Duration {
-	if v := strings.TrimSpace(os.Getenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS")); v != "" {
+// parsePositiveMsEnv parses a milliseconds env var. Only a non-empty,
+// parseable, strictly positive integer counts as set; unset, empty,
+// whitespace, invalid, zero, negative, or non-integer values fall back.
+func parsePositiveMsEnv(name string) (time.Duration, bool) {
+	if v := strings.TrimSpace(os.Getenv(name)); v != "" {
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
-			return time.Duration(n) * time.Millisecond
+			return time.Duration(n) * time.Millisecond, true
 		}
 	}
-	return defaultOpenCodeCLIGenerationTimeout
+	return 0, false
+}
+
+// SlowResponseTimeout resolves the global per-target / slow-response
+// budget for every provider type. Precedence: a valid positive
+// GOROUTE_SLOW_RESPONSE_MS (milliseconds) wins; otherwise
+// DefaultSlowResponseTimeout (300s).
+func SlowResponseTimeout() time.Duration {
+	if d, ok := parsePositiveMsEnv("GOROUTE_SLOW_RESPONSE_MS"); ok {
+		return d
+	}
+	return DefaultSlowResponseTimeout
+}
+
+// OpenCodeCLIGenerationTimeout bounds one opencode-cli generation end to
+// end (session create/model, prompt, /wait, and the message poll that
+// follows). It is shared by the router's per-target timeout and the
+// provider's whole-generation budget context so the two budgets cannot
+// drift apart. Precedence: a valid positive
+// GOROUTE_OPENCODE_CLI_TIMEOUT_MS (milliseconds) is an opencode-cli-only
+// override that wins over the global budget (so the cli type can stay
+// longer, or shorter, than other providers if desired); otherwise the
+// cli type inherits the global budget from SlowResponseTimeout
+// (GOROUTE_SLOW_RESPONSE_MS, else the 300s default). Invalid, zero, or
+// negative values in either variable fall back per that precedence.
+func OpenCodeCLIGenerationTimeout() time.Duration {
+	if d, ok := parsePositiveMsEnv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS"); ok {
+		return d
+	}
+	return SlowResponseTimeout()
 }
 
 var museModelRegex = regexp.MustCompile(`(?i)(?:^|/|\b)muse-(?:spark|ember)\b`)

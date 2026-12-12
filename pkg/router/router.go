@@ -78,23 +78,25 @@ func newCascadeState() *cascadeState {
 	return &cascadeState{exhaustedProviders: make(map[string]bool), start: time.Now()}
 }
 
-// slowResponseMs is the response-time threshold (ms) above which a target is
-// counted as a failure and failed over. Configurable via GOROUTE_SLOW_RESPONSE_MS.
+// slowResponseMs is the global response-time threshold (ms), above which a
+// target is counted as a failure and failed over, for ALL provider types.
+// It resolves through the shared providers.SlowResponseTimeout: a valid
+// positive GOROUTE_SLOW_RESPONSE_MS (milliseconds) wins, otherwise the
+// global default (providers.DefaultSlowResponseTimeout, 300s = 300000ms).
+// Both the combo-cascade and direct-failover paths enforce it via
+// targetTimeout/targetTimeoutMs below.
 func slowResponseMs() int64 {
-	if v := os.Getenv("GOROUTE_SLOW_RESPONSE_MS"); v != "" {
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
-			return n
-		}
-	}
-	return 30000
+	return providers.SlowResponseTimeout().Milliseconds()
 }
 
-// targetTimeoutMs is the per-target budget for one provider type. Ordinary
-// providers keep the generic slow-response budget; opencode-cli generations
-// (a local agent loop over a 90+-message context) routinely exceed 30s, so
-// they use the longer finite bound the provider applies to its whole
-// generation (providers.OpenCodeCLIGenerationTimeout), keeping a genuinely
-// hung cli call failover-able instead of unbounded.
+// targetTimeoutMs is the per-target budget for one provider type.
+// Precedence, implemented once in pkg/providers so the router and the
+// opencode-cli provider cannot drift apart: a valid positive
+// GOROUTE_OPENCODE_CLI_TIMEOUT_MS applies to opencode-cli only and wins
+// over the global budget; otherwise every provider type — opencode-cli
+// included — inherits the global budget (GOROUTE_SLOW_RESPONSE_MS if
+// valid and positive, else the 300s default). Invalid, zero, or negative
+// env values fall back per that precedence.
 func targetTimeoutMs(providerType string) int64 {
 	if strings.EqualFold(providerType, "opencode-cli") {
 		return providers.OpenCodeCLIGenerationTimeout().Milliseconds()

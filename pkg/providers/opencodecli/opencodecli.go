@@ -313,7 +313,10 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 	// its cascade paths, but the prefixed direct path has no router
 	// timeout, so without this context a hung /wait (or prompt) would
 	// run until the 10-minute http.Client timeout instead of failing
-	// over within the budget. parentCtx is retained to tell a caller
+	// over within the budget. OpenCodeCLIGenerationTimeout resolves the
+	// cli-only GOROUTE_OPENCODE_CLI_TIMEOUT_MS override when set and
+	// otherwise the global slow-response budget, exactly as the router's
+	// targetTimeout does for this provider type. parentCtx is retained to tell a caller
 	// cancellation apart from budget expiry below; abortSession runs
 	// on a WithoutCancel context, so interrupting the session still
 	// works (bounded to 3s) after either fires.

@@ -61,10 +61,16 @@ func (m *timedProvider) ChatCompletion(ctx context.Context, req *providers.ChatR
 }
 
 func TestTargetTimeoutMsProviderAware(t *testing.T) {
+	// Global default: 300s (300000ms) for every provider type, opencode-cli
+	// included, when neither env var is set. This pins a hung non-cli
+	// upstream's failover at ~300s rather than the old 30s.
 	t.Setenv("GOROUTE_SLOW_RESPONSE_MS", "")
 	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "")
-	if got := targetTimeoutMs("mock"); got != 30000 {
-		t.Errorf("generic timeout = %dms, want 30000", got)
+	if got := targetTimeoutMs("mock"); got != 300000 {
+		t.Errorf("generic timeout = %dms, want 300000", got)
+	}
+	if got := targetTimeout("mock"); got != 300*time.Second {
+		t.Errorf("generic timeout (duration) = %v, want 300s", got)
 	}
 	if got := targetTimeoutMs("opencode-cli"); got != 300000 {
 		t.Errorf("opencode-cli timeout = %dms, want 300000", got)
@@ -72,21 +78,74 @@ func TestTargetTimeoutMsProviderAware(t *testing.T) {
 	if got := targetTimeoutMs("OpenCode-CLI"); got != 300000 {
 		t.Errorf("opencode-cli timeout (case) = %dms, want 300000", got)
 	}
+	if got := slowResponseMs(); got != 300000 {
+		t.Errorf("slowResponseMs = %dms, want 300000", got)
+	}
+	// The router and the opencode-cli provider share one resolution.
+	if got := providers.OpenCodeCLIGenerationTimeout(); got != 300*time.Second {
+		t.Errorf("OpenCodeCLIGenerationTimeout() = %v, want 300s", got)
+	}
+	if got := providers.SlowResponseTimeout(); got != 300*time.Second {
+		t.Errorf("SlowResponseTimeout() = %v, want 300s", got)
+	}
 
-	// Generic env override must not shrink the cli budget, and the cli
-	// override must not change other providers.
+	// Global env override applies to all providers; with no cli override
+	// set, opencode-cli inherits the global value.
 	t.Setenv("GOROUTE_SLOW_RESPONSE_MS", "1234")
+	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "")
+	if got := targetTimeoutMs("mock"); got != 1234 {
+		t.Errorf("generic timeout with global env = %dms, want 1234", got)
+	}
+	if got := targetTimeoutMs("opencode-cli"); got != 1234 {
+		t.Errorf("opencode-cli timeout inheriting global env = %dms, want 1234", got)
+	}
+
+	// The cli-specific override wins over the global value for
+	// opencode-cli only and must not change other providers.
 	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "4567")
 	if got := targetTimeoutMs("mock"); got != 1234 {
-		t.Errorf("generic timeout with env = %dms, want 1234", got)
+		t.Errorf("generic timeout with cli env = %dms, want 1234", got)
 	}
 	if got := targetTimeoutMs("opencode-cli"); got != 4567 {
-		t.Errorf("opencode-cli timeout with env = %dms, want 4567", got)
+		t.Errorf("opencode-cli timeout with cli env = %dms, want 4567", got)
+	}
+	if got := providers.OpenCodeCLIGenerationTimeout(); got != 4567*time.Millisecond {
+		t.Errorf("OpenCodeCLIGenerationTimeout() with cli env = %v, want 4567ms", got)
+	}
+
+	// Cli override alone (no global override): other providers keep the
+	// 300s global default.
+	t.Setenv("GOROUTE_SLOW_RESPONSE_MS", "")
+	if got := targetTimeoutMs("mock"); got != 300000 {
+		t.Errorf("generic timeout with cli env only = %dms, want 300000", got)
+	}
+	if got := targetTimeoutMs("opencode-cli"); got != 4567 {
+		t.Errorf("opencode-cli timeout with cli env only = %dms, want 4567", got)
+	}
+
+	// Invalid/zero/negative env values fall back to the new defaults: an
+	// invalid cli value inherits the (also invalid) global default of 300s.
+	for _, bad := range []string{"abc", "0", "-100", "12.5", "   "} {
+		t.Setenv("GOROUTE_SLOW_RESPONSE_MS", bad)
+		t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", bad)
+		if got := targetTimeoutMs("mock"); got != 300000 {
+			t.Errorf("generic timeout with env %q = %dms, want 300000", bad, got)
+		}
+		if got := targetTimeoutMs("opencode-cli"); got != 300000 {
+			t.Errorf("opencode-cli timeout with env %q = %dms, want 300000", bad, got)
+		}
+	}
+
+	// An invalid cli override inherits a valid global override.
+	t.Setenv("GOROUTE_SLOW_RESPONSE_MS", "1234")
+	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "abc")
+	if got := targetTimeoutMs("opencode-cli"); got != 1234 {
+		t.Errorf("opencode-cli timeout with invalid cli env = %dms, want 1234", got)
 	}
 }
 
-// A cli target slower than the generic 30s-style budget (shrunk via env for
-// the test) but inside its own budget must succeed, not fail over.
+// A cli target slower than the global budget (shrunk via env for the test)
+// but inside its cli-specific override must succeed, not fail over.
 func TestRouterComboOpenCodeCLISlowButWithinBudgetSucceeds(t *testing.T) {
 	t.Setenv("GOROUTE_SLOW_RESPONSE_MS", "50")
 	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "5000")
@@ -158,8 +217,10 @@ func TestRouterComboOpenCodeCLIHungFailsOverWithinBudget(t *testing.T) {
 	}
 }
 
-// Non-cli providers keep the generic budget: a target slower than
-// GOROUTE_SLOW_RESPONSE_MS times out and fails over.
+// Non-cli providers use the global budget: a target slower than
+// GOROUTE_SLOW_RESPONSE_MS (here shrunk via env for the test; the unset
+// default is now 300s, pinned in TestTargetTimeoutMsProviderAware) times
+// out and fails over, unaffected by the cli-specific override.
 func TestRouterComboGenericProviderTimeoutUnchanged(t *testing.T) {
 	t.Setenv("GOROUTE_SLOW_RESPONSE_MS", "100")
 	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "5000")
@@ -190,6 +251,43 @@ func TestRouterComboGenericProviderTimeoutUnchanged(t *testing.T) {
 	}
 	if elapsed > 3*time.Second {
 		t.Errorf("generic failover took %s, want ~100ms + slack", elapsed)
+	}
+}
+
+// The direct-failover path (no combo, no provider prefix match) enforces
+// the same global budget as the combo cascade: a hung non-cli provider
+// times out per GOROUTE_SLOW_RESPONSE_MS (300s default, pinned in
+// TestTargetTimeoutMsProviderAware) and fails over to the next candidate.
+// Candidate order is ID order, so a-direct-hung is tried first.
+func TestRouterDirectGenericProviderTimeout(t *testing.T) {
+	t.Setenv("GOROUTE_SLOW_RESPONSE_MS", "100")
+	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "5000")
+
+	hung := &timedProvider{id: "a-direct-hung", typ: "mock", block: true}
+	backup := &mockProvider{id: "b-direct-backup"}
+
+	r := NewRouter()
+	r.RegisterProvider(hung)
+	r.RegisterProvider(backup)
+
+	start := time.Now()
+	body, _, status, meta, err := r.ExecuteEx(context.Background(), &providers.ChatRequest{
+		Model:    "unknown/direct-timeout-model",
+		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	defer body.Close()
+	if status != http.StatusOK || meta == nil || meta.ProviderID != "b-direct-backup" {
+		t.Fatalf("expected b-direct-backup after direct generic timeout, status=%d meta=%+v", status, meta)
+	}
+	if elapsed > 3*time.Second {
+		t.Errorf("direct generic failover took %s, want ~100ms + slack", elapsed)
+	}
+	if hung.calls != 1 {
+		t.Errorf("hung direct provider calls = %d, want 1 (timeout breaks, no in-place retry)", hung.calls)
 	}
 }
 func (m *mockProvider) IsHealthy() bool {
