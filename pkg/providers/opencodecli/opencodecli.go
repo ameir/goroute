@@ -272,6 +272,28 @@ func (p *Provider) abortSession(sessionID string) {
 	}
 }
 
+// deleteSession best-effort deletes a session from the local service
+// (DELETE /api/session/{id}) so finished sessions do not accumulate in
+// its DB forever. It is the final cleanup in ChatCompletion (deferred
+// once a session id exists, so it runs exactly once on success,
+// assistant-error, and expiry/cancel paths, after any interrupt). It
+// runs on a fresh context.WithoutCancel context capped at 3s because
+// the caller's context may already be expired, and it never returns an
+// error, so it cannot mask the real status/error returned to the
+// caller. A 404 (already-gone session) is success. On other failures
+// it logs at most one line, without the session id or the request path
+// (both embedded in do's error), to avoid leaking ids into the log.
+func (p *Provider) deleteSession(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(context.Background()), 3*time.Second)
+	defer cancel()
+	if code, err := p.do(ctx, http.MethodDelete, "/api/session/"+url.PathEscape(sessionID), nil, nil); err != nil && code != http.StatusNotFound {
+		log.Printf("[opencode-cli] delete session: status=%d", code)
+	}
+}
+
 // generationTimeoutError is the single error shape for generation-budget
 // expiry, wherever in ChatCompletion it fires (session create, model
 // select, prompt, /wait, poll). It wraps context.DeadlineExceeded and is
@@ -339,6 +361,12 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 	if sessionID == "" {
 		return nil, false, http.StatusBadGateway, fmt.Errorf("opencode: session id missing")
 	}
+	// Final cleanup: delete the service session exactly once when the
+	// request finishes (success, assistant error, or expiry/cancel —
+	// after any abortSession interrupt above). On success this runs
+	// after the reply body below is assembled in memory, and the 3s
+	// cap in deleteSession bounds any added latency before returning.
+	defer p.deleteSession(sessionID)
 
 	// 2. Select the model (providerID/id split on first slash). The router
 	// passes the full client model spec through for this provider type, so
