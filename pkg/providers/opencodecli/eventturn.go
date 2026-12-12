@@ -36,6 +36,22 @@ type turnCollector struct {
 	assistantIDs map[string]bool
 	userIDs      map[string]bool
 
+	// pending holds part/delta frames attributed to a message id
+	// that no message.updated has classified yet (no assistant
+	// announced so far). They are held, not forwarded, until the
+	// first assistant announcement: frames for that message are
+	// then applied in arrival order, frames for any other message
+	// are discarded. This seals the post-idle window: a frame the
+	// service emitted after the previous turn's session.idle but
+	// which reaches this turn's collector before its own assistant
+	// is announced references the PREVIOUS turn's message id, so it
+	// is discarded instead of contaminating this turn — while a
+	// genuine early delta (beating its own message.updated) still
+	// counts, because its id is the one announced next. If no
+	// assistant is ever announced, result() flushes the backlog
+	// unfiltered (legacy servers that never announce).
+	pending []pendingFrame
+
 	partOwner        map[string]string
 	partType         map[string]string
 	seenPart         map[string]bool
@@ -56,6 +72,12 @@ type turnCollector struct {
 	hasSessErr    bool
 	sessErrStatus int
 	sessErrMsg    string
+}
+
+// pendingFrame is one held part/delta frame (see turnCollector.pending).
+type pendingFrame struct {
+	typ     string
+	payload map[string]any
 }
 
 func newTurnCollector(onText, onReasoning func(string)) *turnCollector {
@@ -103,7 +125,11 @@ func evMap(m map[string]any, key string) map[string]any {
 // messages always do. Anything else is accepted only until the first
 // assistant message is known (an early delta can beat its
 // message.updated on some servers); result() re-filters snapshots
-// against the final classification.
+// against the final classification. Frames carrying an unclassified
+// message id never reach accepted() directly: they are held in
+// pending (see mustStash) until classification, so the
+// accept-anything window above only covers already-classified or
+// legacy paths.
 func (c *turnCollector) accepted(messageID string) bool {
 	if messageID != "" && c.userIDs[messageID] {
 		return false
@@ -117,12 +143,69 @@ func (c *turnCollector) accepted(messageID string) bool {
 	return c.assistantIDs[messageID]
 }
 
+// mustStash reports whether a frame attributed to messageID must be
+// held in pending: it names a message, no assistant has been
+// announced yet, and it is not a known user message. Held frames are
+// classified by the first assistant announcement (matching id:
+// applied; any other id: discarded as foreign to this turn).
+func (c *turnCollector) mustStash(messageID string) bool {
+	return messageID != "" && len(c.assistantIDs) == 0 && !c.userIDs[messageID]
+}
+
+// pendingMessageID extracts the owning message id of a held frame.
+func pendingMessageID(typ string, payload map[string]any) string {
+	if typ == "message.part.updated" {
+		part := evMap(payload, "part")
+		if part == nil {
+			part = payload
+		}
+		return evString(part, "messageID", "messageId", "message_id")
+	}
+	return evString(payload, "messageID", "messageId", "message_id")
+}
+
+// flushPending applies held frames in arrival order. With all=false
+// (first assistant announcement, id=onlyID) only frames for onlyID
+// are applied and the rest are discarded as foreign to this turn;
+// with all=true (result(), no assistant ever announced) every held
+// frame is applied unfiltered.
+func (c *turnCollector) flushPending(onlyID string, all bool) {
+	if len(c.pending) == 0 {
+		return
+	}
+	items := c.pending
+	c.pending = nil
+	for _, it := range items {
+		if !all {
+			if mid := pendingMessageID(it.typ, it.payload); mid != "" && mid != onlyID {
+				continue
+			}
+		}
+		switch it.typ {
+		case "message.part.delta":
+			c.applyPartDelta(it.payload)
+		case "message.part.updated":
+			c.applyPartUpdated(it.payload)
+		}
+	}
+}
+
 func appendTo(map_ map[string]string, key, delta string) {
 	map_[key] += delta
 }
 
 // partTextEmission mirrors OmniRoute: what a growing part snapshot
 // adds on top of what was already forwarded for that part.
+//
+// A non-prefix rewrite (the server replaced already-emitted text
+// wholesale) re-emits the FULL snapshot to streaming callers
+// (countsAsDelta=false keeps it out of the delta transcript, so
+// result() still yields exactly the latest snapshot). That is
+// intentional and pinned by test: an SSE delta stream is
+// append-only and cannot retract bytes already sent, so a rewrite
+// necessarily appears downstream as old-text + full-new-text, while
+// the non-streaming result stays correct. Servers that grow parts
+// by prefix extension (the observed shape) never trigger this.
 func partTextEmission(seen string, seenOK bool, text string) (chunk string, emit bool, countsAsDelta bool) {
 	if !seenOK {
 		if text == "" {
@@ -171,7 +254,15 @@ func (c *turnCollector) onMessageUpdated(payload map[string]any) {
 	switch role {
 	case "assistant":
 		if id != "" {
+			firstAssistant := len(c.assistantIDs) == 0
 			c.assistantIDs[id] = true
+			if firstAssistant {
+				// Classify held frames: this turn's early
+				// frames (matching id) are applied now;
+				// foreign ones (e.g. a late frame from the
+				// previous turn on this session) are dropped.
+				c.flushPending(id, false)
+			}
 		}
 	case "user":
 		if id != "" {
@@ -191,12 +282,22 @@ func (c *turnCollector) onMessageUpdated(payload map[string]any) {
 }
 
 func (c *turnCollector) onPartDelta(payload map[string]any) {
-	delta, _ := payload["delta"].(string)
-	if delta == "" {
+	messageID := evString(payload, "messageID", "messageId", "message_id")
+	if c.mustStash(messageID) {
+		c.pending = append(c.pending, pendingFrame{typ: "message.part.delta", payload: payload})
 		return
 	}
-	messageID := evString(payload, "messageID", "messageId", "message_id")
 	if !c.accepted(messageID) {
+		return
+	}
+	c.applyPartDelta(payload)
+}
+
+// applyPartDelta folds one delta whose ownership is settled (known
+// assistant, empty id, or flushed from pending).
+func (c *turnCollector) applyPartDelta(payload map[string]any) {
+	delta, _ := payload["delta"].(string)
+	if delta == "" {
 		return
 	}
 	field := evString(payload, "field")
@@ -231,6 +332,24 @@ func (c *turnCollector) onPartDelta(payload map[string]any) {
 }
 
 func (c *turnCollector) onPartUpdated(payload map[string]any) {
+	part := evMap(payload, "part")
+	if part == nil {
+		part = payload
+	}
+	messageID := evString(part, "messageID", "messageId", "message_id")
+	if c.mustStash(messageID) {
+		c.pending = append(c.pending, pendingFrame{typ: "message.part.updated", payload: payload})
+		return
+	}
+	if !c.accepted(messageID) {
+		return
+	}
+	c.applyPartUpdated(payload)
+}
+
+// applyPartUpdated folds one snapshot whose ownership is settled
+// (known assistant, empty id, or flushed from pending).
+func (c *turnCollector) applyPartUpdated(payload map[string]any) {
 	part := evMap(payload, "part")
 	if part == nil {
 		part = payload
@@ -314,6 +433,12 @@ func (c *turnCollector) joinParts(parts map[string]string) string {
 }
 
 func (c *turnCollector) result() (text, reasoning, finishReason string) {
+	// No assistant was ever announced: held frames cannot be
+	// classified, so apply them unfiltered (legacy behaviour for
+	// servers that stream parts without message.updated). On the
+	// streaming path this forwards them just before the final
+	// chunk; on the non-streaming path they join the transcript.
+	c.flushPending("", true)
 	text = c.joinParts(c.textParts)
 	if text == "" {
 		text = strings.Join(c.deltaText, "")
@@ -453,6 +578,33 @@ type eventTurnParams struct {
 	releaseAll      func()
 }
 
+// writeStreamChunk writes one SSE chunk to the caller pipe without
+// letting a non-reading caller wedge the turn goroutine. io.Pipe is
+// synchronous: a plain pw.Write blocks until the caller reads, so a
+// caller that never reads (and never closes) would hold the turn
+// goroutine — and with it the conversation lock and the event
+// subscription — past budget expiry, because consumeEventTurn only
+// observes ctx between frames. Racing the write against ctx.Done()
+// (the generation-budget context, which also fires on parent
+// cancellation) guarantees expiry unblocks the turn regardless of
+// caller behaviour; the abandoned write itself is released when the
+// turn goroutine's deferred pw.Close runs (a blocked io.Pipe write
+// fails with ErrClosedPipe on close) and its result goes to the
+// buffered done channel, so the helper exits instead of leaking.
+func writeStreamChunk(ctx context.Context, pw *io.PipeWriter, b []byte) error {
+	done := make(chan error, 1)
+	go func() {
+		_, err := pw.Write(b)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func streamChunkBytes(id string, created int64, model string, delta map[string]interface{}, finish *string) []byte {
 	chunk := map[string]interface{}{
 		"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
@@ -538,7 +690,7 @@ func (p *Provider) finishEventTurn(args eventTurnParams) (io.ReadCloser, bool, i
 		if c.forwardErr != nil {
 			return
 		}
-		if _, err := pw.Write(streamChunkBytes(chatID, created0, args.respModel, delta, nil)); err != nil {
+		if err := writeStreamChunk(args.ctx, pw, streamChunkBytes(chatID, created0, args.respModel, delta, nil)); err != nil {
 			c.forwardErr = err
 		}
 	}
@@ -568,9 +720,18 @@ func (p *Provider) finishEventTurn(args eventTurnParams) (io.ReadCloser, bool, i
 	)
 	args.markTransferred()
 	ownedByGoroutine = true
+	// Deferred execution is registration-reversed: pw.Close (EOF
+	// for the caller), then unsubscribe, then releaseAll. The
+	// unsubscribe-before-lock-release order matters: the next turn
+	// of this conversation may subscribe and prompt the moment the
+	// lock frees, and it must never be able to receive a frame
+	// broadcast for this turn. (The collector's pending-frame
+	// gating covers the residual window where the shared reader
+	// dispatches a late post-idle frame only after the next turn
+	// has already subscribed.)
 	go func() {
-		defer args.unsubscribe()
 		defer args.releaseAll()
+		defer args.unsubscribe()
 		defer pw.Close()
 		status, err := p.consumeEventTurn(args.ctx, args.parentCtx, args.budget, args.deadline, args.sessionID, args.sub.ch, c)
 		if err != nil {
@@ -584,7 +745,7 @@ func (p *Provider) finishEventTurn(args eventTurnParams) (io.ReadCloser, bool, i
 					"error": map[string]interface{}{"message": err.Error(), "type": "upstream_error", "code": status},
 				}
 				if eb, mErr := json.Marshal(errObj); mErr == nil {
-					_, _ = pw.Write(append(append([]byte("data: "), eb...), "\n\n"...))
+					_ = writeStreamChunk(args.ctx, pw, append(append([]byte("data: "), eb...), "\n\n"...))
 				}
 			}
 			return
@@ -595,8 +756,8 @@ func (p *Provider) finishEventTurn(args eventTurnParams) (io.ReadCloser, bool, i
 			finalDelta["role"] = "assistant"
 			finalDelta["content"] = ""
 		}
-		_, _ = pw.Write(streamChunkBytes(chatID, created0, args.respModel, finalDelta, &finish))
-		_, _ = pw.Write([]byte("data: [DONE]\n\n"))
+		_ = writeStreamChunk(args.ctx, pw, streamChunkBytes(chatID, created0, args.respModel, finalDelta, &finish))
+		_ = writeStreamChunk(args.ctx, pw, []byte("data: [DONE]\n\n"))
 	}()
 	return pr, true, http.StatusOK, nil
 }

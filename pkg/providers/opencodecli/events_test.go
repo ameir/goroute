@@ -60,6 +60,7 @@ type fakeEventService struct {
 	eventStatus       int  // !=0: /api/event answers this status
 	eventHang         bool // accept /api/event, never send anything
 	readyByHeartbeat  bool // first frame is a `: heartbeat` comment
+	v1Framing         bool // emit v1 `properties` frames instead of v2 `data`
 	connectedDelay    time.Duration
 	promptAsyncStatus int // !=0: prompt_async answers this status, no script runs
 
@@ -251,10 +252,16 @@ func (f *fakeEventService) emit(sessionID, typ string, data map[string]any) {
 	if _, ok := data["sessionID"]; !ok {
 		data["sessionID"] = sessionID
 	}
-	frame := map[string]any{
-		"id":   fmt.Sprintf("evt_%d", f.evtSeq.Add(1)),
-		"type": typ,
-		"data": data,
+	var frame map[string]any
+	if f.v1Framing {
+		// v1 server shape: {"type":..., "properties":{...}}.
+		frame = map[string]any{"type": typ, "properties": data}
+	} else {
+		frame = map[string]any{
+			"id":   fmt.Sprintf("evt_%d", f.evtSeq.Add(1)),
+			"type": typ,
+			"data": data,
+		}
 	}
 	eb, _ := json.Marshal(frame)
 	f.broadcast("data: " + string(eb) + "\n\n")
@@ -1181,6 +1188,425 @@ func TestEventPromptAsyncFailure(t *testing.T) {
 	creates, _, _, _ := fake.snapshot()
 	if creates != 2 {
 		t.Errorf("creates = %d, want 2 (failed prompt left nothing stored)", creates)
+	}
+	assertBusDrained(t, p)
+}
+
+// streamContentAndFinish drains a streaming body, returning the
+// concatenated delta content and the final chunk's finish_reason.
+func streamContentAndFinish(t *testing.T, body io.ReadCloser) (string, any) {
+	t.Helper()
+	defer body.Close()
+	data, err := io.ReadAll(body)
+	if err != nil {
+		t.Fatalf("read stream: %v", err)
+	}
+	var content strings.Builder
+	var finish any
+	for _, frame := range strings.Split(string(data), "\n\n") {
+		frame = strings.TrimSpace(frame)
+		if frame == "" || frame == "data: [DONE]" {
+			continue
+		}
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(frame, "data: ")), &obj); err != nil {
+			t.Fatalf("decode chunk %q: %v", frame, err)
+		}
+		ch := choiceOf(t, obj)
+		delta, _ := ch["delta"].(map[string]any)
+		if v, ok := delta["content"].(string); ok {
+			content.WriteString(v)
+		}
+		if ch["finish_reason"] != nil {
+			finish = ch["finish_reason"]
+		}
+	}
+	return content.String(), finish
+}
+
+// Slow-subscriber isolation (review nit 1): a subscriber that never
+// reads must not stall the shared SSE reader, so another session's
+// turn still completes well inside its own budget. The subscriber
+// channel is shrunk to 4 frames and the stalled session is flooded
+// with far more frames than that; with synchronous dispatch the
+// reader would block on the 5th frame and the healthy turn below
+// would ride out its whole budget (504).
+func TestEventSlowSubscriberDoesNotStallOtherSession(t *testing.T) {
+	shrinkEventSeams(t)
+	oldBuf := eventSubscriberBuffer
+	eventSubscriberBuffer = 4
+	t.Cleanup(func() { eventSubscriberBuffer = oldBuf })
+	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "5000")
+	srv, fake := newFakeEventService(t)
+	p := New("opencode-cli", srv.URL, "", nil)
+
+	// A subscriber on a session nobody ever turns on, whose channel
+	// is never read.
+	stalled, unsubStalled := p.events().subscribe("sess-stalled")
+	waitFor(t, "event stream connected", func() bool { return fake.connCountLocked() >= 1 })
+	for i := 0; i < 64; i++ {
+		fake.emitPartDelta("sess-stalled", "a-stalled", "p-stalled", "text", "x")
+	}
+	// The reader must have accepted the flood into the stalled
+	// subscriber's own queue (far beyond its 4-frame channel)
+	// instead of blocking on it.
+	waitFor(t, "stalled subscriber backlog to grow past its channel buffer", func() bool {
+		return stalled.queuedLen() >= 32
+	})
+
+	start := time.Now()
+	m := eventChatBody(t, p, cliReq(userMessages("hello")))
+	elapsed := time.Since(start)
+	msg, _ := choiceOf(t, m)["message"].(map[string]any)
+	if msg["content"] != "reply-1" {
+		t.Fatalf("healthy turn content = %v, want reply-1", msg["content"])
+	}
+	if elapsed > 3*time.Second {
+		t.Errorf("healthy turn took %s behind a stalled subscriber, want << its 5s budget", elapsed)
+	}
+	unsubStalled()
+	assertBusDrained(t, p)
+}
+
+// Never-read streaming caller (review nit 2): the caller holds the
+// body without reading or closing it. The turn goroutine blocks in
+// the pipe write; when the generation budget expires it must still
+// release the subscription and the conversation lock (proved by a
+// follow-up turn on the same conversation completing) instead of
+// leaking all three indefinitely.
+func TestEventStreamingNeverReadReleasesAtBudget(t *testing.T) {
+	shrinkEventSeams(t)
+	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "600")
+	srv, fake := newFakeEventService(t)
+	gate := make(chan struct{})
+	var gateOnce sync.Once
+	t.Cleanup(func() { gateOnce.Do(func() { close(gate) }) })
+	entered := make(chan struct{})
+	var promptN atomic.Int32
+	fake.onPrompt = func(f *fakeEventService, sid, text string) {
+		if promptN.Add(1) == 1 {
+			f.emitMessageUpdated(sid, "a1", "assistant", "")
+			f.emitPartDelta(sid, "a1", "p1", "text", "Hel")
+			close(entered)
+			<-gate // turn never idles; only the budget can end it
+			return
+		}
+		f.emitAssistantTurn(sid, "a2", "reply-2", "stop")
+	}
+	p := New("opencode-cli", srv.URL, "", nil)
+
+	body, isStream, _, err := p.ChatCompletion(context.Background(), &providers.ChatRequest{
+		Model: "opencode/hy4-flash-free", Messages: userMessages("hello"), Stream: true,
+	})
+	if err != nil || !isStream {
+		body.Close()
+		t.Fatalf("streaming ChatCompletion stream=%v err=%v", isStream, err)
+	}
+	t.Cleanup(func() { body.Close() })
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first delta never reached the fake service")
+	}
+	// Deliberately never read or close body: the pipe write is now
+	// blocked. Budget expiry (~600ms) must unwind the turn anyway.
+	start := time.Now()
+	assertBusDrained(t, p)
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Errorf("turn released %s after the blocked write, want ~600ms budget", elapsed)
+	}
+	waitFor(t, "one interrupt on budget expiry", func() bool { return fake.interrupts.Load() == 1 })
+
+	// The conversation lock was released: a second turn on the same
+	// conversation proceeds and completes on the same session.
+	m := eventChatBody(t, p, cliReq(userMessages("hello", "again")))
+	msg, _ := choiceOf(t, m)["message"].(map[string]any)
+	if msg["content"] != "reply-2" {
+		t.Fatalf("follow-up turn content = %v, want reply-2 (lock/subscription leaked by turn 1)", msg["content"])
+	}
+	assertBusDrained(t, p)
+}
+
+// Free-limit mapping: a session.error whose error names the free
+// usage limit maps to 429, not the generic 502.
+func TestEventFreeLimitSessionErrorMaps429(t *testing.T) {
+	shrinkEventSeams(t)
+	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "5000")
+	srv, fake := newFakeEventService(t)
+	fake.onPrompt = func(f *fakeEventService, sid, text string) {
+		f.emitMessageUpdated(sid, "a1", "assistant", "")
+		f.emitPartDelta(sid, "a1", "p1", "text", "partial ")
+		f.emitSessionError(sid, map[string]any{
+			"name": "FreeUsageLimitError",
+			"data": map[string]any{"message": "free-limit: weekly free usage limit reached"},
+		})
+	}
+	p := New("opencode-cli", srv.URL, "", nil)
+
+	body, _, status, err := p.ChatCompletion(context.Background(), cliReq(userMessages("hello")))
+	if body != nil {
+		body.Close()
+		t.Fatal("free-limit session.error must not return a body")
+	}
+	if status != http.StatusTooManyRequests {
+		t.Errorf("status = %d, want 429 for free-limit (not generic 502)", status)
+	}
+	if err == nil || !strings.Contains(err.Error(), "free-limit") {
+		t.Fatalf("err = %v, want the free-limit message surfaced", err)
+	}
+	waitFor(t, "one interrupt", func() bool { return fake.interrupts.Load() == 1 })
+	assertBusDrained(t, p)
+}
+
+// parseTurnErrorValue status mapping table: free-limit variants,
+// explicit-status precedence, rate-limit/quota, no-route, generic.
+func TestParseTurnErrorValueMapping(t *testing.T) {
+	cases := []struct {
+		name string
+		val  any
+		want int
+	}{
+		{"free-limit in message", map[string]any{"message": "free-limit exceeded"}, http.StatusTooManyRequests},
+		{"free usage limit in data.message", map[string]any{"name": "APIError", "data": map[string]any{"message": "Free usage limit reached"}}, http.StatusTooManyRequests},
+		{"freeusagelimit in name", map[string]any{"name": "FreeUsageLimitError", "data": map[string]any{"message": "boom"}}, http.StatusTooManyRequests},
+		{"rate limit", map[string]any{"message": "rate limit hit"}, http.StatusTooManyRequests},
+		{"quota", map[string]any{"message": "quota exhausted"}, http.StatusTooManyRequests},
+		{"explicit statusCode passthrough", map[string]any{"data": map[string]any{"message": "x", "statusCode": float64(429)}}, http.StatusTooManyRequests},
+		{"explicit status beats free-limit text", map[string]any{"message": "free-limit", "status": float64(503)}, http.StatusServiceUnavailable},
+		{"no-route name", map[string]any{"name": "provider.no-route"}, http.StatusNotFound},
+		{"model unavailable", map[string]any{"message": "model unavailable"}, http.StatusNotFound},
+		{"generic", map[string]any{"message": "boom failed"}, http.StatusBadGateway},
+		{"string error", "boom failed", http.StatusBadGateway},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status, _, ok := parseTurnErrorValue(tc.val)
+			if !ok {
+				t.Fatalf("parseTurnErrorValue(%v) not ok", tc.val)
+			}
+			if status != tc.want {
+				t.Errorf("status = %d, want %d", status, tc.want)
+			}
+		})
+	}
+}
+
+// tool_calls derivation from the event path: a tool part seen during
+// the turn (even with a later finish=stop) yields
+// finish_reason=tool_calls.
+func TestEventToolCallsFinishReason(t *testing.T) {
+	shrinkEventSeams(t)
+	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "5000")
+	srv, fake := newFakeEventService(t)
+	fake.onPrompt = func(f *fakeEventService, sid, text string) {
+		f.emitMessageUpdated(sid, "a1", "assistant", "")
+		f.emitPartUpdated(sid, "a1", "tp1", "tool", "")
+		f.emitPartDelta(sid, "a1", "p1", "text", "after-tool")
+		f.emitMessageUpdated(sid, "a1", "assistant", "stop")
+		f.emitIdle(sid)
+	}
+	p := New("opencode-cli", srv.URL, "", nil)
+
+	m := eventChatBody(t, p, cliReq(userMessages("hello")))
+	ch := choiceOf(t, m)
+	msg, _ := ch["message"].(map[string]any)
+	if msg["content"] != "after-tool" {
+		t.Fatalf("content = %v, want after-tool", msg["content"])
+	}
+	if ch["finish_reason"] != "tool_calls" {
+		t.Fatalf("finish_reason = %v, want tool_calls (a tool part was seen)", ch["finish_reason"])
+	}
+	assertBusDrained(t, p)
+}
+
+// derivedFinishReason precedence table (unit pin for the above).
+func TestDerivedFinishReason(t *testing.T) {
+	cases := []struct {
+		finish  string
+		sawTool bool
+		want    string
+	}{
+		{"stop", true, "tool_calls"},
+		{"", true, "tool_calls"},
+		{"length", true, "tool_calls"},
+		{"tool_calls", false, "tool_calls"},
+		{"tool_call", false, "tool_calls"},
+		{"length", false, "length"},
+		{"max_tokens", false, "length"},
+		{"stop", false, "stop"},
+		{"", false, "stop"},
+	}
+	for _, tc := range cases {
+		if got := derivedFinishReason(tc.finish, tc.sawTool); got != tc.want {
+			t.Errorf("derivedFinishReason(%q, %v) = %q, want %q", tc.finish, tc.sawTool, got, tc.want)
+		}
+	}
+}
+
+// v1 `properties` framing end-to-end (previously parse-level only):
+// a full turn carried entirely in v1 frames collects correctly.
+func TestEventV1PropertiesFramingEndToEnd(t *testing.T) {
+	shrinkEventSeams(t)
+	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "5000")
+	srv, fake := newFakeEventService(t)
+	fake.v1Framing = true
+	p := New("opencode-cli", srv.URL, "", nil)
+
+	m := eventChatBody(t, p, cliReq(userMessages("hello")))
+	ch := choiceOf(t, m)
+	msg, _ := ch["message"].(map[string]any)
+	if msg["content"] != "reply-1" {
+		t.Fatalf("v1-framed content = %v, want reply-1", msg["content"])
+	}
+	if ch["finish_reason"] != "stop" {
+		t.Fatalf("v1-framed finish_reason = %v, want stop", ch["finish_reason"])
+	}
+	_, prompts, syncPrompts, _ := fake.snapshot()
+	if len(prompts) != 1 || len(syncPrompts) != 0 {
+		t.Fatalf("prompts=%v syncPrompts=%v, want one prompt_async post only", prompts, syncPrompts)
+	}
+	assertBusDrained(t, p)
+}
+
+// Post-idle late frames: frames the service emits for the previous
+// turn AFTER session.idle (delta and snapshot, both naming the old
+// assistant message) must not contaminate the next turn on the same
+// session — whether they land in the old turn's still-registered
+// subscription or race into the new turn's collector before its
+// assistant is announced. Turn 1 is streaming so the
+// unsubscribe/lock-release handoff window is exercised too.
+func TestEventPostIdleLateFrameDoesNotContaminateNextTurn(t *testing.T) {
+	shrinkEventSeams(t)
+	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "10000")
+	srv, fake := newFakeEventService(t)
+	var promptN atomic.Int32
+	fake.onPrompt = func(f *fakeEventService, sid, text string) {
+		if promptN.Add(1) == 1 {
+			f.emitMessageUpdated(sid, "a1", "assistant", "")
+			f.emitPartDelta(sid, "a1", "p1", "text", "reply-1")
+			f.emitMessageUpdated(sid, "a1", "assistant", "stop")
+			f.appendAssistant(sid, "reply-1")
+			f.emitIdle(sid)
+			// Late frames for the finished turn, emitted after
+			// idle on the same stream.
+			f.emitPartDelta(sid, "a1", "p1", "text", "LATE")
+			f.emitPartUpdated(sid, "a1", "p1", "text", "LATE-SNAPSHOT")
+			return
+		}
+		f.emitAssistantTurn(sid, "a2", "reply-2", "stop")
+	}
+	p := New("opencode-cli", srv.URL, "", nil)
+
+	body, isStream, _, err := p.ChatCompletion(context.Background(), &providers.ChatRequest{
+		Model: "opencode/hy4-flash-free", Messages: userMessages("hello"), Stream: true,
+	})
+	if err != nil || !isStream {
+		if body != nil {
+			body.Close()
+		}
+		t.Fatalf("turn 1 stream=%v err=%v", isStream, err)
+	}
+	content1, _ := streamContentAndFinish(t, body)
+	if content1 != "reply-1" {
+		t.Fatalf("turn 1 content = %q, want reply-1 (no late frames)", content1)
+	}
+
+	m := eventChatBody(t, p, cliReq(userMessages("hello", "again")))
+	msg, _ := choiceOf(t, m)["message"].(map[string]any)
+	if msg["content"] != "reply-2" {
+		t.Fatalf("turn 2 content = %v, want reply-2 only (late post-idle frames must not contaminate)", msg["content"])
+	}
+	assertBusDrained(t, p)
+}
+
+// Collector-level pin for the post-idle window: an old-turn delta /
+// snapshot arriving before the new turn's assistant announcement is
+// discarded; the new turn's own early delta (arriving before its
+// announcement, naming the announced-next id) still counts; and a
+// legacy turn that never announces an assistant still collects its
+// parts via the result()-time flush.
+func TestTurnCollectorLateAndEarlyFrames(t *testing.T) {
+	feed := func(c *turnCollector, typ string, payload map[string]any) {
+		c.handle(eventFrame{Type: typ, Payload: payload, SessionID: "s"})
+	}
+
+	var forwarded []string
+	c := newTurnCollector(func(s string) { forwarded = append(forwarded, s) }, nil)
+	// Previous turn's late frames (old assistant id, unannounced).
+	feed(c, "message.part.delta", map[string]any{"messageID": "a-old", "partID": "p-old", "field": "text", "delta": "LATE"})
+	feed(c, "message.part.updated", map[string]any{"part": map[string]any{"id": "p-old", "type": "text", "text": "LATE-SNAPSHOT", "messageID": "a-old"}})
+	// This turn's genuine early delta, beating its announcement.
+	feed(c, "message.part.delta", map[string]any{"messageID": "a-new", "partID": "p-new", "field": "text", "delta": "fresh"})
+	feed(c, "message.updated", map[string]any{"info": map[string]any{"id": "a-new", "role": "assistant", "finish": "stop"}})
+	text, _, _ := c.result()
+	if text != "fresh" {
+		t.Fatalf("text = %q, want %q (late frames discarded, early delta kept)", text, "fresh")
+	}
+	if joined := strings.Join(forwarded, ""); joined != "fresh" {
+		t.Fatalf("forwarded = %q, want %q exactly once", joined, "fresh")
+	}
+
+	// Legacy: no assistant ever announced.
+	c2 := newTurnCollector(nil, nil)
+	feed(c2, "message.part.delta", map[string]any{"messageID": "a-x", "partID": "p-x", "field": "text", "delta": "legacy-"})
+	feed(c2, "message.part.delta", map[string]any{"messageID": "a-x", "partID": "p-x", "field": "text", "delta": "text"})
+	text2, _, _ := c2.result()
+	if text2 != "legacy-text" {
+		t.Fatalf("legacy text = %q, want legacy-text (unannounced flush)", text2)
+	}
+}
+
+// Snapshot non-prefix rewrite (intentional, pinned): a server that
+// replaces already-emitted part text wholesale re-emits the full
+// snapshot to streaming callers (append-only SSE cannot retract),
+// while the collected result is exactly the latest snapshot.
+func TestTurnCollectorSnapshotRewrite(t *testing.T) {
+	var forwarded []string
+	c := newTurnCollector(func(s string) { forwarded = append(forwarded, s) }, nil)
+	feed := func(typ string, payload map[string]any) {
+		c.handle(eventFrame{Type: typ, Payload: payload, SessionID: "s"})
+	}
+	feed("message.updated", map[string]any{"info": map[string]any{"id": "a1", "role": "assistant"}})
+	feed("message.part.delta", map[string]any{"messageID": "a1", "partID": "p1", "field": "text", "delta": "Hello"})
+	feed("message.part.updated", map[string]any{"part": map[string]any{"id": "p1", "type": "text", "text": "Goodbye", "messageID": "a1"}})
+	text, _, _ := c.result()
+	if text != "Goodbye" {
+		t.Fatalf("result = %q, want latest snapshot %q", text, "Goodbye")
+	}
+	if joined := strings.Join(forwarded, ""); joined != "HelloGoodbye" {
+		t.Fatalf("streamed = %q, want %q (full snapshot re-emitted on rewrite)", joined, "HelloGoodbye")
+	}
+}
+
+// Same rewrite behaviour observed end-to-end by a streaming caller.
+func TestEventSnapshotRewriteStreamingReemits(t *testing.T) {
+	shrinkEventSeams(t)
+	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "5000")
+	srv, fake := newFakeEventService(t)
+	fake.onPrompt = func(f *fakeEventService, sid, text string) {
+		f.emitMessageUpdated(sid, "a1", "assistant", "")
+		f.emitPartDelta(sid, "a1", "p1", "text", "Hello")
+		f.emitPartUpdated(sid, "a1", "p1", "text", "Goodbye") // non-prefix rewrite
+		f.emitMessageUpdated(sid, "a1", "assistant", "stop")
+		f.emitIdle(sid)
+	}
+	p := New("opencode-cli", srv.URL, "", nil)
+
+	body, isStream, _, err := p.ChatCompletion(context.Background(), &providers.ChatRequest{
+		Model: "opencode/hy4-flash-free", Messages: userMessages("hello"), Stream: true,
+	})
+	if err != nil || !isStream {
+		if body != nil {
+			body.Close()
+		}
+		t.Fatalf("stream=%v err=%v", isStream, err)
+	}
+	content, finish := streamContentAndFinish(t, body)
+	if content != "HelloGoodbye" {
+		t.Fatalf("streamed content = %q, want %q (rewrite re-emits full snapshot)", content, "HelloGoodbye")
+	}
+	if finish != "stop" {
+		t.Fatalf("finish = %v, want stop", finish)
 	}
 	assertBusDrained(t, p)
 }

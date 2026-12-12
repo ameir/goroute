@@ -57,7 +57,85 @@ type eventBus struct {
 
 type eventSubscriber struct {
 	ch   chan eventFrame
-	done chan struct{} // closed on unsubscribe, unblocks a dispatch send
+	done chan struct{} // closed on unsubscribe, unblocks the delivery send
+
+	// mu guards queue/head/closed; cond signals queue growth (enqueue)
+	// and shutdown (unsubscribe). The queue is this subscriber's own
+	// unbounded backlog: the shared reader only ever appends here
+	// (see enqueue), so a stalled consumer can never block delivery
+	// to any other session. The backlog's lifetime is bounded by the
+	// owning turn's generation budget / unsubscribe, which is what
+	// keeps an unbounded queue safe here.
+	mu     sync.Mutex
+	cond   *sync.Cond
+	queue  []eventFrame
+	head   int
+	closed bool
+}
+
+// enqueue appends frame to the subscriber's own queue. It never
+// blocks (beyond the brief mutex hold), so the shared SSE reader is
+// independent of every subscriber's consumption speed. It reports
+// false once the subscriber has been closed.
+func (s *eventSubscriber) enqueue(frame eventFrame) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.queue = append(s.queue, frame)
+	s.cond.Signal()
+	return true
+}
+
+// shutdown wakes the delivery goroutine so it exits and discards any
+// queued backlog. Idempotent; called from the unsubscribe closure.
+func (s *eventSubscriber) shutdown() {
+	s.mu.Lock()
+	s.closed = true
+	s.cond.Broadcast()
+	s.mu.Unlock()
+}
+
+// queuedLen reports frames still waiting in the subscriber's own
+// queue (not yet handed to ch). Tests use it to prove the reader
+// kept accepting frames for a stalled subscriber.
+func (s *eventSubscriber) queuedLen() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.queue) - s.head
+}
+
+// run is the per-subscriber delivery goroutine: it forwards the
+// subscriber's queue onto ch in order, blocking only this
+// subscriber's delivery — never the shared reader and never any
+// other subscriber — while its consumer is stalled.
+func (s *eventSubscriber) run() {
+	for {
+		s.mu.Lock()
+		for len(s.queue) == s.head && !s.closed {
+			s.cond.Wait()
+		}
+		if s.closed {
+			// Unsubscribe discards the backlog: the owning turn is
+			// over, so no consumer remains for these frames.
+			s.mu.Unlock()
+			return
+		}
+		frame := s.queue[s.head]
+		s.queue[s.head] = eventFrame{} // release the payload promptly
+		s.head++
+		if s.head == len(s.queue) {
+			s.queue = s.queue[:0]
+			s.head = 0
+		}
+		s.mu.Unlock()
+		select {
+		case s.ch <- frame:
+		case <-s.done:
+			return
+		}
+	}
 }
 
 // eventFrame is one parsed SSE data frame. Payload is the frame's
@@ -136,6 +214,8 @@ func (b *eventBus) subscribe(sessionID string) (*eventSubscriber, func()) {
 		ch:   make(chan eventFrame, eventSubscriberBuffer),
 		done: make(chan struct{}),
 	}
+	sub.cond = sync.NewCond(&sub.mu)
+	go sub.run()
 	b.mu.Lock()
 	set := b.subs[sessionID]
 	if set == nil {
@@ -159,6 +239,7 @@ func (b *eventBus) subscribe(sessionID string) (*eventSubscriber, func()) {
 				}
 			}
 			close(sub.done)
+			sub.shutdown()
 			if len(b.subs) == 0 {
 				b.stopLoopLocked()
 			}
@@ -398,7 +479,7 @@ func (b *eventBus) consume(gen int, ctx context.Context, body io.Reader) {
 			switch {
 			case trimmed == "":
 				if len(dataLines) > 0 {
-					b.handleFrame(gen, ctx, dataLines)
+					b.handleFrame(gen, dataLines)
 					dataLines = nil
 				}
 			case strings.HasPrefix(trimmed, "data:"):
@@ -414,7 +495,7 @@ func (b *eventBus) consume(gen int, ctx context.Context, body io.Reader) {
 	}
 }
 
-func (b *eventBus) handleFrame(gen int, ctx context.Context, dataLines []string) {
+func (b *eventBus) handleFrame(gen int, dataLines []string) {
 	raw := strings.Join(dataLines, "\n")
 	var m map[string]any
 	if json.Unmarshal([]byte(raw), &m) != nil {
@@ -425,14 +506,23 @@ func (b *eventBus) handleFrame(gen int, ctx context.Context, dataLines []string)
 		b.setConnected(gen)
 		return
 	}
-	b.dispatch(gen, ctx, frame)
+	b.dispatch(gen, frame)
 }
 
-// dispatch delivers a frame to every subscriber of its session. A
+// dispatch hands a frame to every subscriber of its session. A
 // terminal frame without a session id is delivered only when exactly
 // one session has subscribers, so concurrent turns can never be
 // terminated by each other's idle/error frames.
-func (b *eventBus) dispatch(gen int, ctx context.Context, frame eventFrame) {
+//
+// Delivery is a non-blocking enqueue onto each subscriber's own
+// queue (see eventSubscriber.enqueue): this runs on the shared SSE
+// reader goroutine, and a slow or stalled consumer must never hold
+// it up — otherwise one stuck session would stall every other
+// session's turns until their budgets fire. Each subscriber's
+// delivery goroutine absorbs the backpressure privately, and no
+// frame (terminal or otherwise) is ever dropped on this path, so
+// delta-only turns still reconstruct their full text.
+func (b *eventBus) dispatch(gen int, frame eventFrame) {
 	b.mu.Lock()
 	targets := b.subs[frame.SessionID]
 	if frame.SessionID == "" && (frame.Type == "session.idle" || frame.Type == "session.error") && len(b.subs) == 1 {
@@ -452,12 +542,7 @@ func (b *eventBus) dispatch(gen int, ctx context.Context, frame eventFrame) {
 	b.mu.Unlock()
 
 	for _, sub := range subs {
-		select {
-		case sub.ch <- frame:
-		case <-sub.done:
-		case <-ctx.Done():
-			return
-		}
+		sub.enqueue(frame)
 	}
 }
 
