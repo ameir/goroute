@@ -48,6 +48,11 @@ type Provider struct {
 	// locksMu guards convLocks (per-conversation turn serialization).
 	locksMu   sync.Mutex
 	convLocks map[string]*convLock
+
+	// busMu guards bus (the shared /api/event subscriber, see
+	// eventbus.go); lazily created like sess.
+	busMu sync.Mutex
+	bus   *eventBus
 }
 
 // New creates the provider. baseURL/key may be blank (auto mode) or the
@@ -357,7 +362,26 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 	parentCtx := ctx
 	budget := providers.OpenCodeCLIGenerationTimeout()
 	ctx, cancel := context.WithTimeout(parentCtx, budget)
-	defer cancel()
+	// transferred is set (by this goroutine, before spawning) when a
+	// streaming event turn hands lock/budget ownership to its
+	// goroutine; the deferred release below then stands down.
+	// releaseAll runs exactly once (sync.Once) whether invoked here
+	// via defer or by that goroutine: it cancels the budget context
+	// and, once the conversation lock is acquired below, releases it.
+	transferred := false
+	releaseConvFn := func() {}
+	var releaseOnce sync.Once
+	releaseAll := func() {
+		releaseOnce.Do(func() {
+			cancel()
+			releaseConvFn()
+		})
+	}
+	defer func() {
+		if !transferred {
+			releaseAll()
+		}
+	}()
 	deadline := time.Now().Add(budget)
 
 	// 1. Derive the model identity and the full flattened prompt. Both
@@ -429,7 +453,11 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 		}
 		return nil, false, http.StatusGatewayTimeout, generationTimeoutError(budget)
 	}
-	defer releaseConv()
+	// The deferred releaseAll (registered above) now also releases
+	// the conversation lock. It runs after the abandoned-miss
+	// cleanup defer below (LIFO), so a never-accepted fresh session
+	// is still deleted while this conversation is serialized.
+	releaseConvFn = releaseConv
 
 	sessionID := ""
 	fresh := false
@@ -568,12 +596,56 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 		crossModel = false
 	}
 
-	// 4. Send the prompt (full history on a miss or a cross-model
-	// reuse, only the appended delta on a verified same-model hit)
-	// and wait for the agent loop to finish.
-	// The prompt response may be empty/streamed, so don't JSON-decode
-	// it; the assistant reply is read from the message list afterward
-	// using the `after` watermark from step 2.
+	// 4. Preferred path: subscribe to the shared /api/event stream
+	// for this session, wait until it is live (server.connected or
+	// a first heartbeat — the service does not replay, so the
+	// prompt must not be posted before this), then POST
+	// prompt_async and collect the turn from pushed events until
+	// session.idle/session.error (see eventturn.go). This has no
+	// message-list window, so long-lived reused sessions cannot
+	// outgrow it the way the poll's limit=200 list can.
+	//
+	// Fallback: a 404 from /api/event (service too old for the
+	// endpoint) unsubscribes and runs the legacy synchronous
+	// prompt + /wait + message poll below, unchanged. A ready
+	// timeout or budget expiry before the stream goes live fails
+	// the turn (interrupt + unsubscribe) instead of hanging.
+	bus := p.events()
+	sub, unsubscribe := bus.subscribe(sessionID)
+	switch outcome := bus.waitReady(ctx); outcome {
+	case readyConnected:
+		return p.finishEventTurn(eventTurnParams{
+			ctx: ctx, parentCtx: parentCtx, budget: budget, deadline: deadline,
+			sessionID: sessionID, promptToSend: promptToSend, fullPrompt: prompt,
+			modelSpec: modelSpec, respModel: respModel, stream: req.Stream,
+			convKey: convKey, sub: sub, unsubscribe: unsubscribe,
+			promptSent:      &promptSent,
+			markTransferred: func() { transferred = true },
+			releaseAll:      releaseAll,
+		})
+	case readyUnavailable:
+		unsubscribe()
+	case readyTimeout:
+		unsubscribe()
+		p.abortSession(sessionID)
+		return nil, false, http.StatusGatewayTimeout, fmt.Errorf("opencode: event stream not ready within %s: %w", eventReadyTimeout(), context.DeadlineExceeded)
+	default: // readyCtxDone
+		unsubscribe()
+		if status, exp, ok := generationCtxError(parentCtx, ctx, budget, deadline); ok {
+			p.abortSession(sessionID)
+			return nil, false, status, exp
+		}
+		p.abortSession(sessionID)
+		return nil, false, http.StatusGatewayTimeout, generationTimeoutError(budget)
+	}
+
+	// 4b. Poll fallback (event stream unavailable): send the prompt
+	// (full history on a miss or a cross-model reuse, only the
+	// appended delta on a verified same-model hit) and wait for the
+	// agent loop to finish. The prompt response may be
+	// empty/streamed, so don't JSON-decode it; the assistant reply
+	// is read from the message list afterward using the `after`
+	// watermark from step 2.
 	if code, err := p.do(ctx, http.MethodPost, "/api/session/"+sessionID+"/prompt", map[string]interface{}{"text": promptToSend}, nil); err != nil || code >= 300 {
 		if status, exp, ok := generationCtxError(parentCtx, ctx, budget, deadline); ok {
 			p.abortSession(sessionID)

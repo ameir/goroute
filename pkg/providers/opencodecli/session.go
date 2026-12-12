@@ -37,8 +37,12 @@ import (
 // session created, full flattened history sent). The same GET yields
 // this turn's poll baselines (newest created time and message count):
 // messages at or before them belong to earlier turns and are ignored
-// by this turn's error/reply extraction. How the prompt is sent then
-// depends on the model:
+// by this turn's error/reply extraction on the poll-fallback path.
+// The event-stream path ignores the baselines (subscribe-before-
+// prompt plus per-session fan-out already scopes the turn); the
+// check is kept because it is the only verified liveness probe for
+// a stored session and the fallback poll still needs its baselines.
+// How the prompt is sent then depends on the model:
 //
 //   - same model as stored: the exact prefix/delta rule — the new
 //     flattened prompt must have the exact text last sent to that
@@ -226,10 +230,12 @@ func (p *Provider) acquireConversation(ctx context.Context, key string) (release
 // listing its messages (the endpoint returns 404 for a dead session).
 // On success it also returns this turn's baselines into the session's
 // history: the greatest message created time (ms) currently present
-// (0 for an empty list) and the current message count. The poll that
-// follows only considers messages past both baselines, so earlier
+// (0 for an empty list) and the current message count. The poll
+// fallback only considers messages past both baselines, so earlier
 // turns' replies and error rows — including any without a timestamp —
-// cannot leak into this turn.
+// cannot leak into this turn. The event path needs no baselines but
+// keeps the call: it is the reuse liveness probe, and skipping it
+// would leave the fallback without them.
 func (p *Provider) sessionExists(ctx context.Context, sessionID string) (exists bool, watermark int64, count int) {
 	var raw json.RawMessage
 	code, err := p.do(ctx, http.MethodGet, "/api/session/"+url.PathEscape(sessionID)+"/message?order=asc&limit=200", nil, &raw)
