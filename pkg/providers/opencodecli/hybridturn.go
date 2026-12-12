@@ -1,6 +1,7 @@
 package opencodecli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -405,14 +406,19 @@ func (p *Provider) finishHybridTurn(args eventTurnParams) (body io.ReadCloser, s
 	// acceptance itself and deletes an abandoned fresh session if
 	// the prompt POST fails.
 	*args.promptSent = true
+	// Deferred 200 (see streamGate in eventturn.go): chunks are
+	// enqueued into the gate, a pump forwards them to the pipe,
+	// and the classification below (committed vs pre-content
+	// failure) happens in awaitCommit before this caller returns.
 	pr, pw := io.Pipe()
+	gate := newStreamGate(args.ctx, pw)
 	var c *turnCollector
 	firstChunk := true
 	writeDelta := func(delta map[string]interface{}) {
 		if c.forwardErr != nil {
 			return
 		}
-		if err := writeStreamChunk(args.ctx, pw, streamChunkBytes(chatID, created0, args.respModel, delta, nil)); err != nil {
+		if err := gate.enqueue(streamChunkBytes(chatID, created0, args.respModel, delta, nil), true, false); err != nil {
 			c.forwardErr = err
 		}
 	}
@@ -449,27 +455,35 @@ func (p *Provider) finishHybridTurn(args eventTurnParams) (body io.ReadCloser, s
 		}
 		writeDelta(d)
 	}
-	args.markTransferred()
-	ownedByGoroutine = true
 	spawnPrompt()
+	// Deferred execution is registration-reversed: unsubscribe,
+	// then releaseAll, then promptCancel, then turnDone. The pump
+	// (not this goroutine) closes pw once the queue has drained,
+	// and the goroutine waits for the pump before its defers run
+	// so releaseAll's context cancel can never truncate chunks
+	// still being forwarded.
+	turnDone := make(chan struct{})
+	go gate.pump()
 	go func() {
+		defer close(turnDone)
 		defer promptCancel()
 		defer args.releaseAll()
 		defer args.unsubscribe()
-		defer pw.Close()
 		out, safetyText := p.runBlockingConsume(args, c, promptDone, promptCancel, recordAccepted)
 		if out.err != nil {
 			if args.fresh && !acceptedFlag.Load() {
 				p.deleteSession(args.sessionID)
 			}
-			if c.forwardErr == nil {
-				errObj := map[string]interface{}{
-					"error": map[string]interface{}{"message": out.err.Error(), "type": "upstream_error", "code": out.status},
-				}
-				if eb, mErr := json.Marshal(errObj); mErr == nil {
-					_ = writeStreamChunk(args.ctx, pw, append(append([]byte("data: "), eb...), "\n\n"...))
-				}
+			if c.forwardErr == nil && gate.hasContent() {
+				// Already committed: exactly one in-band
+				// error frame, then [DONE].
+				_ = gate.enqueue(streamErrorFrameBytes(out.status, out.err), false, true)
+				_ = gate.enqueue([]byte("data: [DONE]\n\n"), false, true)
 			}
+			// Before any content nothing is enqueued: the
+			// waiter returns the real status instead.
+			gate.finish(streamOutcome{status: out.status, err: out.err})
+			<-gate.pumpDone
 			return
 		}
 		text, _, finish := c.result()
@@ -482,8 +496,32 @@ func (p *Provider) finishHybridTurn(args eventTurnParams) (body io.ReadCloser, s
 			finalDelta["role"] = "assistant"
 			finalDelta["content"] = ""
 		}
-		_ = writeStreamChunk(args.ctx, pw, streamChunkBytes(chatID, created0, args.respModel, finalDelta, &finish))
-		_ = writeStreamChunk(args.ctx, pw, []byte("data: [DONE]\n\n"))
+		_ = gate.enqueue(streamChunkBytes(chatID, created0, args.respModel, finalDelta, &finish), false, true)
+		_ = gate.enqueue([]byte("data: [DONE]\n\n"), false, true)
+		gate.finish(streamOutcome{status: http.StatusOK})
+		<-gate.pumpDone
 	}()
+	committed, outcome := gate.awaitCommit()
+	if !committed {
+		// Terminal failure before any content (session error,
+		// prompt non-2xx, budget expiry): real status, JSON
+		// error body, isStream=false — drain the turn
+		// goroutine first so its cleanup (fresh-session
+		// deletion, unsubscribe, lock release) has happened
+		// before this caller returns the error.
+		_ = pr.Close()
+		<-turnDone
+		st := outcome.status
+		if st == 0 {
+			st = http.StatusBadGateway
+		}
+		err := outcome.err
+		if err == nil {
+			err = fmt.Errorf("opencode: stream failed with status %d", st)
+		}
+		return io.NopCloser(bytes.NewReader(streamErrorBody(st, err))), false, false, st, nil
+	}
+	args.markTransferred()
+	ownedByGoroutine = true
 	return pr, true, false, http.StatusOK, nil
 }

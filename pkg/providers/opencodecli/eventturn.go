@@ -1,6 +1,7 @@
 package opencodecli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -1063,6 +1065,213 @@ func writeStreamChunk(ctx context.Context, pw *io.PipeWriter, b []byte) error {
 	}
 }
 
+// streamErrorBody renders the JSON error object used both as the
+// pre-content HTTP error body and inside the post-commit SSE error
+// frame: {"error":{"code":N,"message":...,"type":"upstream_error"}}.
+func streamErrorBody(status int, err error) []byte {
+	if status == 0 {
+		status = http.StatusBadGateway
+	}
+	msg := "upstream error"
+	if err != nil {
+		msg = err.Error()
+	}
+	b, _ := json.Marshal(map[string]interface{}{
+		"error": map[string]interface{}{"message": msg, "type": "upstream_error", "code": status},
+	})
+	return b
+}
+
+func streamErrorFrameBytes(status int, err error) []byte {
+	return append(append([]byte("data: "), streamErrorBody(status, err)...), "\n\n"...)
+}
+
+// streamOutcome is a streaming turn's terminal result, handed to
+// the gate's waiter (the ChatCompletion caller) exactly once.
+type streamOutcome struct {
+	status int
+	err    error
+	// committed records whether any meaningful content (a text or
+	// reasoning delta, or a tool-call chunk) had been enqueued
+	// before the terminal outcome. Computed by finish under the
+	// gate lock, so it is authoritative even when the waiter wakes
+	// on the outcome channel rather than the first-content signal.
+	committed bool
+}
+
+// streamGate defers the HTTP status decision of a streaming turn
+// until the turn is known to produce content.
+//
+// The turn goroutine enqueues SSE chunks into the gate (never
+// blocking: the caller has not returned the pipe yet, so nobody
+// could read it) and a pump goroutine forwards queued chunks to the
+// pipe in order. The ChatCompletion caller waits in awaitCommit for
+// the first meaningful chunk (first content/reasoning delta or
+// tool-call chunk) OR the terminal outcome:
+//
+//   - content first (or a successful terminal): the 200 is
+//     committed and the caller returns the stream; a later failure
+//     is signalled in-band (one error frame, then [DONE]).
+//   - terminal failure before any content: nothing was ever
+//     written to the pipe, so the caller returns the real non-2xx
+//     status with a JSON error body (isStream=false) and the
+//     router/proxy fail over exactly as for a non-streaming
+//     upstream error.
+//
+// The queue is unbounded but lives only for the turn (bounded by
+// the generation budget); the pump applies the budget context to
+// ordinary pipe writes (via writeStreamChunk), so a caller that
+// never reads still unwinds at expiry exactly as the direct-write
+// version did, and a pump write failure is reported back through
+// enqueue so the collector aborts the turn on the next frame
+// (forwardErr). Terminal chunks (the finish chunk, the error
+// frame, [DONE]) are the exception: they are written without the
+// budget context, because a budget expiry is often the very reason
+// the turn ended — racing those writes against the already-expired
+// budget context would drop the error frame/[DONE] the client is
+// waiting on. A terminal write therefore blocks only until the
+// reader consumes it or closes the pipe (both finite, normal
+// stream-teardown events).
+type streamGate struct {
+	ctx context.Context
+	pw  *io.PipeWriter
+
+	mu       sync.Mutex
+	queue    []gateChunk
+	closed   bool
+	content  bool
+	sinkErr  error
+	notify   chan struct{}
+	first    chan struct{}
+	result   chan streamOutcome
+	pumpDone chan struct{}
+}
+
+type gateChunk struct {
+	b        []byte
+	terminal bool
+}
+
+func newStreamGate(ctx context.Context, pw *io.PipeWriter) *streamGate {
+	return &streamGate{
+		ctx:      ctx,
+		pw:       pw,
+		notify:   make(chan struct{}, 1),
+		first:    make(chan struct{}),
+		result:   make(chan streamOutcome, 1),
+		pumpDone: make(chan struct{}),
+	}
+}
+
+// enqueue appends one SSE chunk. content marks the first meaningful
+// frames (text/reasoning deltas, tool-call chunks) that commit the
+// 200; terminal marks the turn's final chunks (finish chunk, error
+// frame, [DONE]), which the pump delivers without racing the budget
+// context. It returns the pump's first write error once the pipe
+// sink has failed, mirroring the old direct-write forwardErr signal.
+func (g *streamGate) enqueue(b []byte, content, terminal bool) error {
+	g.mu.Lock()
+	if g.sinkErr != nil {
+		err := g.sinkErr
+		g.mu.Unlock()
+		return err
+	}
+	if g.closed {
+		g.mu.Unlock()
+		return nil
+	}
+	g.queue = append(g.queue, gateChunk{b: b, terminal: terminal})
+	if content && !g.content {
+		g.content = true
+		close(g.first)
+	}
+	g.mu.Unlock()
+	select {
+	case g.notify <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (g *streamGate) hasContent() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.content
+}
+
+// finish closes the queue to new chunks and delivers the terminal
+// outcome to the waiter. Called by the turn goroutine after every
+// chunk (including any terminal error/finish frames) is enqueued.
+func (g *streamGate) finish(outcome streamOutcome) {
+	g.mu.Lock()
+	outcome.committed = g.content
+	g.closed = true
+	g.mu.Unlock()
+	select {
+	case g.notify <- struct{}{}:
+	default:
+	}
+	g.result <- outcome
+}
+
+// awaitCommit blocks the ChatCompletion caller until the first
+// meaningful chunk or the terminal outcome, reporting whether the
+// 200 may be committed. A successful terminal outcome always
+// commits (an empty but successful stream still ends with the
+// finish chunk and [DONE]); a failure commits only when content
+// preceded it.
+func (g *streamGate) awaitCommit() (bool, streamOutcome) {
+	select {
+	case <-g.first:
+		return true, streamOutcome{}
+	case out := <-g.result:
+		return out.committed || out.err == nil, out
+	}
+}
+
+// pump forwards queued chunks to the pipe in order and closes the
+// writer when the queue is closed and drained (or on the first
+// write failure, recording sinkErr for the turn goroutine).
+func (g *streamGate) pump() {
+	defer close(g.pumpDone)
+	defer g.pw.Close()
+	for {
+		g.mu.Lock()
+		for len(g.queue) == 0 && !g.closed {
+			g.mu.Unlock()
+			<-g.notify
+			g.mu.Lock()
+		}
+		if len(g.queue) == 0 {
+			g.mu.Unlock()
+			return
+		}
+		chunk := g.queue[0]
+		g.queue[0] = gateChunk{}
+		g.queue = g.queue[1:]
+		if len(g.queue) == 0 {
+			g.queue = g.queue[:0]
+		}
+		g.mu.Unlock()
+		// Ordinary chunks race the budget context (a stalled
+		// reader unwinds at expiry); terminal chunks must be
+		// delivered even when the budget is what ended the turn,
+		// so they block only on the reader / pipe close.
+		writeCtx := g.ctx
+		if chunk.terminal {
+			writeCtx = context.Background()
+		}
+		if err := writeStreamChunk(writeCtx, g.pw, chunk.b); err != nil {
+			g.mu.Lock()
+			if g.sinkErr == nil {
+				g.sinkErr = err
+			}
+			g.mu.Unlock()
+			return
+		}
+	}
+}
+
 func streamChunkBytes(id string, created int64, model string, delta map[string]interface{}, finish *string) []byte {
 	chunk := map[string]interface{}{
 		"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
@@ -1121,6 +1330,13 @@ func (p *Provider) finishEventTurn(args eventTurnParams) (body io.ReadCloser, st
 	if code, err := p.do(args.ctx, http.MethodPost, "/api/session/"+url.PathEscape(args.sessionID)+"/prompt_async", map[string]interface{}{"text": args.promptToSend}, nil); err != nil || code >= 300 {
 		if status, exp, ok := generationCtxError(args.parentCtx, args.ctx, args.budget, args.deadline); ok {
 			p.abortSession(args.sessionID)
+			if args.stream {
+				// No content can have been emitted yet: surface
+				// the real status with a JSON body (no stream
+				// was ever committed), like every other
+				// pre-content streaming failure.
+				return io.NopCloser(bytes.NewReader(streamErrorBody(status, exp))), false, false, status, nil
+			}
 			return nil, false, false, status, exp
 		}
 		if code == http.StatusNotFound || code == http.StatusMethodNotAllowed {
@@ -1137,7 +1353,14 @@ func (p *Provider) finishEventTurn(args eventTurnParams) (body io.ReadCloser, st
 			p.settleHybridPrompt(fmt.Sprintf("POST prompt_async (status %d)", code))
 			return nil, false, true, 0, nil
 		}
-		return nil, false, false, codeOr(code, http.StatusBadGateway), fmt.Errorf("opencode: prompt failed: %v", err)
+		promptErr := fmt.Errorf("opencode: prompt failed: %v", err)
+		if args.stream {
+			// Pre-content failure (see the budget branch
+			// above): real status, JSON body, no stream.
+			st := codeOr(code, http.StatusBadGateway)
+			return io.NopCloser(bytes.NewReader(streamErrorBody(st, promptErr))), false, false, st, nil
+		}
+		return nil, false, false, codeOr(code, http.StatusBadGateway), promptErr
 	}
 	setAccepted()
 
@@ -1165,17 +1388,25 @@ func (p *Provider) finishEventTurn(args eventTurnParams) (body io.ReadCloser, st
 		return io.NopCloser(strings.NewReader(string(eb))), false, false, http.StatusOK, nil
 	}
 
-	// Streaming: hand the pipe to the caller now; the goroutine
-	// below owns the turn, the subscription, the conversation lock
-	// and the budget cancel until the turn terminates.
+	// Streaming: the 200 is deferred (see streamGate). The turn
+	// goroutine below enqueues chunks into the gate and a pump
+	// forwards them to the pipe; this caller blocks in awaitCommit
+	// until the first meaningful chunk or the terminal outcome.
+	// Only then is ownership of the turn, the subscription, the
+	// conversation lock and the budget cancel transferred to the
+	// goroutine (committed stream), or — for a failure before any
+	// content — reclaimed here with the turn goroutine fully
+	// drained (turnDone) so the real non-2xx status can be
+	// returned with a JSON error body and failover can happen.
 	pr, pw := io.Pipe()
+	gate := newStreamGate(args.ctx, pw)
 	var c *turnCollector
 	firstChunk := true
 	writeDelta := func(delta map[string]interface{}) {
 		if c.forwardErr != nil {
 			return
 		}
-		if err := writeStreamChunk(args.ctx, pw, streamChunkBytes(chatID, created0, args.respModel, delta, nil)); err != nil {
+		if err := gate.enqueue(streamChunkBytes(chatID, created0, args.respModel, delta, nil), true, false); err != nil {
 			c.forwardErr = err
 		}
 	}
@@ -1211,36 +1442,41 @@ func (p *Provider) finishEventTurn(args eventTurnParams) (body io.ReadCloser, st
 		}
 		writeDelta(d)
 	}
-	args.markTransferred()
-	ownedByGoroutine = true
-	// Deferred execution is registration-reversed: pw.Close (EOF
-	// for the caller), then unsubscribe, then releaseAll. The
+	// Deferred execution is registration-reversed: unsubscribe,
+	// then releaseAll, then turnDone. The
 	// unsubscribe-before-lock-release order matters: the next turn
 	// of this conversation may subscribe and prompt the moment the
 	// lock frees, and it must never be able to receive a frame
 	// broadcast for this turn. (The collector's pending-frame
 	// gating covers the residual window where the shared reader
 	// dispatches a late post-idle frame only after the next turn
-	// has already subscribed.)
+	// has already subscribed.) The pump (not this goroutine) closes
+	// pw once the queue has drained, and the goroutine waits for
+	// the pump before its defers run so releaseAll's context
+	// cancel can never truncate chunks still being forwarded.
+	turnDone := make(chan struct{})
+	go gate.pump()
 	go func() {
+		defer close(turnDone)
 		defer args.releaseAll()
 		defer args.unsubscribe()
-		defer pw.Close()
 		status, err := p.consumeEventTurn(args.ctx, args.parentCtx, args.budget, args.deadline, args.sessionID, args.sub.ch, c)
 		if err != nil {
-			if c.forwardErr == nil {
-				// The caller is still reading: surface the
-				// failure in-band as one SSE error frame
-				// (the 200 was already returned, so failover
-				// is no longer possible; the session has
-				// already been interrupted where required).
-				errObj := map[string]interface{}{
-					"error": map[string]interface{}{"message": err.Error(), "type": "upstream_error", "code": status},
-				}
-				if eb, mErr := json.Marshal(errObj); mErr == nil {
-					_ = writeStreamChunk(args.ctx, pw, append(append([]byte("data: "), eb...), "\n\n"...))
-				}
+			if c.forwardErr == nil && gate.hasContent() {
+				// Content already began, so the 200 is
+				// committed and failover is no longer
+				// possible: surface the failure in-band
+				// as exactly one SSE error frame followed
+				// by [DONE] so clients terminate cleanly
+				// (the session has already been interrupted
+				// where required).
+				_ = gate.enqueue(streamErrorFrameBytes(status, err), false, true)
+				_ = gate.enqueue([]byte("data: [DONE]\n\n"), false, true)
 			}
+			// Before any content nothing is enqueued: the
+			// waiter returns the real status instead.
+			gate.finish(streamOutcome{status: status, err: err})
+			<-gate.pumpDone
 			return
 		}
 		_, _, finish := c.result()
@@ -1250,8 +1486,34 @@ func (p *Provider) finishEventTurn(args eventTurnParams) (body io.ReadCloser, st
 			finalDelta["role"] = "assistant"
 			finalDelta["content"] = ""
 		}
-		_ = writeStreamChunk(args.ctx, pw, streamChunkBytes(chatID, created0, args.respModel, finalDelta, &finish))
-		_ = writeStreamChunk(args.ctx, pw, []byte("data: [DONE]\n\n"))
+		_ = gate.enqueue(streamChunkBytes(chatID, created0, args.respModel, finalDelta, &finish), false, true)
+		_ = gate.enqueue([]byte("data: [DONE]\n\n"), false, true)
+		gate.finish(streamOutcome{status: http.StatusOK})
+		<-gate.pumpDone
 	}()
+	committed, outcome := gate.awaitCommit()
+	if !committed {
+		// Terminal failure before any content reached the
+		// pipe: return the real status with a JSON error
+		// body (isStream=false), exactly like a non-streaming
+		// upstream error, so the router fails over. The turn
+		// goroutine has already signalled; wait for it to
+		// finish releasing the subscription and lock (its
+		// defers are idempotent with this caller's, so the
+		// deferred unsubscribe/release below are no-ops).
+		_ = pr.Close()
+		<-turnDone
+		st := outcome.status
+		if st == 0 {
+			st = http.StatusBadGateway
+		}
+		err := outcome.err
+		if err == nil {
+			err = fmt.Errorf("opencode: stream failed with status %d", st)
+		}
+		return io.NopCloser(bytes.NewReader(streamErrorBody(st, err))), false, false, st, nil
+	}
+	args.markTransferred()
+	ownedByGoroutine = true
 	return pr, true, false, http.StatusOK, nil
 }
