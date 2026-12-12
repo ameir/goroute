@@ -11,25 +11,30 @@ import (
 // The free-tier gate keys on the TLS ClientHello (see pkg/netx/utls.go for
 // the evidence and the exact Bun-shaped spec). This file is only the
 // provider-side switch and client selection; the transport itself lives in
-// pkg/netx and everything here defaults to off.
+// pkg/netx.
 //
-// Opt-in, evaluated once at provider construction (like the proxy
-// assignment in netx.NewTransport and the harness loading), either of:
+// ENABLED BY DEFAULT. Without the Bun-shaped hello the free lane cannot
+// pass the upstream gate at all, so impersonation is the sane default for
+// the anonymous free lane. It can be turned off per provider or globally:
 //
-//   - provider config header:  x-goroute-tls-fingerprint: bun
-//     ("1" and "true" are also accepted; any other value means off). The
-//     header is reserved config-only, like x-goroute-harness-* — it is
+//   - provider config header:  x-goroute-tls-fingerprint: off
+//     ("0", "false" and "stock" also disable; "bun", "1" and "true" enable).
+//     The header is reserved config-only, like x-goroute-harness-* — it is
 //     stripped at construction and never sent upstream.
-//   - environment:             GOROUTE_OPENCODE_TLS_IMPERSONATE=1
-//     ("true" also accepted)
+//   - environment:             GOROUTE_OPENCODE_TLS_IMPERSONATE=0
+//     ("false" and "stock" also accepted)
+//
+// Resolution order: an explicit header value wins; otherwise an explicit
+// environment value; otherwise impersonation is on. Evaluated once at
+// provider construction, like the proxy assignment in netx.NewTransport.
 //
 // When enabled, free-lane requests (isFreeLaneModel) that are anonymous
 // (Bearer public — isAnonymousKey) go through the uTLS transport. Every
 // authenticated request (configured API key or local OAuth credential)
 // keeps the stock Go transport, as do all non-free-lane calls (models,
 // embeddings, credential refresh) and every other provider. When the
-// switch is off, no free-lane client exists and the selection below
-// always returns the original stock client, so behaviour is unchanged.
+// switch is explicitly off, no free-lane client exists and the selection
+// below always returns the original stock client.
 const (
 	// TLSFingerprintHeader is the reserved provider-config header that
 	// opts a provider into TLS fingerprint impersonation.
@@ -40,23 +45,31 @@ const (
 	TLSImpersonateEnv = "GOROUTE_OPENCODE_TLS_IMPERSONATE"
 )
 
-// tlsImpersonateValue reports whether a switch value ("bun", "1", "true")
-// enables impersonation.
-func tlsImpersonateValue(v string) bool {
+// tlsImpersonateValue reports whether an explicit switch value enables or
+// disables impersonation. It returns (enabled, explicit): explicit is false
+// when the value is empty or unrecognised, so the caller can fall through to
+// the next source instead of silently changing the default.
+func tlsImpersonateValue(v string) (enabled, explicit bool) {
 	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "bun", "1", "true":
-		return true
+	case "bun", "1", "true", "on", "yes":
+		return true, true
+	case "0", "false", "off", "no", "stock", "go", "none":
+		return false, true
 	}
-	return false
+	return false, false
 }
 
-// tlsImpersonateEnabled resolves the construction-time opt-in from the
-// provider's config headers and the environment.
+// tlsImpersonateEnabled resolves whether TLS fingerprint impersonation is on
+// for this provider. Impersonation is the default; an explicit provider
+// header or GOROUTE_OPENCODE_TLS_IMPERSONATE value overrides it, header first.
 func tlsImpersonateEnabled(headers map[string]string) bool {
-	if tlsImpersonateValue(headerValue(headers, TLSFingerprintHeader)) {
-		return true
+	if enabled, explicit := tlsImpersonateValue(headerValue(headers, TLSFingerprintHeader)); explicit {
+		return enabled
 	}
-	return tlsImpersonateValue(os.Getenv(TLSImpersonateEnv))
+	if enabled, explicit := tlsImpersonateValue(os.Getenv(TLSImpersonateEnv)); explicit {
+		return enabled
+	}
+	return true
 }
 
 // inferenceClient returns the client for one inference call: the uTLS

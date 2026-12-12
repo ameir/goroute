@@ -32,6 +32,8 @@ var expectedProviderBunCiphers = []uint16{
 	0x009c, 0x009d, 0x002f, 0x0035,
 }
 
+// TestTLSImpersonateSwitchParsing pins the per-provider header switch,
+// including the default: with no header and no env value, impersonation is on.
 func TestTLSImpersonateSwitchParsing(t *testing.T) {
 	t.Setenv(TLSImpersonateEnv, "")
 
@@ -43,9 +45,13 @@ func TestTLSImpersonateSwitchParsing(t *testing.T) {
 		{"BUN", true},
 		{"1", true},
 		{"true", true},
+		{"on", true},
 		{"off", false},
 		{"0", false},
-		{"", false},
+		{"false", false},
+		{"stock", false},
+		// No header at all and no env: impersonation is the default.
+		{"", true},
 	}
 	for _, tc := range cases {
 		headers := map[string]string{}
@@ -67,6 +73,12 @@ func TestTLSImpersonateSwitchParsing(t *testing.T) {
 }
 
 func TestTLSImpersonateEnvSwitch(t *testing.T) {
+	t.Setenv(TLSImpersonateEnv, "")
+	provDefault := NewProvider("opencode", "https://opencode.ai/inference/openai/v1", "", nil)
+	if !provDefault.tlsImpersonate || provDefault.freeClient == nil {
+		t.Error("default (no env, no header) must enable the free-lane client")
+	}
+
 	t.Setenv(TLSImpersonateEnv, "1")
 	prov := NewProvider("opencode", "https://opencode.ai/inference/openai/v1", "", nil)
 	if !prov.tlsImpersonate || prov.freeClient == nil {
@@ -111,9 +123,14 @@ func TestInferenceClientSelection(t *testing.T) {
 		}
 	}
 
-	off := NewProvider("opencode", "https://opencode.ai/inference/openai/v1", "", nil)
+	off := NewProvider("opencode", "https://opencode.ai/inference/openai/v1", "", map[string]string{
+		TLSFingerprintHeader: "off",
+	})
+	if off.tlsImpersonate || off.freeClient != nil {
+		t.Fatal("explicit off header must suppress the free-lane client")
+	}
 	if got := off.inferenceClient(true, true); got != off.client {
-		t.Error("switch off: free+anon must use the stock client (unchanged behaviour)")
+		t.Error("switch off: free+anon must use the stock client")
 	}
 }
 
@@ -267,17 +284,55 @@ func TestFreeLaneUsesUTLSHelloWhenEnabled(t *testing.T) {
 	}
 }
 
-// TestFreeLaneUsesStockHelloWhenSwitchOff is the no-behaviour-change
-// proof: with the switch off there is no free client, and the free-lane
-// request reaches the server with Go's stock hello.
+// TestFreeLaneUsesUTLSHelloByDefault proves impersonation is the default:
+// no header, no env value, anonymous free-lane chat still sends the Bun hello.
+func TestFreeLaneUsesUTLSHelloByDefault(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv(TLSImpersonateEnv, "")
+	baseURL, cap, lastAuth := startProviderCaptureServer(t)
+
+	prov := NewProvider("opencode", baseURL, "", nil)
+	if !prov.tlsImpersonate || prov.freeClient == nil {
+		t.Fatal("default construction must build the free-lane uTLS client")
+	}
+	trustLocalTLS(prov)
+	prov.SetHarness("SYS", []interface{}{map[string]interface{}{"type": "function", "name": "edit"}})
+
+	body, _, status, err := prov.ChatCompletion(context.Background(), freeChatRequest())
+	if err != nil {
+		t.Fatalf("ChatCompletion: %v", err)
+	}
+	io.Copy(io.Discard, body)
+	body.Close()
+	if status != http.StatusOK {
+		t.Fatalf("status = %d, want 200", status)
+	}
+	if *lastAuth != "Bearer public" {
+		t.Fatalf("Authorization = %q, want Bearer public", *lastAuth)
+	}
+	hellos := cap.all()
+	if len(hellos) == 0 {
+		t.Fatal("capture server saw no ClientHello")
+	}
+	last := hellos[len(hellos)-1]
+	if !reflect.DeepEqual(last.ciphers, expectedProviderBunCiphers) {
+		t.Errorf("default free-lane hello ciphers = %x, want Bun list %x", last.ciphers, expectedProviderBunCiphers)
+	}
+}
+
+// TestFreeLaneUsesStockHelloWhenSwitchOff proves the escape hatch: with the
+// switch explicitly off there is no free client, and the free-lane request
+// reaches the server with Go's stock hello.
 func TestFreeLaneUsesStockHelloWhenSwitchOff(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv(TLSImpersonateEnv, "")
 	baseURL, cap, _ := startProviderCaptureServer(t)
 
-	prov := NewProvider("opencode", baseURL, "", nil)
+	prov := NewProvider("opencode", baseURL, "", map[string]string{
+		TLSFingerprintHeader: "off",
+	})
 	if prov.freeClient != nil {
-		t.Fatal("freeClient built despite switch off")
+		t.Fatal("freeClient built despite explicit switch off")
 	}
 	trustLocalTLS(prov)
 	prov.SetHarness("SYS", []interface{}{map[string]interface{}{"type": "function", "name": "edit"}})
