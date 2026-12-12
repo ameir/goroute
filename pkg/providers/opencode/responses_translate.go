@@ -155,7 +155,7 @@ func (p *Provider) doResponses(req *providers.ChatRequest) (io.ReadCloser, bool,
 	httpReq.Header.Set("Accept", "text/event-stream")
 	p.applyHeaders(httpReq, key, sessionID, orgID)
 
-	resp, err := p.client.Do(httpReq)
+	resp, err := p.inferenceClient(freeLane, isAnonymousKey(key)).Do(httpReq)
 	if err != nil {
 		return nil, false, http.StatusBadGateway, err
 	}

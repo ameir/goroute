@@ -281,6 +281,12 @@ type Provider struct {
 	localCred   localOpenCodeCredential
 	localCredAt time.Time
 	client      *http.Client
+	// tlsImpersonate/freeClient implement the opt-in TLS fingerprint
+	// impersonation for the anonymous free lane (see
+	// tls_fingerprint.go). freeClient is nil unless the switch was on at
+	// construction; both are immutable afterwards.
+	tlsImpersonate bool
+	freeClient     *http.Client
 	// uaOverridden records that the caller configured User-Agent, so the
 	// anonymous-lane CLI identity must not replace it.
 	uaOverridden bool
@@ -341,6 +347,11 @@ func NewProviderWithKeys(id, baseURL string, apiKeys []string, headers map[strin
 		}
 	}
 	wd, _ := os.Getwd()
+	transportOpts := netx.TransportOptions{
+		ProviderID:            id,
+		ResponseHeaderTimeout: 300 * time.Second,
+		IdleConnTimeout:       120 * time.Second,
+	}
 	p := &Provider{
 		id:           id,
 		baseURL:      baseURL,
@@ -352,19 +363,27 @@ func NewProviderWithKeys(id, baseURL string, apiKeys []string, headers map[strin
 		client: &http.Client{
 			// netx applies the configured proxy (global or per-provider) so a
 			// SOCKS5 egress hop needs no per-provider plumbing.
-			Transport: netx.NewTransport(netx.TransportOptions{
-				ProviderID:            id,
-				ResponseHeaderTimeout: 300 * time.Second,
-				IdleConnTimeout:       120 * time.Second,
-			}),
-			Timeout: 0,
+			Transport: netx.NewTransport(transportOpts),
+			Timeout:   0,
 		},
 	}
+	// Opt-in TLS fingerprint impersonation for the anonymous free lane
+	// only (see tls_fingerprint.go). Built eagerly so inferenceClient
+	// never has to race-construct a client; absent (nil) when off, in
+	// which case every call keeps the stock client above.
+	if tlsImpersonateEnabled(h) {
+		p.tlsImpersonate = true
+		p.freeClient = &http.Client{
+			Transport: netx.NewUTLSTransport(transportOpts),
+			Timeout:   0,
+		}
+	}
 	p.loadHarnessFromEnv()
-	// Reserved config-only keys: used to load harness files, never sent upstream.
+	// Reserved config-only keys: used to load harness files or select the
+	// TLS fingerprint, never sent upstream.
 	for k := range p.headers {
 		lk := strings.ToLower(k)
-		if lk == "x-goroute-harness-prompt-file" || lk == "x-goroute-harness-tools-file" {
+		if lk == "x-goroute-harness-prompt-file" || lk == "x-goroute-harness-tools-file" || lk == TLSFingerprintHeader {
 			delete(p.headers, k)
 		}
 	}
@@ -1032,7 +1051,7 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 		// anonymous requests the current genuine CLI identity.
 		p.applyHeaders(httpReq, key, sessionID, orgID)
 
-		resp, err := p.client.Do(httpReq)
+		resp, err := p.inferenceClient(freeLane, anonymous).Do(httpReq)
 		if err != nil {
 			lastErr = fmt.Errorf("upstream call failed: %w", err)
 			lastStatusCode = http.StatusBadGateway
@@ -1125,7 +1144,7 @@ func (p *Provider) AnthropicMessages(ctx context.Context, body []byte, incomingH
 	}
 	p.applyHeaders(httpReq, key, sessionID, orgID)
 
-	resp, err := p.client.Do(httpReq)
+	resp, err := p.inferenceClient(freeLane, isAnonymousKey(key)).Do(httpReq)
 	if err != nil {
 		return nil, false, http.StatusBadGateway, err
 	}
