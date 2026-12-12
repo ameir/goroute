@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -168,6 +169,21 @@ func (f *fakeOpenCodeService) handle(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				w.WriteHeader(http.StatusNotFound)
 				return
+			}
+			// Honour order/limit like the real service: sort
+			// first (desc = newest first), then take the
+			// first N. An asc&limit=200 read of a long
+			// session therefore truncates its newest rows,
+			// exactly as in production pre-fix.
+			if r.URL.Query().Get("order") == "desc" {
+				for i, j := 0, len(msgs)-1; i < j; i, j = i+1, j-1 {
+					msgs[i], msgs[j] = msgs[j], msgs[i]
+				}
+			}
+			if lim := r.URL.Query().Get("limit"); lim != "" {
+				if n, err := strconv.Atoi(lim); err == nil && n >= 0 && n < len(msgs) {
+					msgs = msgs[:n]
+				}
 			}
 			data := make([]map[string]any, 0, len(msgs))
 			for _, m := range msgs {

@@ -28,9 +28,11 @@ import (
 // emits; by default a turn echoes reply-N via the standard
 // message.updated -> message.part.delta -> session.idle sequence.
 //
-// The /message handler honours order=asc&limit=N like the real
-// service (first N rows), which is what makes the >200-row
-// long-session test meaningful for the poll path.
+// The /message handler honours order/limit like the real service
+// (sort first — desc is newest-first — then take the first N),
+// which is what makes the >200-row long-session tests meaningful
+// for the poll path: an asc&limit=200 read truncates the newest
+// rows of a long session, a desc read does not.
 type fakeEventService struct {
 	mu          sync.Mutex
 	nextID      int
@@ -40,6 +42,15 @@ type fakeEventService struct {
 	syncPrompts []fakePrompt // legacy /prompt posts
 	deletes     []string
 	pollReplyN  int
+	// messageQueries records every /message query string, in
+	// order, so tests can assert the provider pages from the
+	// newest rows (order=desc).
+	messageQueries []string
+	// syncPromptPad, when >0, makes the next legacy /prompt
+	// insert that many tool rows between the user row and the
+	// assistant reply (one-shot, cleared on use) — an agentic
+	// turn growing the session past the poll window mid-turn.
+	syncPromptPad int
 
 	interrupts atomic.Int32
 	// promptAsyncAttempts counts EVERY prompt_async POST, including
@@ -329,8 +340,11 @@ func (f *fakeEventService) handlePromptAsync(w http.ResponseWriter, r *http.Requ
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	f.promptAsyncAttempts.Add(1)
-	if f.promptAsyncStatus != 0 {
-		w.WriteHeader(f.promptAsyncStatus)
+	f.mu.Lock()
+	promptAsyncStatus := f.promptAsyncStatus
+	f.mu.Unlock()
+	if promptAsyncStatus != 0 {
+		w.WriteHeader(promptAsyncStatus)
 		_, _ = w.Write([]byte("prompt_async boom"))
 		return
 	}
@@ -377,6 +391,14 @@ func (f *fakeEventService) handleSyncPrompt(w http.ResponseWriter, r *http.Reque
 	f.syncPrompts = append(f.syncPrompts, fakePrompt{sessionID: id, text: body.Text})
 	f.clock += 1000
 	s.messages = append(s.messages, fakeSvcMessage{msgType: "user", created: f.clock, text: body.Text})
+	// One-shot mid-turn growth: tool rows between the user row
+	// and the reply, as an agentic turn would leave behind.
+	pad := f.syncPromptPad
+	f.syncPromptPad = 0
+	for i := 0; i < pad; i++ {
+		f.clock += 1000
+		s.messages = append(s.messages, fakeSvcMessage{msgType: "tool", created: f.clock, text: "tool-result"})
+	}
 	f.pollReplyN++
 	f.clock += 1000
 	s.messages = append(s.messages, fakeSvcMessage{msgType: "assistant", created: f.clock, text: fmt.Sprintf("reply-%d", f.pollReplyN)})
@@ -385,6 +407,7 @@ func (f *fakeEventService) handleSyncPrompt(w http.ResponseWriter, r *http.Reque
 
 func (f *fakeEventService) handleMessage(w http.ResponseWriter, r *http.Request, id string) {
 	f.mu.Lock()
+	f.messageQueries = append(f.messageQueries, r.URL.RawQuery)
 	s, ok := f.sessions[id]
 	var msgs []fakeSvcMessage
 	if ok {
@@ -394,6 +417,13 @@ func (f *fakeEventService) handleMessage(w http.ResponseWriter, r *http.Request,
 	if !ok {
 		w.WriteHeader(http.StatusNotFound)
 		return
+	}
+	// Sort first (desc = newest first), then limit — the real
+	// service's paging semantics.
+	if r.URL.Query().Get("order") == "desc" {
+		for i, j := 0, len(msgs)-1; i < j; i, j = i+1, j-1 {
+			msgs[i], msgs[j] = msgs[j], msgs[i]
+		}
 	}
 	if lim := r.URL.Query().Get("limit"); lim != "" {
 		if n, err := strconv.Atoi(lim); err == nil && n >= 0 && n < len(msgs) {
@@ -421,6 +451,29 @@ func (f *fakeEventService) seqs() (connected, prompt int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.firstConnectedSeq, f.promptSeq
+}
+
+// messageQueriesSnapshot returns every /message query seen so far.
+func (f *fakeEventService) messageQueriesSnapshot() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.messageQueries...)
+}
+
+// setSyncPromptPad arms the one-shot mid-turn tool-row padding for
+// the next legacy /prompt (see syncPromptPad).
+func (f *fakeEventService) setSyncPromptPad(n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.syncPromptPad = n
+}
+
+// setPromptAsyncStatus flips the fake's prompt_async behaviour
+// between turns (race-safe: the handler reads it under mu).
+func (f *fakeEventService) setPromptAsyncStatus(status int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.promptAsyncStatus = status
 }
 
 func (f *fakeEventService) connCountLocked() int {

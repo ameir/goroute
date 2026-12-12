@@ -42,6 +42,25 @@ import (
 // prompt plus per-session fan-out already scopes the turn); the
 // check is kept because it is the only verified liveness probe for
 // a stored session and the fallback poll still needs its baselines.
+//
+// Message-list reads page from the NEWEST rows (order=desc&limit=
+// messagePollLimit, reversed back to chronological order in memory):
+// sessions have no TTL and accumulate a user row, an assistant row
+// and a row per tool call/result on every turn, so an asc&limit=200
+// read returns the OLDEST 200 rows of a long session and truncates
+// the newest turn entirely (a stale prior reply, or an empty one).
+// Descending order is verified against the live 2.4.6 service.
+//
+// On top of that, a poll-settled provider applies a reuse size
+// guard: a stored session whose newest-window count reaches
+// reuseSizeThreshold is treated as a MISS (evicted, fresh session,
+// full history). The guard is poll-only — the event path has no
+// message-list window, so event-capable providers keep reusing
+// long sessions — and it bounds the risk if ordering ever
+// regresses, while keeping turns fast on huge sessions. A provider
+// that has not settled yet and degrades to the poll mid-turn is
+// covered by the descending read for that turn and by the guard
+// from the next turn on.
 // How the prompt is sent then depends on the model:
 //
 //   - same model as stored: the exact prefix/delta rule — the new
@@ -77,7 +96,7 @@ import (
 // prompt failure — synchronous, on the failing request itself), or
 // (b) the store drops its entry (LRU capacity eviction via the
 // store's onEvict callback, or explicit eviction on a miss — diverged/identical
-// same-model history, dead session, or failed model re-issue —
+// same-model history, dead session, size guard, or failed model re-issue —
 // launched in a goroutine so a mass idle-expiry prune cannot stall an
 // unrelated turn of a different conversation on dead-session deletes).
 type cliSessionEntry struct {
@@ -92,6 +111,29 @@ type cliSessionEntry struct {
 	sentHash string
 	sentLen  int
 }
+
+const (
+	// messagePollLimit is the page size for message-list reads
+	// (session verification and the poll loop). Reads request the
+	// NEWEST messagePollLimit rows (order=desc) and reverse them in
+	// memory, so a reused session that has outgrown the window
+	// still shows the current turn instead of its oldest rows.
+	messagePollLimit = 200
+
+	// reuseSizeThreshold bounds poll-path session reuse: a stored
+	// session whose newest-window message count reaches this many
+	// rows is treated as a MISS on the next turn (evicted, fresh
+	// service session, full history resent). 160 leaves 40 rows of
+	// headroom under the 200-row poll window for the user row, the
+	// assistant row(s) and any tool call/result rows a single turn
+	// adds, and keeps poll turns fast on huge sessions. The count
+	// is the newest-window length, so a session with more than 200
+	// rows reports 200 and trips the guard exactly as one with
+	// 160 does. Only providers settled on the poll path are
+	// guarded (see sessionExists/ChatCompletion): the event path
+	// has no such window.
+	reuseSizeThreshold = 160
+)
 
 func promptHash(s string) string {
 	sum := sha256.Sum256([]byte(s))
@@ -226,24 +268,147 @@ func (p *Provider) acquireConversation(ctx context.Context, key string) (release
 	}
 }
 
+// messageListPath is the message-list read shared by the reuse
+// probe and the poll loop: the newest messagePollLimit rows,
+// newest first (order=desc, verified supported by the live
+// service). Paging from the newest end is what keeps a long-lived
+// reused session's current turn visible once its history passes
+// the window; an asc read would return the oldest rows instead.
+func messageListPath(sessionID string) string {
+	return fmt.Sprintf("/api/session/%s/message?order=desc&limit=%d",
+		url.PathEscape(sessionID), messagePollLimit)
+}
+
 // sessionExists verifies that the service still holds sessionID by
 // listing its messages (the endpoint returns 404 for a dead session).
 // On success it also returns this turn's baselines into the session's
 // history: the greatest message created time (ms) currently present
-// (0 for an empty list) and the current message count. The poll
-// fallback only considers messages past both baselines, so earlier
-// turns' replies and error rows — including any without a timestamp —
-// cannot leak into this turn. The event path needs no baselines but
-// keeps the call: it is the reuse liveness probe, and skipping it
-// would leave the fallback without them.
+// (0 for an empty list) and the count of rows in the newest window
+// (the exact total when the session fits the window, otherwise
+// messagePollLimit — saturated, which is exactly what the reuse
+// size guard keys on). Because the read is newest-first, the
+// watermark is the true newest pre-turn row even for sessions far
+// longer than the window, where an asc read's watermark would be
+// stuck at the oldest window's end. The poll fallback only
+// considers messages past both baselines (translated into its
+// current window by effectivePollSkip), so earlier turns' replies
+// and error rows — including any without a timestamp in an
+// unsaturated window — cannot leak into this turn. The event path
+// needs no baselines but keeps the call: it is the reuse liveness
+// probe, and skipping it would leave the fallback without them.
 func (p *Provider) sessionExists(ctx context.Context, sessionID string) (exists bool, watermark int64, count int) {
 	var raw json.RawMessage
-	code, err := p.do(ctx, http.MethodGet, "/api/session/"+url.PathEscape(sessionID)+"/message?order=asc&limit=200", nil, &raw)
+	code, err := p.do(ctx, http.MethodGet, messageListPath(sessionID), nil, &raw)
 	if err != nil || code >= 300 {
 		return false, 0, 0
 	}
 	watermark, count = messageListBaselines(raw)
 	return true, watermark, count
+}
+
+// messageListElements returns the raw elements of a message-list
+// payload ({"data":[...]} or a bare array), preserving each element
+// byte-for-byte. ok is false when neither shape parses.
+func messageListElements(raw json.RawMessage) (elems []json.RawMessage, ok bool) {
+	var obj struct {
+		Data []json.RawMessage `json:"data"`
+	}
+	if json.Unmarshal(raw, &obj) == nil && obj.Data != nil {
+		return obj.Data, true
+	}
+	var arr []json.RawMessage
+	if json.Unmarshal(raw, &arr) == nil && arr != nil {
+		return arr, true
+	}
+	if unwrapped := unwrap(raw); string(unwrapped) != string(raw) {
+		return messageListElements(unwrapped)
+	}
+	return nil, false
+}
+
+// reverseDescMessageList rewrites a newest-first (order=desc)
+// message-list payload in chronological (ascending) order, so the
+// existing extractReplyFrom/extractErrorAfter baselines — written
+// for ascending lists — apply unchanged. Payloads that do not
+// parse, or hold fewer than two rows, are returned as-is.
+func reverseDescMessageList(raw json.RawMessage) json.RawMessage {
+	elems, ok := messageListElements(raw)
+	if !ok || len(elems) < 2 {
+		return raw
+	}
+	for i, j := 0, len(elems)-1; i < j; i, j = i+1, j-1 {
+		elems[i], elems[j] = elems[j], elems[i]
+	}
+	out, err := json.Marshal(map[string][]json.RawMessage{"data": elems})
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+// messageCreated returns a message row's time.created (ms).
+func messageCreated(e json.RawMessage) (int64, bool) {
+	var m struct {
+		Time *struct {
+			Created float64 `json:"created"`
+		} `json:"time"`
+	}
+	if json.Unmarshal(e, &m) != nil || m.Time == nil {
+		return 0, false
+	}
+	return int64(m.Time.Created), true
+}
+
+// effectivePollSkip translates the verification baselines (after =
+// pre-turn watermark+1, before = pre-turn newest-window count)
+// into the position baseline for a poll fetch. raw must already be
+// chronological (see reverseDescMessageList): the poll window is
+// the newest messagePollLimit rows, so when the window is saturated
+// the pre-turn rows still inside it are only its head — the
+// absolute pre-turn count no longer lines up with window positions
+// (using it raw would skip into the new turn's rows, or past them).
+// The boundary is therefore re-derived from the watermark: the
+// last row created before `after` is the last pre-turn row still
+// visible, and everything after it is this turn's. When no
+// pre-turn timestamped row remains in the window, the window
+// starts inside the new turn and nothing is skipped. In an
+// unsaturated window the whole history is visible and the
+// original count is exact — including for rows without a
+// timestamp, which the watermark cannot place.
+func effectivePollSkip(raw json.RawMessage, after int64, before int) int {
+	elems, ok := messageListElements(raw)
+	if !ok || len(elems) == 0 || before <= 0 {
+		return 0
+	}
+	if len(elems) < messagePollLimit {
+		if before < len(elems) {
+			return before
+		}
+		return len(elems)
+	}
+	lastPre := -1
+	hasNewTimestamped := false
+	for i, e := range elems {
+		created, has := messageCreated(e)
+		if !has {
+			continue
+		}
+		if created < after {
+			lastPre = i
+		} else {
+			hasNewTimestamped = true
+		}
+	}
+	if lastPre >= 0 {
+		return lastPre + 1
+	}
+	if hasNewTimestamped {
+		return 0
+	}
+	if before < len(elems) {
+		return before
+	}
+	return len(elems)
 }
 
 // messageListBaselines returns (greatest time.created in ms, message

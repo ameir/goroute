@@ -498,8 +498,10 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 	promptSent := false
 	// after/before are this turn's poll baselines into the session
 	// history: 0 on a fresh session, or (newest pre-existing created
-	// time + 1, pre-existing message count) on a verified hit, so
-	// earlier turns' replies/errors are ignored by the poll.
+	// time + 1, pre-existing newest-window count) on a verified
+	// hit, so earlier turns' replies/errors are ignored by the
+	// poll. The poll translates them into its current window with
+	// effectivePollSkip (see session.go).
 	after := int64(0)
 	before := 0
 	promptToSend := prompt
@@ -537,13 +539,27 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 		candidate := !sameModel || (prefixOK && delta != "")
 		if candidate {
 			if exists, watermark, count := p.sessionExists(ctx, entry.sessionID); exists {
-				sessionID = entry.sessionID
-				after = watermark + 1
-				before = count
-				reused = true
-				crossModel = !sameModel
-				if !crossModel {
-					promptToSend = delta
+				// Reuse size guard (poll path only): once the
+				// provider has settled on the message poll, a
+				// session at reuseSizeThreshold rows is a miss —
+				// evict it below and resend the full history on a
+				// fresh session. The descending poll read keeps
+				// the newest rows visible regardless, so this
+				// bounds the residual risk (e.g. a service that
+				// regresses to asc paging) and keeps turns fast;
+				// event-capable providers are not guarded because
+				// the event path has no message-list window.
+				if p.pollPath() && count >= reuseSizeThreshold {
+					log.Printf("[opencode-cli] session size guard: reused session has %d messages (threshold %d, poll window %d); replacing with fresh session", count, reuseSizeThreshold, messagePollLimit)
+				} else {
+					sessionID = entry.sessionID
+					after = watermark + 1
+					before = count
+					reused = true
+					crossModel = !sameModel
+					if !crossModel {
+						promptToSend = delta
+					}
 				}
 			} else if status, exp, ok := generationCtxError(parentCtx, ctx, budget, deadline); ok {
 				p.abortSession(entry.sessionID)
@@ -554,10 +570,10 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 			// than trusting a possibly-dead one.
 		}
 		if !reused {
-			// Diverged/identical same-model history, or a
-			// dead/unverifiable session: drop the entry. Eviction
-			// deletes the old service session best-effort in the
-			// background (~3s cap per delete).
+			// Diverged/identical same-model history, a
+			// dead/unverifiable session, or the size guard:
+			// drop the entry. Eviction deletes the old service
+			// session best-effort in the background (~3s cap).
 			p.sessions().Evict(convKey)
 		}
 	}
@@ -636,9 +652,9 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 	// does not replay, so the prompt must not be posted before
 	// this), then POST prompt_async and collect the turn from
 	// pushed events until session.idle/session.error (see
-	// eventturn.go). This has no message-list window, so
+	// eventturn.go). This has no message-list window at all, so
 	// long-lived reused sessions cannot outgrow it the way the
-	// poll's limit=200 list can.
+	// poll's newest-200 list (plus its reuse size guard) can.
 	//
 	// Capability order, settled once per provider (degradeToPoll):
 	// (a) prompt_async + /api/event when both work; (b) otherwise
@@ -752,16 +768,25 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 	pollCount := 0
 	for {
 		var msgRaw json.RawMessage
-		msgCode, _ := p.do(ctx, http.MethodGet, "/api/session/"+sessionID+"/message?order=asc&limit=200", nil, &msgRaw)
+		msgCode, _ := p.do(ctx, http.MethodGet, messageListPath(sessionID), nil, &msgRaw)
 		pollCount++
 		if pollCount == 1 || pollCount%10 == 0 {
 			log.Printf("[opencode-cli] poll %d for %s: status=%d", pollCount, req.Model, msgCode)
 		}
-		if st, emsg := extractErrorAfter(msgRaw, after, before); st != 0 {
+		// The read pages from the newest rows (order=desc);
+		// reverse it to chronological order and translate the
+		// verification baselines into this window's skip, so a
+		// session longer than the window still yields only this
+		// turn's reply/error — never a prior turn's (see
+		// session.go). Recomputed per poll: rows landing while
+		// the reply lags shift the window.
+		msgRaw = reverseDescMessageList(msgRaw)
+		skip := effectivePollSkip(msgRaw, after, before)
+		if st, emsg := extractErrorAfter(msgRaw, after, skip); st != 0 {
 			p.abortSession(sessionID)
 			return nil, false, st, fmt.Errorf("opencode: %s", emsg)
 		}
-		text = extractReplyFrom(msgRaw, after, before)
+		text = extractReplyFrom(msgRaw, after, skip)
 		if text != "" {
 			break
 		}
