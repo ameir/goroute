@@ -248,6 +248,32 @@ func (p *Provider) endpoint(ctx context.Context) (string, string, error) {
 	return ep.url, ep.password, nil
 }
 
+// runningEndpoint resolves ONLY an already-running service endpoint,
+// for cleanup work (session delete, interrupt). It never starts
+// anything: in auto mode it makes the single registration probe
+// (probeRegistration) and otherwise reports false, in which case the
+// caller skips silently -- a session on a service that is not running
+// is already gone with it. Contrast endpoint()/resolveLocalEndpoint
+// above, the normal request path (session create, prompt, poll,
+// event subscription), which DOES auto-start the service via
+// `opencode service start` when needed. An explicit URL is already a
+// pinned, known endpoint, so it is returned as-is (no probe, no
+// start possible on that path either).
+func (p *Provider) runningEndpoint(ctx context.Context) (url, password string, ok bool) {
+	if p.explicitURL != "" {
+		pw := p.explicitKey
+		if pw == "" {
+			pw = autoPasswordFor(p.explicitURL)
+		}
+		return p.explicitURL, pw, true
+	}
+	ep, found := probeRegistration(ctx)
+	if !found {
+		return "", "", false
+	}
+	return ep.url, ep.password, true
+}
+
 // autoPasswordFor resolves a password for an explicitly configured URL:
 // matching registration first (authoritative for the running service), then
 // the CLI env names, then the service config file.

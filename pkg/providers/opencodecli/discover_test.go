@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -309,6 +310,155 @@ func TestNonLoopbackRegistrationIgnored(t *testing.T) {
 	}
 	if url != "http://127.0.0.1:49517" || pw != "goodpw" {
 		t.Fatalf("got %q/%q", url, pw)
+	}
+}
+
+// Cleanup deletes must never START a service: with no registration
+// at all, deleteSession resolves only an already-running endpoint,
+// finds none, and returns silently -- no `service start`, no probe
+// traffic, no waiting on the 120s start timeout or the ready-wait.
+func TestCleanupDeleteWithoutServiceDoesNotStart(t *testing.T) {
+	setupDiscovery(t) // temp HOME, deliberately NO registration file
+
+	starts, probes := 0, 0
+	ocRunStart = func(ctx context.Context) (string, error) {
+		starts++
+		return "http://127.0.0.1:49517", nil
+	}
+	// Even a permissive probe must stay unused: there is no
+	// registration to probe.
+	ocProbe = func(ctx context.Context, url, pw string, pid int) bool { probes++; return true }
+
+	p := New("opencode-cli", "", "", nil)
+	start := time.Now()
+	p.deleteSession("sess-gone")
+	elapsed := time.Since(start)
+
+	if starts != 0 {
+		t.Fatalf("deleteSession started the service %d times, want 0", starts)
+	}
+	if probes != 0 {
+		t.Errorf("deleteSession probed %d times with no registration, want 0 (no network touch)", probes)
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("deleteSession with no service took %s, want a prompt silent return", elapsed)
+	}
+}
+
+// The interrupt path is cleanup too: abortSession on a provider with
+// no running service must skip silently instead of starting one just
+// to interrupt a session on it.
+func TestCleanupAbortWithoutServiceDoesNotStart(t *testing.T) {
+	setupDiscovery(t) // temp HOME, deliberately NO registration file
+
+	starts, probes := 0, 0
+	ocRunStart = func(ctx context.Context) (string, error) {
+		starts++
+		return "http://127.0.0.1:49517", nil
+	}
+	ocProbe = func(ctx context.Context, url, pw string, pid int) bool { probes++; return true }
+
+	p := New("opencode-cli", "", "", nil)
+	start := time.Now()
+	p.abortSession("sess-gone")
+	elapsed := time.Since(start)
+
+	if starts != 0 {
+		t.Fatalf("abortSession started the service %d times, want 0", starts)
+	}
+	if probes != 0 {
+		t.Errorf("abortSession probed %d times with no registration, want 0 (no network touch)", probes)
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("abortSession with no service took %s, want a prompt silent return", elapsed)
+	}
+}
+
+// The gate must not neuter real cleanup: against an ALREADY-RUNNING
+// (registered, probe-healthy) service, delete and interrupt still
+// fire exactly once, with the registration password, and still
+// never start anything.
+func TestCleanupAgainstRunningServiceStillRuns(t *testing.T) {
+	_, regPath, _, _ := setupDiscovery(t)
+
+	var deletes, interrupts atomic.Int32
+	var sawDeleteAuth, sawInterruptAuth atomic.Bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/session/sess-1", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		deletes.Add(1)
+		if _, pass, ok := r.BasicAuth(); ok && pass == "regpw" {
+			sawDeleteAuth.Store(true)
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/api/session/sess-1/interrupt", func(w http.ResponseWriter, r *http.Request) {
+		interrupts.Add(1)
+		if _, pass, ok := r.BasicAuth(); ok && pass == "regpw" {
+			sawInterruptAuth.Store(true)
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	writeRegistration(t, regPath, srv.URL, "regpw", 7)
+
+	starts := 0
+	ocRunStart = func(ctx context.Context) (string, error) { starts++; return "", fmt.Errorf("must not start") }
+	ocProbe = func(ctx context.Context, url, pw string, pid int) bool { return true }
+
+	p := New("opencode-cli", "", "", nil)
+	p.deleteSession("sess-1")
+	p.abortSession("sess-1")
+
+	if starts != 0 {
+		t.Errorf("cleanup against a running service started it %d times, want 0", starts)
+	}
+	if deletes.Load() != 1 || !sawDeleteAuth.Load() {
+		t.Errorf("deletes=%d regpwAuth=%v, want exactly one authenticated DELETE", deletes.Load(), sawDeleteAuth.Load())
+	}
+	if interrupts.Load() != 1 || !sawInterruptAuth.Load() {
+		t.Errorf("interrupts=%d regpwAuth=%v, want exactly one authenticated interrupt", interrupts.Load(), sawInterruptAuth.Load())
+	}
+}
+
+// Contrast pin for the cleanup gate: the NORMAL request path still
+// auto-starts a service when none is running (here p.do resolving
+// its endpoint), and the request then lands on the started service.
+func TestRequestPathStillAutoStartsService(t *testing.T) {
+	_, regPath, _, _ := setupDiscovery(t)
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{}})
+	}))
+	defer srv.Close()
+
+	starts := 0
+	ocRunStart = func(ctx context.Context) (string, error) {
+		starts++
+		writeRegistration(t, regPath, srv.URL, "mintedpw", 3)
+		return srv.URL, nil
+	}
+	ocProbe = func(ctx context.Context, url, pw string, pid int) bool { return true }
+
+	p := New("opencode-cli", "", "", nil)
+	var out struct {
+		Data []any `json:"data"`
+	}
+	code, err := p.do(context.Background(), http.MethodGet, "/api/model", nil, &out)
+	if err != nil || code != http.StatusOK {
+		t.Fatalf("do: code=%d err=%v, want 200 from the auto-started service", code, err)
+	}
+	if starts != 1 {
+		t.Errorf("normal request path starts=%d, want 1 (auto-start preserved)", starts)
+	}
+	if hits.Load() != 1 {
+		t.Errorf("started service hits=%d, want exactly the one request", hits.Load())
 	}
 }
 

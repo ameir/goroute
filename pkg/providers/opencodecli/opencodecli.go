@@ -177,11 +177,23 @@ func basicAuthHeader(apiKey string) string {
 	return "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))
 }
 
+// do is the normal request path: endpoint resolution goes through
+// p.endpoint, which in auto mode may START the local service when
+// none is running -- exactly what session create, prompt, poll and
+// event subscription want. Cleanup paths (deleteSession,
+// abortSession) must NOT use it: they resolve via runningEndpoint
+// and call doOnEndpoint instead, so they can never trigger a start.
 func (p *Provider) do(ctx context.Context, method, path string, body interface{}, out interface{}) (int, error) {
 	baseURL, apiKey, err := p.endpoint(ctx)
 	if err != nil {
 		return 0, err
 	}
+	return p.doOnEndpoint(ctx, baseURL, apiKey, method, path, body, out)
+}
+
+// doOnEndpoint performs one request against an already-resolved
+// endpoint. It never resolves (and therefore never starts) anything.
+func (p *Provider) doOnEndpoint(ctx context.Context, baseURL, apiKey, method, path string, body interface{}, out interface{}) (int, error) {
 	var rdr io.Reader
 	if body != nil {
 		b, _ := json.Marshal(body)
@@ -282,10 +294,21 @@ var pollInterval = 300 * time.Millisecond
 // interrupt along with it would leave the service generating into a session
 // nobody is reading. Bounded to a few seconds so a blackholed service
 // cannot stall failover.
+//
+// Cleanup gate: the endpoint comes from runningEndpoint, NEVER from
+// the auto-starting request path -- interrupting a service that is
+// not running is pointless, and starting one here would let the
+// interrupt's own 120s start (plus ready-wait) blow straight through
+// the 3s cap below and stack ahead of the 504. With no running
+// service this returns silently and touches nothing.
 func (p *Provider) abortSession(sessionID string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(context.Background()), 3*time.Second)
 	defer cancel()
-	if code, err := p.do(ctx, http.MethodPost, "/api/session/"+url.PathEscape(sessionID)+"/interrupt", nil, nil); err != nil {
+	baseURL, apiKey, running := p.runningEndpoint(ctx)
+	if !running {
+		return
+	}
+	if code, err := p.doOnEndpoint(ctx, baseURL, apiKey, http.MethodPost, "/api/session/"+url.PathEscape(sessionID)+"/interrupt", nil, nil); err != nil {
 		log.Printf("[opencode-cli] interrupt session %s: status=%d err=%v", sessionID, code, err)
 	}
 }
@@ -304,13 +327,28 @@ func (p *Provider) abortSession(sessionID string) {
 // caller. A 404 (already-gone session) is success. On other failures
 // it logs at most one line, without the session id or the request path
 // (both embedded in do's error), to avoid leaking ids into the log.
+//
+// Cleanup gate: the endpoint comes from runningEndpoint, NEVER from
+// the auto-starting request path (p.do -> endpoint ->
+// resolveLocalEndpoint). A delete must never START a service: the
+// start runs under its own 120s WithoutCancel timeout plus a
+// ready-wait that ignores the caller, so a cleanup delete on a dead
+// service could block the request path for minutes ahead of the
+// real error. With no registration probing healthy, the session is
+// already gone with the service and this returns silently. The only
+// remaining network work is the bounded registration probe plus the
+// single DELETE, so the 3s cap is honest again.
 func (p *Provider) deleteSession(sessionID string) {
 	if sessionID == "" {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(context.Background()), 3*time.Second)
 	defer cancel()
-	if code, err := p.do(ctx, http.MethodDelete, "/api/session/"+url.PathEscape(sessionID), nil, nil); err != nil && code != http.StatusNotFound {
+	baseURL, apiKey, running := p.runningEndpoint(ctx)
+	if !running {
+		return
+	}
+	if code, err := p.doOnEndpoint(ctx, baseURL, apiKey, http.MethodDelete, "/api/session/"+url.PathEscape(sessionID), nil, nil); err != nil && code != http.StatusNotFound {
 		log.Printf("[opencode-cli] delete session: status=%d", code)
 	}
 }
