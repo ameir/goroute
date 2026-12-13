@@ -253,6 +253,14 @@ func (tc *responsesToolCallState) id() string {
 	return tc.itemID
 }
 
+// deliverable reports whether this call may be put on the wire: a
+// strict OpenAI client requires id AND function name when creating
+// a tool call for an index, so a call missing either is dropped
+// entirely rather than emitted as an invalid header.
+func (tc *responsesToolCallState) deliverable() bool {
+	return tc.name != "" && tc.id() != ""
+}
+
 // setSnapshot records a full-arguments snapshot. Among semantically
 // identical snapshots the first representation wins (see sameJSONArgs); a
 // genuinely different snapshot replaces it, so the non-streaming assembly
@@ -386,14 +394,24 @@ func (c *responsesToolCollector) assembled() []map[string]interface{} {
 		return nil
 	}
 	out := make([]map[string]interface{}, 0, len(c.order))
+	seenIDs := make(map[string]bool)
 	for _, tc := range c.order {
+		// Drop undeliverable calls (empty id/name) entirely and
+		// never emit one id twice.
+		if !tc.deliverable() || seenIDs[tc.id()] {
+			continue
+		}
+		seenIDs[tc.id()] = true
 		out = append(out, tc.assembled())
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }
 
 func (c *responsesToolCollector) hasTools() bool {
-	return len(c.order) > 0
+	return len(c.assembled()) > 0
 }
 
 // translateResponsesStream rewrites Responses SSE events into chat-completions
@@ -423,12 +441,69 @@ func translateResponsesStream(r io.ReadCloser, model string) io.ReadCloser {
 			}
 			return 0, false
 		}
-		// emitToolHeader forwards a call's header chunk exactly once.
-		emitToolHeader := func(tc *responsesToolCallState) {
-			if tc.headerEmitted {
+		// emitBareArgs forwards one argument tail chunk for an index
+		// whose header has already gone out. Callers must never use
+		// it before emitToolHeader succeeds (a strict client
+		// rejects a tail for an index with no header).
+		emitBareArgs := func(tc *responsesToolCallState, args string) {
+			chunk(map[string]interface{}{
+				"tool_calls": []map[string]interface{}{{
+					"index": tc.index,
+					"function": map[string]interface{}{
+						"arguments": args,
+					},
+				}},
+			}, nil)
+		}
+		// flushHeldArgs forwards arguments held while no valid
+		// header could be sent yet (delta fragments buffered in
+		// tc.delta, or a snapshot recorded via setSnapshot). A
+		// snapshot supersedes buffered fragments (it is the full
+		// arguments); the snapshot dedup (responsesSnapshotTail /
+		// sameJSONArgs) keeps anything already streamed from
+		// being re-emitted. Idempotent once flushed.
+		flushHeldArgs := func(tc *responsesToolCallState) {
+			if !tc.headerEmitted {
 				return
 			}
-			tc.headerEmitted = true
+			if tc.hasSnap {
+				snap := tc.snap
+				tc.delta.Reset()
+				if tail, emit := responsesSnapshotTail(tc.emitted, snap); emit {
+					emitBareArgs(tc, tail)
+					tc.emitted = snap
+				}
+				return
+			}
+			if tc.delta.Len() == 0 {
+				return
+			}
+			d := tc.delta.String()
+			tc.delta.Reset()
+			if tc.emitted != "" && sameJSONArgs(d, tc.emitted) {
+				return
+			}
+			emitBareArgs(tc, d)
+			tc.emitted += d
+		}
+		// emitToolHeader forwards a call's header chunk exactly
+		// once, and only when usable id+name are known: it never
+		// sets headerEmitted without a valid header, and never
+		// puts one id on two indexes. On success it immediately
+		// flushes any held arguments after the header. Returns
+		// false when the header cannot (yet) be sent.
+		emitToolHeader := func(tc *responsesToolCallState) bool {
+			if tc.headerEmitted {
+				return true
+			}
+			if !tc.deliverable() {
+				return false
+			}
+			for _, other := range tools.order {
+				if other != tc && other.headerEmitted && other.id() == tc.id() {
+					return false
+				}
+			}
 			chunk(map[string]interface{}{
 				"tool_calls": []map[string]interface{}{{
 					"index": tc.index,
@@ -440,44 +515,36 @@ func translateResponsesStream(r io.ReadCloser, model string) io.ReadCloser {
 					},
 				}},
 			}, nil)
+			tc.headerEmitted = true
+			flushHeldArgs(tc)
+			return true
+		}
+		// anyHeaderEmitted reports whether any call actually got a
+		// valid header on the wire (backs the tool_calls finish
+		// reason, so a dropped undeliverable call cannot claim it).
+		anyHeaderEmitted := func() bool {
+			for _, tc := range tools.order {
+				if tc.headerEmitted {
+					return true
+				}
+			}
+			return false
 		}
 		// emitToolSnapshot forwards only the part of a full-arguments
 		// snapshot that was not already streamed for this call (see
-		// responsesSnapshotTail). A snapshot-only backend (no header or
-		// deltas yet) gets one chunk carrying id/name plus the arguments,
-		// as before; a repeat of already-streamed arguments emits nothing.
+		// responsesSnapshotTail). The snapshot is first recorded
+		// on the state: if no valid header can be sent yet it is
+		// held there (and flushed after the header when id+name
+		// arrive); otherwise the header goes first, then the
+		// unseen tail as a bare fragment. A repeat of
+		// already-streamed arguments emits nothing beyond a
+		// still-pending valid header.
 		emitToolSnapshot := func(tc *responsesToolCallState, snap string) {
-			tail, emit := responsesSnapshotTail(tc.emitted, snap)
-			if !emit {
-				if !tc.headerEmitted {
-					emitToolHeader(tc)
-				}
-				return
+			tc.setSnapshot(snap)
+			if !tc.headerEmitted && !emitToolHeader(tc) {
+				return // held in the snapshot until id+name are known
 			}
-			if !tc.headerEmitted {
-				tc.headerEmitted = true
-				chunk(map[string]interface{}{
-					"tool_calls": []map[string]interface{}{{
-						"index": tc.index,
-						"id":    tc.id(),
-						"type":  "function",
-						"function": map[string]interface{}{
-							"name":      tc.name,
-							"arguments": tail,
-						},
-					}},
-				}, nil)
-			} else {
-				chunk(map[string]interface{}{
-					"tool_calls": []map[string]interface{}{{
-						"index": tc.index,
-						"function": map[string]interface{}{
-							"arguments": tail,
-						},
-					}},
-				}, nil)
-			}
-			tc.emitted = snap
+			flushHeldArgs(tc)
 		}
 
 		chunk(map[string]interface{}{"role": "assistant"}, nil)
@@ -554,21 +621,35 @@ func translateResponsesStream(r io.ReadCloser, model string) io.ReadCloser {
 				oi, hasOI := outputIndexOf(ev)
 				tc := tools.ensure(itemID, callID, name, oi, hasOI)
 				// A delta that repeats, in full, arguments already
-				// streamed for this call (textually identical or the
-				// same JSON value in a different textual form) is a
-				// re-emission, not a new fragment: suppress it so the
-				// concatenated arguments stay one JSON object.
-				if tc.emitted == "" || !sameJSONArgs(d, tc.emitted) {
-					chunk(map[string]interface{}{
-						"tool_calls": []map[string]interface{}{{
-							"index": tc.index,
-							"function": map[string]interface{}{
-								"arguments": d,
-							},
-						}},
-					}, nil)
-					tc.emitted += d
+				// streamed (or buffered while held for a header)
+				// for this call — textually identical or the same
+				// JSON value in a different textual form — is a
+				// re-emission, not a new fragment: suppress it so
+				// the concatenated arguments stay one JSON object.
+				accumulated := tc.emitted + tc.delta.String()
+				if accumulated != "" && sameJSONArgs(d, accumulated) {
+					finishReason = "tool_calls"
+					break
 				}
+				if !tc.headerEmitted {
+					// Never emit a bare tail before a valid
+					// header: emit the header first when
+					// id+name are known (flushing anything
+					// held before this fragment), otherwise
+					// hold this fragment until a later frame
+					// makes the header sendable.
+					if !emitToolHeader(tc) {
+						tc.delta.WriteString(d)
+						finishReason = "tool_calls"
+						break
+					}
+					if tc.emitted != "" && sameJSONArgs(d, tc.emitted) {
+						finishReason = "tool_calls"
+						break
+					}
+				}
+				emitBareArgs(tc, d)
+				tc.emitted += d
 				finishReason = "tool_calls"
 			case "response.function_call_arguments.done":
 				// Full-arguments snapshot for one call. It repeats what
@@ -600,11 +681,21 @@ func translateResponsesStream(r io.ReadCloser, model string) io.ReadCloser {
 					tc := tools.ensure(id, callID, name, oi, hasOI)
 					if args != "" {
 						emitToolSnapshot(tc, args)
+					} else {
+						// This frame may be the first to
+						// complete id+name for arguments
+						// held from an earlier delta:
+						// emit the header (flushing the
+						// held arguments after it) now.
+						emitToolHeader(tc)
 					}
 				}
 			case "response.completed":
 				// A completed response is a normal stop unless tool calls were emitted.
-				if finishReason != "tool_calls" {
+				// Only a call that actually got a valid header counts:
+				// an undeliverable call held/dropped above must not
+				// claim tool_calls.
+				if finishReason != "tool_calls" || !anyHeaderEmitted() {
 					finishReason = "stop"
 				}
 				chunk(map[string]interface{}{}, finishReason)
@@ -616,7 +707,7 @@ func translateResponsesStream(r io.ReadCloser, model string) io.ReadCloser {
 				// short model answer apart from a hard cutoff.
 				reason := responsesIncompleteReason(ev)
 				mapped := "stop"
-				if finishReason == "tool_calls" {
+				if finishReason == "tool_calls" && anyHeaderEmitted() {
 					mapped = finishReason
 				} else if reason == "max_output_tokens" || reason == "max_tokens" {
 					mapped = "length"
@@ -636,6 +727,9 @@ func translateResponsesStream(r io.ReadCloser, model string) io.ReadCloser {
 			}
 		}
 		// Upstream ended without a terminal event; close the stream cleanly.
+		if finishReason == "tool_calls" && !anyHeaderEmitted() {
+			finishReason = "stop"
+		}
 		chunk(map[string]interface{}{}, finishReason)
 		fmt.Fprint(pw, "data: [DONE]\n\n")
 	}()

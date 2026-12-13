@@ -410,7 +410,7 @@ func TestResponsesTextFromSSEFailed(t *testing.T) {
 	})
 
 	t.Run("incomplete after tool call finishes tool_calls", func(t *testing.T) {
-		sse := "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{}\",\"item_id\":\"fc_1\"}\n\n" +
+		sse := "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{}\",\"item_id\":\"fc_1\",\"name\":\"shell\"}\n\n" +
 			"data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n"
 		_, finish, _, err := responsesTextFromSSE(strings.NewReader(sse))
 		if err != nil || finish != "tool_calls" {
