@@ -1601,25 +1601,31 @@ func TestEventToolCallsFinishReason(t *testing.T) {
 }
 
 // derivedFinishReason precedence table (unit pin for the above).
+// The bool is hasDeliverableTool: a tool-family upstream string
+// with NO deliverable call must NOT claim tool_calls (dropped-only
+// ⇒ stop), while a deliverable call still beats length.
 func TestDerivedFinishReason(t *testing.T) {
 	cases := []struct {
-		finish  string
-		sawTool bool
-		want    string
+		finish             string
+		hasDeliverableTool bool
+		want               string
 	}{
 		{"stop", true, "tool_calls"},
 		{"", true, "tool_calls"},
 		{"length", true, "tool_calls"},
-		{"tool_calls", false, "tool_calls"},
-		{"tool_call", false, "tool_calls"},
+		{"tool_calls", true, "tool_calls"},
+		{"tool_calls", false, "stop"},
+		{"tool_call", false, "stop"},
+		{"tools", false, "stop"},
+		{"tool-calls", false, "stop"},
 		{"length", false, "length"},
 		{"max_tokens", false, "length"},
 		{"stop", false, "stop"},
 		{"", false, "stop"},
 	}
 	for _, tc := range cases {
-		if got := derivedFinishReason(tc.finish, tc.sawTool); got != tc.want {
-			t.Errorf("derivedFinishReason(%q, %v) = %q, want %q", tc.finish, tc.sawTool, got, tc.want)
+		if got := derivedFinishReason(tc.finish, tc.hasDeliverableTool); got != tc.want {
+			t.Errorf("derivedFinishReason(%q, %v) = %q, want %q", tc.finish, tc.hasDeliverableTool, got, tc.want)
 		}
 	}
 }

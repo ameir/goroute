@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -46,6 +47,13 @@ type toolCallState struct {
 
 	headerEmitted bool
 	emittedArgs   string
+	// wireID is the id actually sent in the header chunk, pinned at
+	// emission time: a callID arriving later on another path must
+	// not change the assembled id away from what was streamed.
+	wireID string
+	// dropLogged makes the undeliverable/duplicate drop log lines
+	// fire once per call even when drop points run repeatedly.
+	dropLogged bool
 }
 
 func (tc *toolCallState) currentArgs() string {
@@ -68,6 +76,28 @@ func (tc *toolCallState) id() string {
 // entirely rather than emitted as an invalid header.
 func (tc *toolCallState) deliverable() bool {
 	return tc.name != "" && tc.id() != ""
+}
+
+// assembledID is the id reported in assembled (non-streamed) form:
+// the pinned wire id when a header was emitted, else the current
+// id() fallback. This keeps streamed and assembled ids in agreement
+// when a callID fills in after a partID-based header went out.
+func (tc *toolCallState) assembledID() string {
+	if tc.wireID != "" {
+		return tc.wireID
+	}
+	return tc.id()
+}
+
+// logToolDrop records (once per call) that this call is being
+// dropped rather than emitted, with its id/name state and the
+// reason — the only signal if the service keeps omitting names.
+func (c *turnCollector) logToolDrop(tc *toolCallState, reason string) {
+	if tc.dropLogged {
+		return
+	}
+	tc.dropLogged = true
+	log.Printf("[opencode-cli] dropping tool call index=%d id=%q name=%q partID=%q callID=%q wireID=%q reason=%s", tc.index, tc.id(), tc.name, tc.partID, tc.callID, tc.wireID, reason)
 }
 
 type turnCollector struct {
@@ -478,13 +508,17 @@ func (c *turnCollector) maybeEmitTool(tc *toolCallState) {
 		// state already emitted this id, suppress this header
 		// (and its tail) entirely.
 		for _, other := range c.toolOrder {
-			if other != tc && other.headerEmitted && other.id() == tc.id() {
+			if other != tc && other.headerEmitted && other.assembledID() == tc.id() {
+				c.logToolDrop(tc, "duplicate id already emitted on another index")
 				return
 			}
 		}
+		// Pin the wire id now: a callID filling in later must not
+		// diverge the assembled id from the streamed one.
+		tc.wireID = tc.id()
 		c.onTool(map[string]interface{}{
 			"index": tc.index,
-			"id":    tc.id(),
+			"id":    tc.wireID,
 			"type":  "function",
 			"function": map[string]interface{}{
 				"name":      tc.name,
@@ -520,6 +554,10 @@ func (c *turnCollector) maybeEmitTool(tc *toolCallState) {
 // emitted as an invalid header.
 func (c *turnCollector) flushToolEmission() {
 	for _, tc := range c.toolOrder {
+		if !tc.deliverable() {
+			c.logToolDrop(tc, "undeliverable at turn-end flush: empty id and/or name")
+			continue
+		}
 		c.maybeEmitTool(tc)
 	}
 }
@@ -566,18 +604,20 @@ func (c *turnCollector) toolCallsResult() []map[string]interface{} {
 			continue
 		}
 		if !tc.deliverable() {
+			c.logToolDrop(tc, "undeliverable in assembled result: empty id and/or name")
 			continue
 		}
-		if seenIDs[tc.id()] {
+		if seenIDs[tc.assembledID()] {
+			c.logToolDrop(tc, "duplicate id in assembled result")
 			continue
 		}
-		seenIDs[tc.id()] = true
+		seenIDs[tc.assembledID()] = true
 		args := tc.currentArgs()
 		if args == "" {
 			args = "{}"
 		}
 		out = append(out, map[string]interface{}{
-			"id":   tc.id(),
+			"id":   tc.assembledID(),
 			"type": "function",
 			"function": map[string]interface{}{
 				"name":      tc.name,
@@ -786,6 +826,9 @@ func (c *turnCollector) applySessionTool(payload map[string]any, typ string) {
 	}
 	callID := evString(payload, "id", "callID", "callId", "call_id")
 	partID := evString(payload, "partID", "partId")
+	if partID == "__tool__" {
+		partID = "" // sentinel bucket key, never a wire identity
+	}
 	name := evString(payload, "name", "tool")
 	// Pass the true part/call identities separately: ensureTool
 	// registers both so this path and the part path converge on one
@@ -889,8 +932,8 @@ func (c *turnCollector) applyPartDelta(payload map[string]any) {
 			}
 		}
 		toolPartID := partID
-		if toolPartID == "__stream__" {
-			toolPartID = "" // sentinel grouping key, never a wire identity
+		if toolPartID == "__stream__" || toolPartID == "__tool__" {
+			toolPartID = "" // sentinel grouping keys, never wire identities
 		}
 		tc := c.ensureTool(toolPartID, callID, name, owner)
 		tc.delta.WriteString(delta)
@@ -935,7 +978,11 @@ func (c *turnCollector) applyPartUpdated(payload map[string]any) {
 		// True part identity (part.id) separate from callID:
 		// ensureTool registers both, collapsing this path with
 		// the session.* path onto one state per logical call.
-		tc := c.ensureTool(evString(part, "id"), callID, name, messageID)
+		partID := evString(part, "id")
+		if partID == "__tool__" {
+			partID = "" // sentinel bucket key, never a wire identity
+		}
+		tc := c.ensureTool(partID, callID, name, messageID)
 		if hasArgs {
 			tc.setSnapshot(args)
 		}
@@ -998,9 +1045,15 @@ func (c *turnCollector) result() (text, reasoning, finishReason string) {
 	return text, reasoning, derivedFinishReason(c.finish, c.hasDeliverableTool())
 }
 
-func derivedFinishReason(infoFinish string, sawTool bool) string {
+// derivedFinishReason maps the upstream finish string to the
+// downstream finish_reason. hasDeliverableTool (an accepted call
+// with usable id+name actually exists) is the ONLY path to
+// "tool_calls": a tool-family upstream string alone must not claim
+// tool_calls when every call was dropped as undeliverable, and a
+// deliverable call still beats "length" (pre-existing precedence).
+func derivedFinishReason(infoFinish string, hasDeliverableTool bool) string {
 	f := strings.ToLower(strings.TrimSpace(infoFinish))
-	if sawTool || f == "tool_calls" || f == "tool_call" || f == "tools" || f == "tool-calls" || f == "tool-call" {
+	if hasDeliverableTool {
 		return "tool_calls"
 	}
 	switch f {

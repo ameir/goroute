@@ -34,6 +34,11 @@ type strictToolAssembler struct {
 	t       *testing.T
 	calls   map[int]*strictToolCall
 	idIndex map[string]int
+	// finishReason, when set by the caller from the wire, is
+	// cross-checked against the reassembled calls at finish():
+	// tool_calls requires at least one call, and any other finish
+	// requires none.
+	finishReason string
 }
 
 func newStrictToolAssembler(t *testing.T) *strictToolAssembler {
@@ -81,6 +86,16 @@ func (a *strictToolAssembler) add(tc map[string]any) {
 		call = &strictToolCall{id: id, name: name}
 		a.calls[idx] = call
 	} else {
+		// A second header-shaped fragment (id + function name)
+		// on an existing index is a re-creation, not a tail —
+		// the duplicated-arguments corruption shape. Flag it
+		// even when id/name happen to agree.
+		_, hasID := tc["id"]
+		if hasID {
+			if name, _ := fn["name"].(string); name != "" {
+				a.t.Errorf("strict: second header for index %d: %#v", idx, tc)
+			}
+		}
 		// Later fragment for a known index: any id/name it
 		// carries must agree with the established header.
 		if id, present := tc["id"].(string); present && id != "" && id != call.id {
@@ -101,6 +116,14 @@ func (a *strictToolAssembler) finish() map[int]*strictToolCall {
 			a.t.Errorf("strict: index %d never got a valid header (id=%q name=%q)", idx, call.id, call.name)
 		}
 	}
+	if a.finishReason != "" {
+		if a.finishReason == "tool_calls" && len(a.calls) == 0 {
+			a.t.Errorf("strict: finish_reason=tool_calls but no tool call was emitted")
+		}
+		if a.finishReason != "tool_calls" && a.finishReason != "error" && len(a.calls) > 0 {
+			a.t.Errorf("strict: finish_reason=%q but %d tool call(s) were emitted", a.finishReason, len(a.calls))
+		}
+	}
 	return a.calls
 }
 
@@ -108,7 +131,13 @@ func (a *strictToolAssembler) finish() map[int]*strictToolCall {
 // (map[string]any with int indexes) through the strict assembler.
 func strictCollectCollectorChunks(t *testing.T, chunks []map[string]any) map[int]*strictToolCall {
 	t.Helper()
+	return strictCollectCollectorChunksWithFinish(t, chunks, "")
+}
+
+func strictCollectCollectorChunksWithFinish(t *testing.T, chunks []map[string]any, finishReason string) map[int]*strictToolCall {
+	t.Helper()
 	a := newStrictToolAssembler(t)
+	a.finishReason = finishReason
 	for _, ch := range chunks {
 		a.add(ch)
 	}
@@ -176,6 +205,10 @@ func TestStrictCLIEndToEndNamelessToolFlush(t *testing.T) {
 		ev("session.tool.input.started", map[string]any{"assistantMessageID": "a1", "id": "chatcmpl-tool-noname"}) // no name
 		ev("session.tool.input.ended", map[string]any{"assistantMessageID": "a1", "id": "chatcmpl-tool-noname", "text": `{"command": "echo hi"}`})
 		ev("session.text.ended", map[string]any{"assistantMessageID": "a1", "ordinal": float64(0), "text": "checking done"})
+		// Upstream claims tool_calls even though the only call is
+		// nameless (hence dropped): the wire finish must still be
+		// stop, never tool_calls with zero tool chunks.
+		ev("session.step.ended", map[string]any{"assistantMessageID": "a1", "rawFinish": "tool_calls"})
 		ev("session.execution.succeeded", map[string]any{})
 	}
 	p := New("opencode-cli", srv.URL, "", nil)
@@ -223,6 +256,9 @@ func TestStrictCLIEndToEndNamelessToolFlush(t *testing.T) {
 		}
 		if ch["finish_reason"] != nil {
 			finish = ch["finish_reason"]
+			if fr, ok := ch["finish_reason"].(string); ok {
+				a.finishReason = fr
+			}
 		}
 	}
 	calls := a.finish()
@@ -353,6 +389,107 @@ func TestStrictCLISplitIdentityPartAndCall(t *testing.T) {
 		}
 		assertStrictCall(t, calls[0], "call-9", "shell", map[string]any{"command": "echo rev"})
 	})
+}
+
+// Blocking regression (review of 083f521): a nameless-only call
+// plus an upstream tool-family finish must yield finish stop with
+// zero tool chunks and a nil assembled result — the upstream
+// rawFinish alone must never claim tool_calls for dropped calls.
+func TestStrictCLINamelessOnlyUpstreamToolFinishIsStop(t *testing.T) {
+	var chunks []map[string]any
+	c := newTurnCollector(nil, nil)
+	c.onTool = func(d map[string]any) { chunks = append(chunks, d) }
+	feed := func(typ string, payload map[string]any) {
+		c.handle(eventFrame{Type: typ, Payload: payload, SessionID: "s"})
+	}
+	feed("session.step.started", map[string]any{"assistantMessageID": "a1"})
+	feed("session.tool.input.started", map[string]any{"assistantMessageID": "a1", "id": "call-noname"}) // no name, ever
+	feed("session.tool.input.ended", map[string]any{"assistantMessageID": "a1", "id": "call-noname", "text": `{"command": "echo hi"}`})
+	feed("session.step.ended", map[string]any{"assistantMessageID": "a1", "rawFinish": "tool_calls"})
+	c.flushToolEmission()
+
+	_, _, finish := c.result()
+	calls := strictCollectCollectorChunksWithFinish(t, chunks, finish)
+	if len(chunks) != 0 || len(calls) != 0 {
+		t.Fatalf("nameless-only turn emitted chunks=%#v calls=%v, want nothing", chunks, calls)
+	}
+	if finish != "stop" {
+		t.Errorf("finish = %q, want stop (upstream tool_calls with no deliverable call)", finish)
+	}
+	if tcs := c.toolCallsResult(); tcs != nil {
+		t.Errorf("toolCallsResult = %#v, want nil", tcs)
+	}
+}
+
+// Wire-id pinning: a header emitted off the partID fallback keeps
+// that id in the assembled result even when a callID arrives on a
+// later frame for the same call — streamed and assembled ids agree.
+func TestStrictCLIWireIDPinnedAtHeader(t *testing.T) {
+	var chunks []map[string]any
+	c := newTurnCollector(nil, nil)
+	c.onTool = func(d map[string]any) { chunks = append(chunks, d) }
+	feed := func(typ string, payload map[string]any) {
+		c.handle(eventFrame{Type: typ, Payload: payload, SessionID: "s"})
+	}
+	feed("message.updated", map[string]any{"info": map[string]any{"id": "a1", "role": "assistant"}})
+	partWith := func(callID string) map[string]any {
+		part := map[string]any{
+			"id": "part-1", "type": "tool", "tool": "shell",
+			"messageID": "a1", "state": map[string]any{"input": map[string]any{"command": "echo pin"}},
+		}
+		if callID != "" {
+			part["callID"] = callID
+		}
+		return map[string]any{"part": part}
+	}
+	feed("message.part.updated", partWith(""))       // header goes out with id=part-1
+	feed("message.part.updated", partWith("call-1")) // callID fills in afterwards
+	c.flushToolEmission()
+
+	if len(c.toolOrder) != 1 {
+		t.Fatalf("toolOrder = %d states, want 1", len(c.toolOrder))
+	}
+	calls := strictCollectCollectorChunks(t, chunks)
+	if len(calls) != 1 {
+		t.Fatalf("strict calls = %v, want exactly index 0", calls)
+	}
+	assertStrictCall(t, calls[0], "part-1", "shell", map[string]any{"command": "echo pin"})
+	tcs := c.toolCallsResult()
+	if len(tcs) != 1 {
+		t.Fatalf("toolCallsResult = %#v, want one call", tcs)
+	}
+	if tcs[0]["id"] != "part-1" {
+		t.Errorf("assembled id = %v, want pinned wire id part-1 (streamed/assembled must agree)", tcs[0]["id"])
+	}
+}
+
+// Sentinel hardening: a partID literally equal to "__tool__" is
+// treated as no part identity, so the sentinel can never become a
+// wire id (pre-fix it was emitted as the call id).
+func TestStrictCLISentinelPartIDNeverWireID(t *testing.T) {
+	var chunks []map[string]any
+	c := newTurnCollector(nil, nil)
+	c.onTool = func(d map[string]any) { chunks = append(chunks, d) }
+	feed := func(typ string, payload map[string]any) {
+		c.handle(eventFrame{Type: typ, Payload: payload, SessionID: "s"})
+	}
+	feed("message.updated", map[string]any{"info": map[string]any{"id": "a1", "role": "assistant"}})
+	feed("message.part.updated", map[string]any{"part": map[string]any{
+		"id": "__tool__", "type": "tool", "tool": "shell",
+		"messageID": "a1", "state": map[string]any{"input": map[string]any{"command": "echo sentinel"}},
+	}})
+	c.flushToolEmission()
+
+	calls := strictCollectCollectorChunks(t, chunks)
+	if len(chunks) != 0 || len(calls) != 0 {
+		t.Fatalf("sentinel-partID call emitted chunks=%#v calls=%v, want nothing (no wire id)", chunks, calls)
+	}
+	if tcs := c.toolCallsResult(); tcs != nil {
+		t.Errorf("toolCallsResult = %#v, want nil (sentinel must not assemble as an id)", tcs)
+	}
+	if _, _, finish := c.result(); finish != "stop" {
+		t.Errorf("finish = %q, want stop", finish)
+	}
 }
 
 // (e) Regression: the normal two-fragment tool call (header, then
