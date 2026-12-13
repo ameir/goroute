@@ -19,10 +19,15 @@ import (
 //
 //   - 429 whose body matches /overloaded/i: transient overload —
 //     retry with bounded jittered backoff (8 total attempts,
-//     800ms*attempt capped at 4s, ~20s worst case).
-//   - any other 429 or any 403: the session id itself may be spent —
-//     no retry, but the cached session is dropped so the next
-//     request mints a fresh one.
+//     800ms*attempt capped at 4s, ~20s worst case), keeping the
+//     session across attempts.
+//   - any other 429: keep the session and surface the response
+//     unchanged. The free provider is expected to be busy often
+//     (quota resets on the same session), so a 429 never mints a
+//     fresh session — only a 403 does.
+//   - 403: the session id itself was rejected/spent — no retry, but
+//     the cached session is dropped so the next request mints a
+//     fresh one.
 //   - anything else: returned untouched.
 //
 // The discarded overload response body is always drained and closed so
@@ -96,7 +101,8 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 // request per attempt, so bodies are never consumed twice). On the
 // free lane it applies the overload classification above; off the free
 // lane it is a single attempt. convKey is the session-store key to
-// forget on a session-class rejection ("" never evicts).
+// forget on a 403 session-class rejection; it is kept on any 429
+// ("" never evicts).
 //
 // A uTLS handshake failure is already handled one layer down by the
 // netx transport's stock fallback; transport errors here are returned
@@ -132,9 +138,9 @@ func (p *Provider) sendInference(ctx context.Context, freeLane, anonymous bool, 
 				}
 				continue
 			}
-			if !overloaded {
-				p.forgetSession(convKey)
-			}
+			// Non-overload 429 (and a final, retries-exhausted
+			// overload 429): keep the session, surface the
+			// response untouched for the caller.
 			resp.Body = io.NopCloser(bytes.NewReader(body))
 			return resp, nil
 		default:

@@ -80,8 +80,10 @@ func (p *Provider) upstreamSessionID(project, inboundSession, firstRole, firstTe
 }
 
 // forgetSession drops the cached session under convKey after an
-// upstream 429/403 rejection marked it spent. A no-op for verbatim
-// native sessions (empty key).
+// upstream 403 rejected the session id itself. A 429 never evicts:
+// the session is kept so the next request after the quota resets
+// reuses the same id. A no-op for verbatim native sessions (empty
+// key).
 func (p *Provider) forgetSession(convKey string) {
 	if convKey == "" {
 		return

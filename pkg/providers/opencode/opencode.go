@@ -1013,7 +1013,7 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 	}
 	url := base + "/chat/completions"
 	// One stable upstream session per conversation (see session.go),
-	// resolved per key attempt so a session evicted by a 429/403 on an
+	// resolved per key attempt so a session evicted by a 403 on an
 	// earlier key is re-minted for the failover attempt.
 	project := p.resolveProject(req.ProjectID)
 

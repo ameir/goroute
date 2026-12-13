@@ -107,17 +107,21 @@ func callFree(t *testing.T, prov *Provider, req *providers.ChatRequest) (body []
 	return raw, code
 }
 
-// Same conversation reuses one session, a 429/403 rejection evicts it,
-// and the next call mints a fresh one which is then reused again.
-func TestSessionEvictedOn429And403(t *testing.T) {
+// Same conversation reuses one session. A non-overload 429 keeps the
+// session (owner policy: the free provider is busy often and quota
+// resets on the same session, so a 429 never mints a fresh one),
+// while a 403 drops it and the next call mints a fresh one which is
+// then reused again.
+func TestSessionKeptOn429EvictedOn403(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		status     int
 		body       string
 		wantStatus int
+		wantEvict  bool
 	}{
-		{"non-overload 429", http.StatusTooManyRequests, "FreeUsageLimitError: quota spent", http.StatusTooManyRequests},
-		{"403", http.StatusForbidden, "FreeTierError: session flagged", http.StatusForbidden},
+		{"non-overload 429", http.StatusTooManyRequests, "FreeUsageLimitError: quota spent", http.StatusTooManyRequests, false},
+		{"403", http.StatusForbidden, "FreeTierError: session flagged", http.StatusForbidden, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, rec := newFreeLaneRecorder(t, "hy4-flash-free", []int{tc.status, http.StatusOK, http.StatusOK})
@@ -146,11 +150,17 @@ func TestSessionEvictedOn429And403(t *testing.T) {
 			if requests != 3 {
 				t.Fatalf("upstream requests = %d, want 3 (no retry on session-class rejection)", requests)
 			}
-			if sessions[1] == sessions[0] {
-				t.Errorf("session must be evicted after %d and re-minted, got %v", tc.status, sessions)
-			}
-			if sessions[2] != sessions[1] {
-				t.Errorf("replacement session must be reused, got %v", sessions)
+			if tc.wantEvict {
+				if sessions[1] == sessions[0] {
+					t.Errorf("session must be evicted after %d and re-minted, got %v", tc.status, sessions)
+				}
+				if sessions[2] != sessions[1] {
+					t.Errorf("replacement session must be reused, got %v", sessions)
+				}
+			} else {
+				if sessions[1] != sessions[0] || sessions[2] != sessions[0] {
+					t.Errorf("session must be kept after %d for the next request, got %v", tc.status, sessions)
+				}
 			}
 		})
 	}
