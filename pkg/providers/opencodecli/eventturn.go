@@ -62,6 +62,14 @@ func (tc *toolCallState) id() string {
 	return tc.partID
 }
 
+// deliverable reports whether this call may be put on the wire: a
+// strict OpenAI client requires id AND function name when creating a
+// tool call for an index, so a call missing either is dropped
+// entirely rather than emitted as an invalid header.
+func (tc *toolCallState) deliverable() bool {
+	return tc.name != "" && tc.id() != ""
+}
+
 type turnCollector struct {
 	onText      func(string)
 	onReasoning func(string)
@@ -105,8 +113,7 @@ type turnCollector struct {
 	tools            map[string]*toolCallState
 	toolOrder        []*toolCallState
 
-	finish  string
-	sawTool bool
+	finish string
 
 	hasInfoErr    bool
 	infoErrStatus int
@@ -375,22 +382,41 @@ func (c *turnCollector) applyTextLikeSnapshot(key, owner, typ, text string) {
 // arrival order) on first sight. callID and name are filled in from
 // any later frame that carries them; the first non-empty values win
 // so the emitted id/name stay stable across a call's frames.
+//
+// Identity rule (stable across the observed event paths): a call is
+// identified by EITHER its partID or its callID. Different paths key
+// the same logical call differently (the session.* path carries a
+// call id, the legacy part path keys on the part id), so the state
+// is registered under BOTH ids and a lookup by either one resolves
+// to the single state — never two states (two indexes, one of them
+// opening with an empty name and the same id). Frames carrying
+// neither id share the "__tool__" bucket key only; the sentinel is
+// a map key, never stored as partID, so tc.id() stays "" for such a
+// call and it is not deliverable until a real id arrives on a frame
+// that resolves to it.
 func (c *turnCollector) ensureTool(partID, callID, name, owner string) *toolCallState {
-	key := partID
-	if key == "" {
-		key = callID
+	if c.tools == nil {
+		c.tools = make(map[string]*toolCallState)
 	}
-	if key == "" {
-		key = "__tool__"
+	var tc *toolCallState
+	if partID != "" {
+		tc = c.tools[partID]
 	}
-	tc := c.tools[key]
+	if tc == nil && callID != "" {
+		tc = c.tools[callID]
+	}
+	if tc == nil && partID == "" && callID == "" {
+		// Id-less frames share one bucket (map key only, see the
+		// identity rule above) so their arguments accumulate on a
+		// single held state instead of splitting per frame.
+		tc = c.tools["__tool__"]
+	}
 	if tc == nil {
-		if c.tools == nil {
-			c.tools = make(map[string]*toolCallState)
-		}
-		tc = &toolCallState{partID: key, callID: callID, name: name, owner: owner, index: len(c.toolOrder)}
-		c.tools[key] = tc
+		tc = &toolCallState{partID: partID, callID: callID, name: name, owner: owner, index: len(c.toolOrder)}
 		c.toolOrder = append(c.toolOrder, tc)
+	}
+	if tc.partID == "" {
+		tc.partID = partID
 	}
 	if tc.callID == "" {
 		tc.callID = callID
@@ -401,21 +427,60 @@ func (c *turnCollector) ensureTool(partID, callID, name, owner string) *toolCall
 	if tc.owner == "" {
 		tc.owner = owner
 	}
-	c.sawTool = true
+	// Register every known identity for this call so a later frame
+	// keyed by the other id (or by tc.id(), which is callID||partID)
+	// finds this same state.
+	if tc.partID != "" {
+		c.tools[tc.partID] = tc
+	}
+	if tc.callID != "" {
+		c.tools[tc.callID] = tc
+	}
+	if partID != "" {
+		c.tools[partID] = tc
+	}
+	if callID != "" {
+		c.tools[callID] = tc
+	}
+	key := tc.partID
+	if key == "" {
+		key = tc.callID
+	}
+	if key == "" {
+		key = "__tool__"
+		c.tools[key] = tc
+	}
 	c.registerPart(key, owner, "tool")
 	return tc
 }
 
-// maybeEmitTool forwards a tool call's header (once, when its name is
-// known) and any not-yet-forwarded argument tail to the streaming
-// sink. force emits the header even without a name (turn end).
-func (c *turnCollector) maybeEmitTool(tc *toolCallState, force bool) {
+// maybeEmitTool forwards a tool call's header (once, when its name
+// AND id are known) and any not-yet-forwarded argument tail to the
+// streaming sink. A strict client requires id+name when creating a
+// call for an index and rejects a bare tail for an index that has no
+// header, so: no valid header is ever emitted with an empty id or
+// name, headerEmitted is never set without a valid header, and no
+// tail is emitted until the header has gone out. Arguments that
+// arrive before the header is knowable are held in the state
+// (delta/snapshot) and forwarded once the header can be sent; a
+// call that reaches turn end still undeliverable is dropped
+// entirely (flushToolEmission) rather than emitted invalidly. There
+// is deliberately no force escape hatch.
+func (c *turnCollector) maybeEmitTool(tc *toolCallState) {
 	if c.onTool == nil {
 		return
 	}
 	if !tc.headerEmitted {
-		if tc.name == "" && !force {
+		if !tc.deliverable() {
 			return
+		}
+		// One id must never appear on two indexes: if another
+		// state already emitted this id, suppress this header
+		// (and its tail) entirely.
+		for _, other := range c.toolOrder {
+			if other != tc && other.headerEmitted && other.id() == tc.id() {
+				return
+			}
 		}
 		c.onTool(map[string]interface{}{
 			"index": tc.index,
@@ -450,29 +515,63 @@ func (c *turnCollector) maybeEmitTool(tc *toolCallState, force bool) {
 }
 
 // flushToolEmission emits any held tool headers/argument tails at
-// turn end (streaming callers).
+// turn end (streaming callers). Calls still not deliverable (no
+// usable name/id) emit nothing here — they are dropped, never
+// emitted as an invalid header.
 func (c *turnCollector) flushToolEmission() {
 	for _, tc := range c.toolOrder {
-		c.maybeEmitTool(tc, true)
+		c.maybeEmitTool(tc)
 	}
+}
+
+// toolAccepted reports whether a tool state's owner passes the
+// same classification filter toolCallsResult applies.
+func (c *turnCollector) toolAccepted(tc *toolCallState) bool {
+	if tc.owner != "" && c.userIDs[tc.owner] {
+		return false
+	}
+	if tc.owner != "" && len(c.assistantIDs) > 0 && !c.assistantIDs[tc.owner] {
+		return false
+	}
+	return true
+}
+
+// hasDeliverableTool reports whether any accepted tool call is
+// deliverable (usable id+name). It backs the finish_reason
+// derivation: a turn whose only tool calls are undeliverable (and
+// therefore dropped) must not claim tool_calls.
+func (c *turnCollector) hasDeliverableTool() bool {
+	for _, tc := range c.toolOrder {
+		if c.toolAccepted(tc) && tc.deliverable() {
+			return true
+		}
+	}
+	return false
 }
 
 // toolCallsResult assembles the final OpenAI tool_calls list: one
 // entry per tool call, in arrival order, with the stable service
 // call id (falling back to the part id), the function name, and the
-// complete arguments exactly once.
+// complete arguments exactly once. Undeliverable calls (empty id or
+// name) are dropped entirely, and a single id is never emitted
+// twice.
 func (c *turnCollector) toolCallsResult() []map[string]interface{} {
 	if len(c.toolOrder) == 0 {
 		return nil
 	}
 	out := make([]map[string]interface{}, 0, len(c.toolOrder))
+	seenIDs := make(map[string]bool)
 	for _, tc := range c.toolOrder {
-		if tc.owner != "" && c.userIDs[tc.owner] {
+		if !c.toolAccepted(tc) {
 			continue
 		}
-		if tc.owner != "" && len(c.assistantIDs) > 0 && !c.assistantIDs[tc.owner] {
+		if !tc.deliverable() {
 			continue
 		}
+		if seenIDs[tc.id()] {
+			continue
+		}
+		seenIDs[tc.id()] = true
 		args := tc.currentArgs()
 		if args == "" {
 			args = "{}"
@@ -687,12 +786,11 @@ func (c *turnCollector) applySessionTool(payload map[string]any, typ string) {
 	}
 	callID := evString(payload, "id", "callID", "callId", "call_id")
 	partID := evString(payload, "partID", "partId")
-	key := partID
-	if key == "" {
-		key = callID
-	}
 	name := evString(payload, "name", "tool")
-	tc := c.ensureTool(key, callID, name, owner)
+	// Pass the true part/call identities separately: ensureTool
+	// registers both so this path and the part path converge on one
+	// state for the same logical call.
+	tc := c.ensureTool(partID, callID, name, owner)
 	switch typ {
 	case "session.tool.input.delta":
 		tc.delta.WriteString(evString(payload, "delta", "text"))
@@ -705,7 +803,7 @@ func (c *turnCollector) applySessionTool(payload map[string]any, typ string) {
 			tc.setSnapshot(s)
 		}
 	}
-	c.maybeEmitTool(tc, false)
+	c.maybeEmitTool(tc)
 }
 
 func (c *turnCollector) onMessageUpdated(payload map[string]any) {
@@ -790,9 +888,13 @@ func (c *turnCollector) applyPartDelta(payload map[string]any) {
 				callID = cid
 			}
 		}
-		tc := c.ensureTool(partID, callID, name, owner)
+		toolPartID := partID
+		if toolPartID == "__stream__" {
+			toolPartID = "" // sentinel grouping key, never a wire identity
+		}
+		tc := c.ensureTool(toolPartID, callID, name, owner)
 		tc.delta.WriteString(delta)
-		c.maybeEmitTool(tc, false)
+		c.maybeEmitTool(tc)
 	case isReasoningPartType(field):
 		c.applyTextLikeDelta(partID, owner, "reasoning", delta)
 	default: // "text", empty, or unknown field treated as text
@@ -830,18 +932,14 @@ func (c *turnCollector) applyPartUpdated(payload map[string]any) {
 	typ := evString(part, "type")
 	if isToolPartType(typ) {
 		name, callID, args, hasArgs := toolSnapshotFromPart(part)
-		key := evString(part, "id")
-		if key == "" {
-			key = callID
-		}
-		if key == "" {
-			key = "__tool__"
-		}
-		tc := c.ensureTool(key, callID, name, messageID)
+		// True part identity (part.id) separate from callID:
+		// ensureTool registers both, collapsing this path with
+		// the session.* path onto one state per logical call.
+		tc := c.ensureTool(evString(part, "id"), callID, name, messageID)
 		if hasArgs {
 			tc.setSnapshot(args)
 		}
-		c.maybeEmitTool(tc, false)
+		c.maybeEmitTool(tc)
 		return
 	}
 	text, ok := part["text"].(string)
@@ -897,7 +995,7 @@ func (c *turnCollector) result() (text, reasoning, finishReason string) {
 	if reasoning == "" {
 		reasoning = strings.Join(c.deltaReasoning, "")
 	}
-	return text, reasoning, derivedFinishReason(c.finish, c.sawTool)
+	return text, reasoning, derivedFinishReason(c.finish, c.hasDeliverableTool())
 }
 
 func derivedFinishReason(infoFinish string, sawTool bool) string {

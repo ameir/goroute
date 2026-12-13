@@ -1564,16 +1564,24 @@ func TestParseTurnErrorValueMapping(t *testing.T) {
 	}
 }
 
-// tool_calls derivation from the event path: a tool part seen during
-// the turn (even with a later finish=stop) yields
-// finish_reason=tool_calls.
+// tool_calls derivation from the event path: a deliverable tool
+// part seen during the turn (even with a later finish=stop) yields
+// finish_reason=tool_calls. (A nameless/id-less tool part is now
+// dropped whole — see TestStrictToolHeader... in
+// hybridturn_test.go — and no longer claims tool_calls.)
 func TestEventToolCallsFinishReason(t *testing.T) {
 	shrinkEventSeams(t)
 	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "5000")
 	srv, fake := newFakeEventService(t)
 	fake.onPrompt = func(f *fakeEventService, sid, text string) {
 		f.emitMessageUpdated(sid, "a1", "assistant", "")
-		f.emitPartUpdated(sid, "a1", "tp1", "tool", "")
+		f.emit(sid, "message.part.updated", map[string]any{
+			"part": map[string]any{
+				"id": "tp1", "type": "tool", "tool": "shell",
+				"callID": "call-tp1", "messageID": "a1", "sessionID": sid,
+				"state": map[string]any{"input": map[string]any{}},
+			},
+		})
 		f.emitPartDelta(sid, "a1", "p1", "text", "after-tool")
 		f.emitMessageUpdated(sid, "a1", "assistant", "stop")
 		f.emitIdle(sid)
