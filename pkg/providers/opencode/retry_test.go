@@ -5,11 +5,13 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ziuus/goroute/pkg/providers"
 )
@@ -82,6 +84,92 @@ func (r *retryRecorder) snapshot() (sessions, sessionIDs []string, requests int)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]string(nil), r.sessions...), append([]string(nil), r.sessionID...), r.requests
+}
+
+func TestParseRetryAfter(t *testing.T) {
+	now := time.Date(2026, time.January, 2, 15, 4, 5, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want time.Duration
+		ok   bool
+	}{
+		{"delta-seconds", "120", 120 * time.Second, true},
+		{"delta-seconds quota reset", "86214", 86214 * time.Second, true},
+		{"delta-seconds whitespace", " 42 ", 42 * time.Second, true},
+		{"http-date future", now.Add(90 * time.Minute).UTC().Format(http.TimeFormat), 90 * time.Minute, true},
+		{"http-date past", now.Add(-time.Hour).UTC().Format(http.TimeFormat), 0, false},
+		{"absent", "", 0, false},
+		{"garbage", "soon-ish", 0, false},
+		{"fractional garbage", "12.5", 0, false},
+		{"negative", "-30", 0, false},
+		{"delta-seconds overflow saturates", "9999999999", time.Duration(1<<63 - 1), true},
+		{"zero", "0", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := parseRetryAfter(tc.raw, now)
+			if ok != tc.ok || got != tc.want {
+				t.Errorf("parseRetryAfter(%q) = (%v, %v), want (%v, %v)", tc.raw, got, ok, tc.want, tc.ok)
+			}
+		})
+	}
+}
+
+// A free-lane 429 carrying Retry-After: 120 logs the parsed duration
+// (one [opencode] line with the kept-session classification) and
+// stores it for the router's optional RetryAfter() interface.
+func TestNonOverload429LogsAndStoresRetryAfter(t *testing.T) {
+	srv, _ := newRetryRecorder(t, "hy4-flash-free", []retryScriptEntry{
+		{status: http.StatusTooManyRequests, body: nonOverload429Body, retryAfter: "120"},
+	})
+	t.Setenv("HOME", t.TempDir())
+	prov := fastRetryProvider(srv.URL)
+	prov.SetHarness("SYS", nil)
+
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+
+	_, code := callFree(t, prov, retryChatReq(false))
+	if code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429", code)
+	}
+	if got := prov.RetryAfter(); got != 2*time.Minute {
+		t.Errorf("RetryAfter() = %v, want 2m0s from Retry-After: 120", got)
+	}
+	want := `provider=opencode status=429 class=kept-session retry-after=2m0s raw="120"`
+	if !strings.Contains(buf.String(), want) {
+		t.Errorf("log output missing %q;\nlog:\n%s", want, buf.String())
+	}
+}
+
+// A free-lane 429 with no Retry-After header logs retry-after=absent
+// plainly and stores nothing.
+func TestNonOverload429WithoutRetryAfterLogsAbsent(t *testing.T) {
+	srv, _ := newRetryRecorder(t, "hy4-flash-free", []retryScriptEntry{
+		{status: http.StatusTooManyRequests, body: nonOverload429Body},
+	})
+	t.Setenv("HOME", t.TempDir())
+	prov := fastRetryProvider(srv.URL)
+	prov.SetHarness("SYS", nil)
+
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+
+	_, code := callFree(t, prov, retryChatReq(false))
+	if code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429", code)
+	}
+	if got := prov.RetryAfter(); got != 0 {
+		t.Errorf("RetryAfter() = %v, want 0 when the header is absent", got)
+	}
+	want := "status=429 class=kept-session retry-after=absent"
+	if !strings.Contains(buf.String(), want) {
+		t.Errorf("log output missing %q;\nlog:\n%s", want, buf.String())
+	}
 }
 
 const nonOverload429Body = `{"error":{"message":"Free usage limit reached. Please retry after the reset."}}`

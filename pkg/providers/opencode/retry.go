@@ -4,10 +4,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"fmt"
 	"io"
+	"log"
+	"math"
 	"math/big"
 	"net/http"
 	"regexp"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -97,6 +102,100 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	}
 }
 
+// retryAfterFreshness bounds how long a parsed Retry-After remains
+// usable by the router. The router reads RetryAfter immediately after
+// the failed ChatCompletion returns, so a couple of minutes is ample
+// while keeping a stale value from an earlier, unrelated failure (or a
+// different model on this shared provider instance) from leaking into a
+// later cooldown decision.
+const retryAfterFreshness = 2 * time.Minute
+
+// parseRetryAfter parses an upstream Retry-After header tolerantly:
+// delta-seconds ("86214") or an HTTP-date. Absent, garbage, negative,
+// and past-date values all report ok=false; callers distinguish absent
+// from unparsable via the raw header string.
+func parseRetryAfter(raw string, now time.Time) (time.Duration, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+	if secs, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if secs <= 0 {
+			return 0, false
+		}
+		if secs > int64(math.MaxInt64)/int64(time.Second) {
+			// Absurd delta that would overflow time.Duration;
+			// saturate (the router clamps to its sane max).
+			return time.Duration(math.MaxInt64), true
+		}
+		return time.Duration(secs) * time.Second, true
+	}
+	if t, err := http.ParseTime(s); err == nil {
+		if d := t.Sub(now); d > 0 {
+			return d, true
+		}
+	}
+	return 0, false
+}
+
+// retryAfterLogValue renders the retry-after field of the one-line log
+// in logRetryAfter: a duration when parsed, "absent" when the header was
+// missing, and unparsable(<raw>) when present but not usable.
+func retryAfterLogValue(raw string, d time.Duration, ok bool) string {
+	if strings.TrimSpace(raw) == "" {
+		return "absent"
+	}
+	if !ok {
+		return fmt.Sprintf("unparsable(%q)", strings.TrimSpace(raw))
+	}
+	return d.String()
+}
+
+func (p *Provider) setRetryAfter(d time.Duration) {
+	p.retryAfterMu.Lock()
+	defer p.retryAfterMu.Unlock()
+	p.lastRetryAfter = d
+	p.lastRetryAfterAt = time.Now()
+}
+
+func (p *Provider) clearRetryAfter() {
+	p.retryAfterMu.Lock()
+	defer p.retryAfterMu.Unlock()
+	p.lastRetryAfter = 0
+	p.lastRetryAfterAt = time.Time{}
+}
+
+// RetryAfter returns the most recently parsed free-lane Retry-After, or
+// 0 if none was parsed within retryAfterFreshness. It is the optional
+// interface the router type-asserts to bind upstream reset times to
+// combo/provider cooldowns; it is deliberately not part of the shared
+// providers.Provider interface.
+func (p *Provider) RetryAfter() time.Duration {
+	p.retryAfterMu.Lock()
+	defer p.retryAfterMu.Unlock()
+	if p.lastRetryAfter <= 0 || p.lastRetryAfterAt.IsZero() ||
+		time.Since(p.lastRetryAfterAt) > retryAfterFreshness {
+		return 0
+	}
+	return p.lastRetryAfter
+}
+
+// logRetryAfter records the Retry-After of a 429/403 free-lane response
+// (storing the parsed value for RetryAfter, or clearing any stale one)
+// and logs one line with the provider, status, classification, and the
+// parsed/absent/unparsable retry-after value. The model is not in scope
+// in sendInference, so the provider id is the available context.
+func (p *Provider) logRetryAfter(statusCode int, class, raw string, attempt int) {
+	d, ok := parseRetryAfter(raw, time.Now())
+	if ok {
+		p.setRetryAfter(d)
+	} else {
+		p.clearRetryAfter()
+	}
+	log.Printf("[opencode] provider=%s status=%d class=%s retry-after=%s raw=%q attempt=%d",
+		p.id, statusCode, class, retryAfterLogValue(raw, d, ok), strings.TrimSpace(raw), attempt)
+}
+
 // sendInference sends one inference request built by build (a fresh
 // request per attempt, so bodies are never consumed twice). On the
 // free lane it applies the overload classification above; off the free
@@ -122,17 +221,21 @@ func (p *Provider) sendInference(ctx context.Context, freeLane, anonymous bool, 
 			return nil, err
 		}
 		if !freeLane {
+			p.clearRetryAfter()
 			return resp, nil
 		}
 		switch resp.StatusCode {
 		case http.StatusForbidden:
+			p.logRetryAfter(resp.StatusCode, "session-evicted", resp.Header.Get("Retry-After"), attempt)
 			p.forgetSession(convKey)
 			return resp, nil
 		case http.StatusTooManyRequests:
+			rawRetryAfter := resp.Header.Get("Retry-After")
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, overloadMaxExcerptBytes))
 			resp.Body.Close()
 			overloaded := overloadedRe.Match(body)
 			if overloaded && attempt < maxAttempts {
+				p.logRetryAfter(resp.StatusCode, "overload-retry", rawRetryAfter, attempt)
 				if !sleepCtx(ctx, p.overloadBackoff(attempt)) {
 					return nil, ctx.Err()
 				}
@@ -141,9 +244,11 @@ func (p *Provider) sendInference(ctx context.Context, freeLane, anonymous bool, 
 			// Non-overload 429 (and a final, retries-exhausted
 			// overload 429): keep the session, surface the
 			// response untouched for the caller.
+			p.logRetryAfter(resp.StatusCode, "kept-session", rawRetryAfter, attempt)
 			resp.Body = io.NopCloser(bytes.NewReader(body))
 			return resp, nil
 		default:
+			p.clearRetryAfter()
 			return resp, nil
 		}
 	}

@@ -73,11 +73,20 @@ func ClassifyFailure(providerID string, statusCode int, message string, retryAft
 		if quotaRegex.MatchString(lower) {
 			pf.Type = FailureQuotaExhausted
 			pf.Retryable = false
-			pf.LockoutDelay = 1 * time.Hour // Quota exhaustion locks out for 1 hour
+			if pf.RetryAfter > 0 {
+				// Upstream gave a real reset time; honor it instead
+				// of the 1h default. With no Retry-After (the common
+				// case) the 1h quota lockout below is unchanged.
+				pf.LockoutDelay = pf.RetryAfter
+			} else {
+				pf.LockoutDelay = 1 * time.Hour // Quota exhaustion locks out for 1 hour
+			}
 		} else {
 			pf.Type = FailureRateLimit
 			pf.Retryable = true
-			if pf.LockoutDelay <= 30*time.Second {
+			if pf.RetryAfter > 0 {
+				pf.LockoutDelay = pf.RetryAfter
+			} else {
 				pf.LockoutDelay = 60 * time.Second
 			}
 		}

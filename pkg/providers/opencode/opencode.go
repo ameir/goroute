@@ -307,7 +307,14 @@ type Provider struct {
 	// uaOverridden records that the caller configured User-Agent, so the
 	// anonymous-lane CLI identity must not replace it.
 	uaOverridden bool
-	mu           sync.RWMutex
+	// retryAfter* hold the most recent upstream Retry-After parsed on
+	// the free lane (see RetryAfter in retry.go). Guarded separately
+	// from mu: the caller's router reads it immediately after a failed
+	// ChatCompletion, so a short freshness window bounds staleness.
+	retryAfterMu     sync.Mutex
+	lastRetryAfter   time.Duration
+	lastRetryAfterAt time.Time
+	mu               sync.RWMutex
 }
 
 func (p *Provider) SetStrategy(s string) {

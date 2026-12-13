@@ -105,6 +105,41 @@ func (cm *CooldownManager) MarkCooldown(providerID, model string, statusCode int
 	}
 }
 
+// MarkCooldownExact records a cooldown of exactly ttl: no exponential
+// backoff, no maxCooldown cap, and no 1h daily-quota override. It exists
+// for upstream-supplied Retry-After values, where ttl is the provider's
+// own stated reset time (already clamped by the caller to a sane max);
+// a quota reset can legitimately be ~24h, far beyond the 1h cap that
+// MarkCooldown applies to ordinary transient failures. The exhausted
+// flag is still recorded for observability.
+func (cm *CooldownManager) MarkCooldownExact(providerID, model string, statusCode int, reason string, ttl time.Duration) {
+	if ttl <= 0 {
+		cm.MarkCooldown(providerID, model, statusCode, reason, ttl)
+		return
+	}
+	key := providerID + "/" + model
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+
+	target, exists := cm.cooldowns[key]
+	now := time.Now()
+	if !exists {
+		target = &CooldownTarget{
+			ProviderID: providerID,
+			Model:      model,
+		}
+		cm.cooldowns[key] = target
+	} else if now.After(target.CoolingUntil) {
+		// Previous cooldown elapsed: start a fresh failure streak.
+		target.Attempts = 0
+	}
+	target.Reason = reason
+	target.StatusCode = statusCode
+	target.Attempts++
+	target.Exhausted = IsDailyQuotaExhausted(reason)
+	target.CoolingUntil = now.Add(ttl)
+}
+
 func (cm *CooldownManager) IsCooling(providerID, model string) bool {
 	cm.mu.RLock()
 	defer cm.mu.RUnlock()

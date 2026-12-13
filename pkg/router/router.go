@@ -206,6 +206,47 @@ func isTransientStatus(code int) bool {
 	return false
 }
 
+// maxRetryAfterCooldown caps an upstream Retry-After honored as a
+// cooldown. A real daily-quota reset can be ~24h (86214s seen live on
+// the free lane), so the cap leaves headroom above that for HTTP-date
+// skew while still preventing an absurd upstream value from locking a
+// provider out for weeks.
+const maxRetryAfterCooldown = 48 * time.Hour
+
+// retryAfterSecFor returns the provider's last parsed Retry-After in
+// seconds via the optional RetryAfter() interface (never added to the
+// shared providers.Provider interface), clamped to
+// maxRetryAfterCooldown with a log line when clamping bites. Providers
+// without the method, or with no fresh value, yield 0 and callers keep
+// the existing ClassifyFailure defaults.
+func retryAfterSecFor(p providers.Provider) int {
+	ra, ok := p.(interface{ RetryAfter() time.Duration })
+	if !ok {
+		return 0
+	}
+	d := ra.RetryAfter()
+	if d <= 0 {
+		return 0
+	}
+	if d > maxRetryAfterCooldown {
+		log.Printf("[GoRoute] Retry-After %v from provider %s clamped to %v for cooldown", d, p.ID(), maxRetryAfterCooldown)
+		d = maxRetryAfterCooldown
+	}
+	return int(d.Seconds())
+}
+
+// markFailureCooldown applies pf's lockout: an upstream Retry-After on
+// a 429 is honored exactly (MarkCooldownExact, bypassing the 1h cap and
+// daily-quota override in MarkCooldown); everything else keeps the
+// regular MarkCooldown behaviour.
+func markFailureCooldown(providerID, model string, statusCode int, reason string, pf resilience.ProviderFailure) {
+	if pf.RetryAfter > 0 && statusCode == http.StatusTooManyRequests {
+		resilience.GlobalCooldown.MarkCooldownExact(providerID, model, statusCode, reason, pf.LockoutDelay)
+		return
+	}
+	resilience.GlobalCooldown.MarkCooldown(providerID, model, statusCode, reason, pf.LockoutDelay)
+}
+
 // sleepCtx waits for d or until the context is cancelled. Returns false if the
 // context was cancelled during the wait.
 func sleepCtx(ctx context.Context, d time.Duration) bool {
@@ -960,9 +1001,9 @@ func (r *Router) executeComboRecursive(ctx context.Context, combo *Combo, req *p
 			}
 
 			if err != nil {
-				pf := resilience.ClassifyFailure(target.ProviderID, statusCode, err.Error(), 0)
+				pf := resilience.ClassifyFailure(target.ProviderID, statusCode, err.Error(), retryAfterSecFor(prov))
 				log.Printf("[GoRoute] Failover: target %s/%s failed [%s]: %v (status %d), cooling down for %v...", target.ProviderID, target.Model, pf.Type, err, statusCode, pf.LockoutDelay)
-				resilience.GlobalCooldown.MarkCooldown(target.ProviderID, target.Model, statusCode, err.Error(), pf.LockoutDelay)
+				markFailureCooldown(target.ProviderID, target.Model, statusCode, err.Error(), pf)
 				cb.RecordFailure()
 				lastErr = err
 				if statusCode != 0 {
@@ -1015,8 +1056,8 @@ func (r *Router) executeComboRecursive(ctx context.Context, combo *Combo, req *p
 			// Cooldown policy: classify failure using resilience engine. Transient rate limits (60s)
 			// and 5xx outages (20s) use short cooloffs; daily quota exhaustion gets 1h; 400/422 are skipped.
 			if statusCode != 400 && statusCode != 422 {
-				pf := resilience.ClassifyFailure(target.ProviderID, statusCode, errReason, 0)
-				resilience.GlobalCooldown.MarkCooldown(target.ProviderID, target.Model, statusCode, errReason, pf.LockoutDelay)
+				pf := resilience.ClassifyFailure(target.ProviderID, statusCode, errReason, retryAfterSecFor(prov))
+				markFailureCooldown(target.ProviderID, target.Model, statusCode, errReason, pf)
 				if pf.Type == resilience.FailureQuotaExhausted {
 					state.exhaustedProviders[target.ProviderID] = true
 				}
@@ -1247,9 +1288,9 @@ func (r *Router) executeDirect(ctx context.Context, req *providers.ChatRequest, 
 			if errMsg == "" {
 				errMsg = fmt.Sprintf("HTTP %d", statusCode)
 			}
-			pf := resilience.ClassifyFailure(p.ID(), statusCode, errMsg, 0)
+			pf := resilience.ClassifyFailure(p.ID(), statusCode, errMsg, retryAfterSecFor(p))
 			log.Printf("[GoRoute] executeDirect: provider %s failed [%s] (status %d, err: %v), cooling down for %v...", p.ID(), pf.Type, statusCode, err, pf.LockoutDelay)
-			resilience.GlobalCooldown.MarkCooldown(p.ID(), req.Model, statusCode, errMsg, pf.LockoutDelay)
+			markFailureCooldown(p.ID(), req.Model, statusCode, errMsg, pf)
 			cb.RecordFailure()
 			if pf.Type == resilience.FailureQuotaExhausted {
 				state.exhaustedProviders[p.ID()] = true
