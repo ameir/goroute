@@ -79,11 +79,26 @@ func strictCollectStream(t *testing.T, sse string) *strictRespAssembler {
 			t.Errorf("strict: index %d never got a valid header (id=%q name=%q)", idx, call.id, call.name)
 		}
 	}
+	if a.finish == "tool_calls" && len(a.calls) == 0 {
+		t.Errorf("strict: finish_reason=tool_calls but no tool call was emitted")
+	}
+	if a.finish != "" && a.finish != "tool_calls" && a.finish != "error" && len(a.calls) > 0 {
+		t.Errorf("strict: finish_reason=%q but %d tool call(s) were emitted", a.finish, len(a.calls))
+	}
 	return a
 }
 
 func (a *strictRespAssembler) add(tc map[string]interface{}) {
-	idxF, _ := tc["index"].(float64)
+	idxVal, present := tc["index"]
+	if !present {
+		a.t.Errorf("strict: tool_calls fragment missing index: %#v", tc)
+		return
+	}
+	idxF, ok := idxVal.(float64)
+	if !ok {
+		a.t.Errorf("strict: tool_calls fragment has non-numeric index %T: %#v", idxVal, tc)
+		return
+	}
 	idx := int(idxF)
 	fn, _ := tc["function"].(map[string]interface{})
 	call, exists := a.calls[idx]
@@ -105,6 +120,15 @@ func (a *strictRespAssembler) add(tc map[string]interface{}) {
 		call = &strictRespCall{id: id, name: name}
 		a.calls[idx] = call
 	} else {
+		// A second header-shaped fragment (id + function name)
+		// on an existing index is a re-creation, not a tail —
+		// the duplicated-arguments corruption shape. Flag it
+		// even when id/name happen to agree.
+		if _, hasID := tc["id"]; hasID {
+			if name, _ := fn["name"].(string); name != "" {
+				a.t.Errorf("strict: second header for index %d: %#v", idx, tc)
+			}
+		}
 		if id, present := tc["id"].(string); present && id != "" && id != call.id {
 			a.t.Errorf("strict: index %d id changed mid-stream: %q -> %q", idx, call.id, id)
 		}

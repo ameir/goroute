@@ -244,6 +244,10 @@ type responsesToolCallState struct {
 	snap          string
 	hasSnap       bool
 	headerEmitted bool
+	// dropLogged makes the undeliverable/duplicate drop log lines
+	// fire once per call even when drop points run repeatedly
+	// (assembled()/hasTools() are consulted more than once).
+	dropLogged bool
 }
 
 func (tc *responsesToolCallState) id() string {
@@ -259,6 +263,17 @@ func (tc *responsesToolCallState) id() string {
 // entirely rather than emitted as an invalid header.
 func (tc *responsesToolCallState) deliverable() bool {
 	return tc.name != "" && tc.id() != ""
+}
+
+// logDropOnce records (once per call) that this call is being
+// dropped rather than emitted, with its id/name state and the
+// reason — the only signal if the service keeps omitting names.
+func (tc *responsesToolCallState) logDropOnce(reason string) {
+	if tc.dropLogged {
+		return
+	}
+	tc.dropLogged = true
+	log.Printf("[opencode] dropping tool call index=%d id=%q name=%q itemID=%q callID=%q reason=%s", tc.index, tc.id(), tc.name, tc.itemID, tc.callID, reason)
 }
 
 // setSnapshot records a full-arguments snapshot. Among semantically
@@ -398,7 +413,12 @@ func (c *responsesToolCollector) assembled() []map[string]interface{} {
 	for _, tc := range c.order {
 		// Drop undeliverable calls (empty id/name) entirely and
 		// never emit one id twice.
-		if !tc.deliverable() || seenIDs[tc.id()] {
+		if !tc.deliverable() {
+			tc.logDropOnce("undeliverable in assembled result: empty id and/or name")
+			continue
+		}
+		if seenIDs[tc.id()] {
+			tc.logDropOnce("duplicate id in assembled result")
 			continue
 		}
 		seenIDs[tc.id()] = true
@@ -501,6 +521,7 @@ func translateResponsesStream(r io.ReadCloser, model string) io.ReadCloser {
 			}
 			for _, other := range tools.order {
 				if other != tc && other.headerEmitted && other.id() == tc.id() {
+					tc.logDropOnce("duplicate id already emitted on another index")
 					return false
 				}
 			}
@@ -529,6 +550,17 @@ func translateResponsesStream(r io.ReadCloser, model string) io.ReadCloser {
 				}
 			}
 			return false
+		}
+		// logHeldDrops records every still-undeliverable held call
+		// at a terminal event: those calls are dropped whole (no
+		// header ever went out for them), and the log line is the
+		// only signal that the service omitted the id/name.
+		logHeldDrops := func(where string) {
+			for _, tc := range tools.order {
+				if !tc.headerEmitted && !tc.deliverable() {
+					tc.logDropOnce("held undeliverable at " + where + ": empty id and/or name")
+				}
+			}
 		}
 		// emitToolSnapshot forwards only the part of a full-arguments
 		// snapshot that was not already streamed for this call (see
@@ -698,6 +730,7 @@ func translateResponsesStream(r io.ReadCloser, model string) io.ReadCloser {
 				if finishReason != "tool_calls" || !anyHeaderEmitted() {
 					finishReason = "stop"
 				}
+				logHeldDrops("response.completed")
 				chunk(map[string]interface{}{}, finishReason)
 				fmt.Fprint(pw, "data: [DONE]\n\n")
 				return
@@ -713,6 +746,7 @@ func translateResponsesStream(r io.ReadCloser, model string) io.ReadCloser {
 					mapped = "length"
 				}
 				log.Printf("[opencode] model=%s response.incomplete reason=%q finish_reason=%s", model, reason, mapped)
+				logHeldDrops("response.incomplete")
 				chunk(map[string]interface{}{}, mapped)
 				fmt.Fprint(pw, "data: [DONE]\n\n")
 				return
@@ -730,6 +764,7 @@ func translateResponsesStream(r io.ReadCloser, model string) io.ReadCloser {
 		if finishReason == "tool_calls" && !anyHeaderEmitted() {
 			finishReason = "stop"
 		}
+		logHeldDrops("stream end without terminal event")
 		chunk(map[string]interface{}{}, finishReason)
 		fmt.Fprint(pw, "data: [DONE]\n\n")
 	}()
