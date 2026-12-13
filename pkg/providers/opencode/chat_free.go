@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"sort"
 	"strconv"
@@ -268,9 +269,93 @@ func freeLaneChatPayload(req *providers.ChatRequest, harness harnessConfig, anon
 
 // chatToolCall accumulates streamed tool-call fragments by output index.
 type chatToolCall struct {
+	index     int
 	id        string
 	name      string
 	arguments strings.Builder
+	// dropLogged makes the undeliverable/duplicate drop log lines
+	// fire once per call (see logDropOnce).
+	dropLogged bool
+}
+
+// deliverable reports whether this call may be put on the wire: a
+// strict OpenAI client requires id AND function name when creating
+// a tool call, so a call missing either is dropped entirely rather
+// than emitted as an invalid entry (mirrors the Responses lane).
+func (c *chatToolCall) deliverable() bool {
+	return c.id != "" && c.name != ""
+}
+
+// logDropOnce records (once per call) that this call is being
+// dropped rather than emitted, with its id/name state and the
+// reason — the only signal if the service keeps omitting names.
+func (c *chatToolCall) logDropOnce(reason string) {
+	if c.dropLogged {
+		return
+	}
+	c.dropLogged = true
+	log.Printf("[opencode] dropping tool call index=%d id=%q name=%q reason=%s", c.index, c.id, c.name, reason)
+}
+
+// assembledChatToolCalls renders the accumulated calls in index
+// order, dropping undeliverable calls (empty id/name) entirely and
+// never emitting one id twice (the lowest-index deliverable
+// instance wins). Returns nil when nothing deliverable remains.
+func assembledChatToolCalls(byIndex map[int]*chatToolCall) []map[string]interface{} {
+	if len(byIndex) == 0 {
+		return nil
+	}
+	idxs := make([]int, 0, len(byIndex))
+	for idx := range byIndex {
+		idxs = append(idxs, idx)
+	}
+	sort.Ints(idxs)
+	out := make([]map[string]interface{}, 0, len(idxs))
+	seenIDs := make(map[string]bool, len(idxs))
+	for _, idx := range idxs {
+		c := byIndex[idx]
+		if !c.deliverable() {
+			c.logDropOnce("undeliverable in assembled result: empty id and/or name")
+			continue
+		}
+		if seenIDs[c.id] {
+			c.logDropOnce("duplicate id in assembled result")
+			continue
+		}
+		seenIDs[c.id] = true
+		out = append(out, map[string]interface{}{
+			"id":   c.id,
+			"type": "function",
+			"function": map[string]interface{}{
+				"name":      c.name,
+				"arguments": c.arguments.String(),
+			},
+		})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// chatFinishReason derives the collapsed completion's finish_reason.
+// A deliverable emitted call is the ONLY path to "tool_calls" (and
+// it beats "length", mirroring the Responses/CLI lanes): a
+// tool-family upstream string alone must not claim tool_calls when
+// every call was dropped as undeliverable. With no deliverable
+// call, "length" is preserved and any other upstream finish passes
+// through unchanged.
+func chatFinishReason(upstream string, hasDeliverableTool bool) string {
+	if hasDeliverableTool {
+		return "tool_calls"
+	}
+	switch strings.ToLower(strings.TrimSpace(upstream)) {
+	case "length":
+		return "length"
+	case "", "tool_calls", "tool_call", "function_call", "function_calls":
+		return "stop"
+	}
+	return upstream
 }
 
 // sseUpstreamError carries a mid-stream SSE error event from upstream. The
@@ -531,36 +616,16 @@ func chatCompletionFromSSE(r io.Reader, model string) ([]byte, error) {
 	if chunkID == "" {
 		chunkID = fmt.Sprintf("chatcmpl-%d", created)
 	}
-	if finish == "" {
-		if len(byIndex) > 0 {
-			finish = "tool_calls"
-		} else {
-			finish = "stop"
-		}
-	}
+	// Only deliverable calls (non-empty id+name, unique id) are
+	// emitted, and only they may claim finish_reason=tool_calls.
+	tcs := assembledChatToolCalls(byIndex)
+	finish = chatFinishReason(finish, len(tcs) > 0)
 
 	message := map[string]interface{}{"role": "assistant", "content": content.String()}
 	if reasoning.Len() > 0 {
 		message["reasoning_content"] = reasoning.String()
 	}
-	if len(byIndex) > 0 {
-		idxs := make([]int, 0, len(byIndex))
-		for idx := range byIndex {
-			idxs = append(idxs, idx)
-		}
-		sort.Ints(idxs)
-		tcs := make([]map[string]interface{}, 0, len(idxs))
-		for _, idx := range idxs {
-			c := byIndex[idx]
-			tcs = append(tcs, map[string]interface{}{
-				"id":   c.id,
-				"type": "function",
-				"function": map[string]interface{}{
-					"name":      c.name,
-					"arguments": c.arguments.String(),
-				},
-			})
-		}
+	if len(tcs) > 0 {
 		message["tool_calls"] = tcs
 	}
 
@@ -605,7 +670,7 @@ func collectChatDelta(delta map[string]interface{}, content, reasoning *strings.
 		}
 		call, ok := byIndex[idx]
 		if !ok {
-			call = &chatToolCall{}
+			call = &chatToolCall{index: idx}
 			byIndex[idx] = call
 		}
 		if id, ok := tc["id"].(string); ok && id != "" {
