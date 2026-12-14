@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ziuus/goroute/pkg/providers"
+	"github.com/ziuus/goroute/pkg/resilience"
 )
 
 type mockProvider struct {
@@ -61,32 +62,36 @@ func (m *timedProvider) ChatCompletion(ctx context.Context, req *providers.ChatR
 }
 
 func TestTargetTimeoutMsProviderAware(t *testing.T) {
-	// Global default: 300s (300000ms) for every provider type, opencode-cli
-	// included, when neither env var is set. This pins a hung non-cli
-	// upstream's failover at ~300s rather than the old 30s.
+	// Global default: OFF (0) for every provider type, opencode-cli
+	// included, when neither env var is set. 0 means no per-target /
+	// slow-response timeout is armed at all. (Setting
+	// GOROUTE_SLOW_RESPONSE_MS=300000 restores the previous 300s default.)
 	t.Setenv("GOROUTE_SLOW_RESPONSE_MS", "")
 	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "")
-	if got := targetTimeoutMs("mock"); got != 300000 {
-		t.Errorf("generic timeout = %dms, want 300000", got)
+	if got := targetTimeoutMs("mock"); got != 0 {
+		t.Errorf("generic timeout = %dms, want 0 (off)", got)
 	}
-	if got := targetTimeout("mock"); got != 300*time.Second {
-		t.Errorf("generic timeout (duration) = %v, want 300s", got)
+	if got := targetTimeout("mock"); got != 0 {
+		t.Errorf("generic timeout (duration) = %v, want 0 (off)", got)
 	}
-	if got := targetTimeoutMs("opencode-cli"); got != 300000 {
-		t.Errorf("opencode-cli timeout = %dms, want 300000", got)
+	if got := targetTimeoutMs("opencode-cli"); got != 0 {
+		t.Errorf("opencode-cli timeout = %dms, want 0 (off)", got)
 	}
-	if got := targetTimeoutMs("OpenCode-CLI"); got != 300000 {
-		t.Errorf("opencode-cli timeout (case) = %dms, want 300000", got)
+	if got := targetTimeoutMs("OpenCode-CLI"); got != 0 {
+		t.Errorf("opencode-cli timeout (case) = %dms, want 0 (off)", got)
 	}
-	if got := slowResponseMs(); got != 300000 {
-		t.Errorf("slowResponseMs = %dms, want 300000", got)
+	if got := slowResponseMs(); got != 0 {
+		t.Errorf("slowResponseMs = %dms, want 0 (off)", got)
 	}
 	// The router and the opencode-cli provider share one resolution.
-	if got := providers.OpenCodeCLIGenerationTimeout(); got != 300*time.Second {
-		t.Errorf("OpenCodeCLIGenerationTimeout() = %v, want 300s", got)
+	if got := providers.OpenCodeCLIGenerationTimeout(); got != 0 {
+		t.Errorf("OpenCodeCLIGenerationTimeout() = %v, want 0 (off)", got)
 	}
-	if got := providers.SlowResponseTimeout(); got != 300*time.Second {
-		t.Errorf("SlowResponseTimeout() = %v, want 300s", got)
+	if got := providers.SlowResponseTimeout(); got != 0 {
+		t.Errorf("SlowResponseTimeout() = %v, want 0 (off)", got)
+	}
+	if got := providers.DefaultSlowResponseTimeout; got != 0 {
+		t.Errorf("DefaultSlowResponseTimeout = %v, want 0 (off)", got)
 	}
 
 	// Global env override applies to all providers; with no cli override
@@ -114,25 +119,53 @@ func TestTargetTimeoutMsProviderAware(t *testing.T) {
 	}
 
 	// Cli override alone (no global override): other providers keep the
-	// 300s global default.
+	// off (0) global default.
 	t.Setenv("GOROUTE_SLOW_RESPONSE_MS", "")
-	if got := targetTimeoutMs("mock"); got != 300000 {
-		t.Errorf("generic timeout with cli env only = %dms, want 300000", got)
+	if got := targetTimeoutMs("mock"); got != 0 {
+		t.Errorf("generic timeout with cli env only = %dms, want 0 (off)", got)
 	}
 	if got := targetTimeoutMs("opencode-cli"); got != 4567 {
 		t.Errorf("opencode-cli timeout with cli env only = %dms, want 4567", got)
 	}
 
-	// Invalid/zero/negative env values fall back to the new defaults: an
-	// invalid cli value inherits the (also invalid) global default of 300s.
-	for _, bad := range []string{"abc", "0", "-100", "12.5", "   "} {
+	// Explicit zero is a setting (off), not "unset": a zero global turns
+	// every provider off when the cli var is unset, and a zero cli var
+	// turns only opencode-cli off even when the global budget is positive.
+	t.Setenv("GOROUTE_SLOW_RESPONSE_MS", "0")
+	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "")
+	if got := targetTimeoutMs("mock"); got != 0 {
+		t.Errorf("generic timeout with zero global env = %dms, want 0 (off)", got)
+	}
+	if got := targetTimeoutMs("opencode-cli"); got != 0 {
+		t.Errorf("opencode-cli timeout with zero global env = %dms, want 0 (off)", got)
+	}
+	t.Setenv("GOROUTE_SLOW_RESPONSE_MS", "1234")
+	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "0")
+	if got := targetTimeoutMs("mock"); got != 1234 {
+		t.Errorf("generic timeout with zero cli env = %dms, want 1234", got)
+	}
+	if got := targetTimeoutMs("opencode-cli"); got != 0 {
+		t.Errorf("opencode-cli timeout with zero cli env = %dms, want 0 (off)", got)
+	}
+	t.Setenv("GOROUTE_SLOW_RESPONSE_MS", "120000")
+	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "")
+	if got := targetTimeoutMs("mock"); got != 120000 {
+		t.Errorf("generic timeout with 120s global env = %dms, want 120000", got)
+	}
+	if got := targetTimeout("mock"); got != 120*time.Second {
+		t.Errorf("generic timeout (duration) with 120s global env = %v, want 120s", got)
+	}
+
+	// Invalid/negative env values are not settings and fall back: an
+	// invalid cli value inherits the (also invalid) global default of off.
+	for _, bad := range []string{"abc", "-100", "12.5", "   "} {
 		t.Setenv("GOROUTE_SLOW_RESPONSE_MS", bad)
 		t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", bad)
-		if got := targetTimeoutMs("mock"); got != 300000 {
-			t.Errorf("generic timeout with env %q = %dms, want 300000", bad, got)
+		if got := targetTimeoutMs("mock"); got != 0 {
+			t.Errorf("generic timeout with env %q = %dms, want 0 (off)", bad, got)
 		}
-		if got := targetTimeoutMs("opencode-cli"); got != 300000 {
-			t.Errorf("opencode-cli timeout with env %q = %dms, want 300000", bad, got)
+		if got := targetTimeoutMs("opencode-cli"); got != 0 {
+			t.Errorf("opencode-cli timeout with env %q = %dms, want 0 (off)", bad, got)
 		}
 	}
 
@@ -141,6 +174,176 @@ func TestTargetTimeoutMsProviderAware(t *testing.T) {
 	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "abc")
 	if got := targetTimeoutMs("opencode-cli"); got != 1234 {
 		t.Errorf("opencode-cli timeout with invalid cli env = %dms, want 1234", got)
+	}
+}
+
+// The off-budget helper: budget 0 (or any non-positive budget) is never
+// exceeded, no matter how long a response took; a positive budget keeps
+// the strict-greater-than slow-response comparison.
+func TestIsSlowResponseOffBudget(t *testing.T) {
+	cases := []struct {
+		elapsedMs int64
+		budgetMs  int64
+		want      bool
+	}{
+		{elapsedMs: 0, budgetMs: 0, want: false},
+		{elapsedMs: 1, budgetMs: 0, want: false},
+		{elapsedMs: 300000, budgetMs: 0, want: false},
+		{elapsedMs: 100000, budgetMs: -1, want: false},
+		{elapsedMs: 99, budgetMs: 100, want: false},
+		{elapsedMs: 100, budgetMs: 100, want: false},
+		{elapsedMs: 101, budgetMs: 100, want: true},
+	}
+	for _, tc := range cases {
+		if got := isSlowResponse(tc.elapsedMs, tc.budgetMs); got != tc.want {
+			t.Errorf("isSlowResponse(elapsed=%d, budget=%d) = %v, want %v", tc.elapsedMs, tc.budgetMs, got, tc.want)
+		}
+	}
+}
+
+// callUpstream with a 0 timeout must not arm a timer: a call slower than
+// 0 (any real call) completes, is not marked timedOut, and its context
+// is not cancelled underneath it. This fails on the pre-change code,
+// where AfterFunc(0) fired immediately.
+func TestCallUpstreamZeroTimeoutIsOff(t *testing.T) {
+	res := callUpstream(context.Background(), 0, func(ctx context.Context) (io.ReadCloser, bool, int, error) {
+		select {
+		case <-ctx.Done():
+			return nil, false, 0, ctx.Err()
+		case <-time.After(60 * time.Millisecond):
+		}
+		return io.NopCloser(bytes.NewReader([]byte("ok"))), false, http.StatusOK, nil
+	})
+	if res.timedOut {
+		t.Error("zero timeout must be off: call marked timedOut")
+	}
+	if res.err != nil || res.status != http.StatusOK {
+		t.Fatalf("zero timeout call: status=%d err=%v, want 200/nil", res.status, res.err)
+	}
+	if res.body != nil {
+		res.body.Close()
+	}
+
+	// Negative timeouts are off too, never an already-expired timer.
+	res = callUpstream(context.Background(), -time.Second, func(ctx context.Context) (io.ReadCloser, bool, int, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, false, 0, err
+		}
+		return io.NopCloser(bytes.NewReader([]byte("ok"))), false, http.StatusOK, nil
+	})
+	if res.timedOut || res.err != nil || res.status != http.StatusOK {
+		t.Errorf("negative timeout call: timedOut=%v status=%d err=%v, want false/200/nil", res.timedOut, res.status, res.err)
+	}
+	if res.body != nil {
+		res.body.Close()
+	}
+}
+
+// Off budget must not disable caller cancellation: cancelling the parent
+// context still aborts the in-flight call, and that abort is NOT a
+// timeout (timedOut stays false).
+func TestCallUpstreamOffStillHonoursParentCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	res := callUpstream(ctx, 0, func(ctx context.Context) (io.ReadCloser, bool, int, error) {
+		<-ctx.Done()
+		return nil, false, 0, ctx.Err()
+	})
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Errorf("parent cancel took %s to abort an off-budget call", elapsed)
+	}
+	if res.timedOut {
+		t.Error("parent cancellation must not be marked timedOut")
+	}
+	if res.err == nil {
+		t.Fatal("off-budget call blocked on ctx must return the parent cancellation error")
+	}
+}
+
+// Positive-budget behaviour of callUpstream is unchanged: a call that
+// blocks past the budget is cancelled and marked timedOut.
+func TestCallUpstreamPositiveTimeoutStillFires(t *testing.T) {
+	res := callUpstream(context.Background(), 30*time.Millisecond, func(ctx context.Context) (io.ReadCloser, bool, int, error) {
+		<-ctx.Done()
+		return nil, false, 0, ctx.Err()
+	})
+	if !res.timedOut {
+		t.Error("positive timeout: call blocked past budget must be marked timedOut")
+	}
+}
+
+// KEY REGRESSION (combo path): with the budget OFF (explicit
+// GOROUTE_SLOW_RESPONSE_MS=0), a response that takes any real time
+// (150ms >> 0) must succeed on the first target — not be counted as a
+// slow response, cooled down, or failed over.
+func TestRouterComboOffBudgetSlowSuccessSucceedsWithoutCooldown(t *testing.T) {
+	t.Setenv("GOROUTE_SLOW_RESPONSE_MS", "0")
+	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "")
+
+	slow := &timedProvider{id: "off-slow-combo", typ: "mock", delay: 150 * time.Millisecond}
+	backup := &mockProvider{id: "off-backup-combo"}
+
+	r := NewRouter()
+	r.RegisterProvider(slow)
+	r.RegisterProvider(backup)
+	r.RegisterCombo("off-budget-combo", "failover", []Target{
+		{ProviderID: "off-slow-combo", Model: "some-model"},
+		{ProviderID: "off-backup-combo", Model: "some-model"},
+	})
+
+	body, _, status, meta, err := r.ExecuteEx(context.Background(), &providers.ChatRequest{
+		Model:    "off-budget-combo",
+		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	defer body.Close()
+	if status != http.StatusOK || meta == nil || meta.ProviderID != "off-slow-combo" {
+		t.Fatalf("expected off-slow-combo to serve under off budget, status=%d meta=%+v", status, meta)
+	}
+	if backup.callCount != 0 {
+		t.Errorf("backup must not be called under off budget, got %d", backup.callCount)
+	}
+	if resilience.GlobalCooldown.IsCooling("off-slow-combo", "some-model") {
+		t.Error("off-budget slow success must not cool the target down")
+	}
+}
+
+// KEY REGRESSION (direct-failover path): same off-budget guarantee on
+// the no-combo candidate path, where the slow-response check lives at
+// the other site.
+func TestRouterDirectOffBudgetSlowSuccessSucceedsWithoutCooldown(t *testing.T) {
+	t.Setenv("GOROUTE_SLOW_RESPONSE_MS", "0")
+	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "")
+
+	slow := &timedProvider{id: "a-off-direct", typ: "mock", delay: 150 * time.Millisecond}
+	backup := &mockProvider{id: "b-off-direct-backup"}
+
+	r := NewRouter()
+	r.RegisterProvider(slow)
+	r.RegisterProvider(backup)
+
+	body, _, status, meta, err := r.ExecuteEx(context.Background(), &providers.ChatRequest{
+		Model:    "unknown/off-direct-model",
+		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	defer body.Close()
+	if status != http.StatusOK || meta == nil || meta.ProviderID != "a-off-direct" {
+		t.Fatalf("expected a-off-direct to serve under off budget, status=%d meta=%+v", status, meta)
+	}
+	if backup.callCount != 0 {
+		t.Errorf("backup must not be called under off budget, got %d", backup.callCount)
+	}
+	if resilience.GlobalCooldown.IsCooling("a-off-direct", "unknown/off-direct-model") {
+		t.Error("off-budget slow success must not cool the target down (direct path)")
 	}
 }
 
@@ -219,7 +422,7 @@ func TestRouterComboOpenCodeCLIHungFailsOverWithinBudget(t *testing.T) {
 
 // Non-cli providers use the global budget: a target slower than
 // GOROUTE_SLOW_RESPONSE_MS (here shrunk via env for the test; the unset
-// default is now 300s, pinned in TestTargetTimeoutMsProviderAware) times
+// default is off, pinned in TestTargetTimeoutMsProviderAware) times
 // out and fails over, unaffected by the cli-specific override.
 func TestRouterComboGenericProviderTimeoutUnchanged(t *testing.T) {
 	t.Setenv("GOROUTE_SLOW_RESPONSE_MS", "100")
@@ -256,7 +459,7 @@ func TestRouterComboGenericProviderTimeoutUnchanged(t *testing.T) {
 
 // The direct-failover path (no combo, no provider prefix match) enforces
 // the same global budget as the combo cascade: a hung non-cli provider
-// times out per GOROUTE_SLOW_RESPONSE_MS (300s default, pinned in
+// times out per GOROUTE_SLOW_RESPONSE_MS (off by default, pinned in
 // TestTargetTimeoutMsProviderAware) and fails over to the next candidate.
 // Candidate order is ID order, so a-direct-hung is tried first. This test
 // is path coverage for the direct-failover path rather than delta-pinning:

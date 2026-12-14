@@ -364,6 +364,24 @@ func generationTimeoutError(budget time.Duration) error {
 	return fmt.Errorf("opencode: generation timed out after %s: %w", budget, context.DeadlineExceeded)
 }
 
+// generationContext derives the whole-generation context from
+// parentCtx. A positive budget arms a WithTimeout deadline and returns
+// it as deadline; an off budget (<= 0, i.e. 0 from the default or an
+// explicit "=0") derives a plain WithCancel context with NO deadline
+// and returns the zero time.Time as deadline. The zero deadline is the
+// "no deadline" sentinel everywhere: generationCtxError treats it as
+// never expiring, never as a deadline already in the past. Cancelling
+// parentCtx still cancels the returned context in both shapes, so an
+// off-budget generation terminates when the caller goes away.
+func generationContext(parentCtx context.Context, budget time.Duration) (context.Context, context.CancelFunc, time.Time) {
+	if budget <= 0 {
+		ctx, cancel := context.WithCancel(parentCtx)
+		return ctx, cancel, time.Time{}
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, budget)
+	return ctx, cancel, time.Now().Add(budget)
+}
+
 // generationCtxError reports whether ctx or the parent has expired and,
 // if so, the (status, error) to surface. Budget expiry yields the
 // unified 504/DeadlineExceeded shape above, and so does a parent
@@ -373,7 +391,8 @@ func generationTimeoutError(budget time.Duration) error {
 // still recognise context.Canceled and stop the cascade instead of
 // failing over a client that has gone away. Interrupting the session
 // is the caller's job (abortSession), so every expiry path fires it
-// exactly once.
+// exactly once. An off budget (<= 0) has no deadline to expire: only
+// parent expiry is reported, and a zero deadline never counts as past.
 func generationCtxError(parentCtx, ctx context.Context, budget time.Duration, deadline time.Time) (int, error, bool) {
 	if err := parentCtx.Err(); err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
@@ -381,7 +400,15 @@ func generationCtxError(parentCtx, ctx context.Context, budget time.Duration, de
 		}
 		return http.StatusBadGateway, fmt.Errorf("opencode: %w", err), true
 	}
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) || !time.Now().Before(deadline) {
+	// Off budget: there is no generation deadline to expire. ctx was
+	// derived with WithCancel (see generationContext), so its expiry
+	// is parent expiry, already handled above; a zero deadline must
+	// never read as already-past. Do not let ctx/deadline state turn
+	// an off budget into an immediate 504.
+	if budget <= 0 {
+		return 0, nil, false
+	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) || (!deadline.IsZero() && !time.Now().Before(deadline)) {
 		return http.StatusGatewayTimeout, generationTimeoutError(budget), true
 	}
 	return 0, nil, false
@@ -390,20 +417,25 @@ func generationCtxError(parentCtx, ctx context.Context, budget time.Duration, de
 func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatRequest) (io.ReadCloser, bool, int, error) {
 	// One shared generation budget bounds the whole call end to end —
 	// session create, model selection, prompt, /wait and the message
-	// poll — not just the poll. The router enforces the same budget on
-	// its cascade paths, but the prefixed direct path has no router
-	// timeout, so without this context a hung /wait (or prompt) would
-	// run until the 10-minute http.Client timeout instead of failing
-	// over within the budget. OpenCodeCLIGenerationTimeout resolves the
-	// cli-only GOROUTE_OPENCODE_CLI_TIMEOUT_MS override when set and
-	// otherwise the global slow-response budget, exactly as the router's
-	// targetTimeout does for this provider type. parentCtx is retained to tell a caller
-	// cancellation apart from budget expiry below; abortSession runs
-	// on a WithoutCancel context, so interrupting the session still
-	// works (bounded to 3s) after either fires.
+	// poll — not just the poll, when the budget is on. The router
+	// enforces the same budget on its cascade paths, but the prefixed
+	// direct path has no router timeout, so without this context a hung
+	// /wait (or prompt) would run until the 10-minute http.Client
+	// timeout instead of failing over within the budget.
+	// OpenCodeCLIGenerationTimeout resolves the cli-only
+	// GOROUTE_OPENCODE_CLI_TIMEOUT_MS override when set (0 = off for the
+	// cli type) and otherwise the global slow-response budget (0 = off
+	// by default), exactly as the router's targetTimeout does for this
+	// provider type. generationContext arms WithTimeout only for a
+	// positive budget; off derives a WithCancel context with no deadline
+	// (deadline stays zero, meaning never expired), still bounded by
+	// parentCtx. parentCtx is retained to tell a caller cancellation
+	// apart from budget expiry below; abortSession runs on a
+	// WithoutCancel context, so interrupting the session still works
+	// (bounded to 3s) after either fires.
 	parentCtx := ctx
 	budget := providers.OpenCodeCLIGenerationTimeout()
-	ctx, cancel := context.WithTimeout(parentCtx, budget)
+	ctx, cancel, deadline := generationContext(parentCtx, budget)
 	// transferred is set (by this goroutine, before spawning) when a
 	// streaming event turn hands lock/budget ownership to its
 	// goroutine; the deferred release below then stands down.
@@ -424,7 +456,6 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 			releaseAll()
 		}
 	}()
-	deadline := time.Now().Add(budget)
 
 	// 1. Derive the model identity and the full flattened prompt. Both
 	// are pure functions of the request, so they are computed before
@@ -743,7 +774,9 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 	// the start of the call: prompt and /wait consume the same budget,
 	// so the poll only gets whatever remains of it, and the budget
 	// context above bounds every preceding call too. A hung session
-	// therefore still fails finitely, within the one budget.
+	// therefore still fails finitely, within the one budget — unless the
+	// budget is off (0), when the poll is bounded only by parentCtx
+	// cancellation (and each individual HTTP call by the client timeout).
 	var text string
 	pollCount := 0
 	for {

@@ -23,11 +23,16 @@ import (
 const MuseMinOutputTokens = 16_384
 
 // DefaultSlowResponseTimeout is the global default per-target /
-// slow-response timeout for ALL providers: 300s. It is the single source
-// of truth for that default, shared by the router's slow-response budget
-// (all provider types, on both the combo-cascade and direct-failover
-// paths) and the opencode-cli generation budget below.
-const DefaultSlowResponseTimeout = 300 * time.Second
+// slow-response timeout for ALL providers: 0, meaning OFF (no timeout).
+// It is the single source of truth for that default, shared by the
+// router's slow-response budget (all provider types, on both the
+// combo-cascade and direct-failover paths) and the opencode-cli
+// generation budget below, so the two cannot drift. A budget of 0 must
+// never be armed as a timer/context deadline (that would expire
+// immediately); every arm site checks for off explicitly. To restore a
+// finite budget, set GOROUTE_SLOW_RESPONSE_MS to a positive millisecond
+// value (e.g. 300000 for the previous 300s behaviour).
+const DefaultSlowResponseTimeout = 0
 
 // maxPositiveMsEnv caps env-derived millisecond budgets at 1 hour.
 // Values above it are clamped to the cap (chosen over falling back to
@@ -39,13 +44,16 @@ const DefaultSlowResponseTimeout = 300 * time.Second
 // fail ParseInt and fall back per the usual precedence.
 const maxPositiveMsEnv = int64(time.Hour / time.Millisecond)
 
-// parsePositiveMsEnv parses a milliseconds env var. Only a non-empty,
-// parseable, strictly positive integer counts as set; unset, empty,
-// whitespace, invalid, zero, negative, or non-integer values fall back.
-// Positive values above maxPositiveMsEnv clamp to 1 hour.
-func parsePositiveMsEnv(name string) (time.Duration, bool) {
+// parseNonNegativeMsEnv parses a milliseconds env var. Only a
+// non-empty, parseable, non-negative integer counts as set: 0 means
+// "off" and is honoured as an explicit setting (it must not fall back),
+// and a positive value is that many milliseconds. Unset, empty,
+// whitespace, invalid, negative, or non-integer values do not count as
+// set and fall back per the caller's precedence. Positive values above
+// maxPositiveMsEnv clamp to 1 hour.
+func parseNonNegativeMsEnv(name string) (time.Duration, bool) {
 	if v := strings.TrimSpace(os.Getenv(name)); v != "" {
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n >= 0 {
 			if n > maxPositiveMsEnv {
 				return time.Hour, true
 			}
@@ -56,11 +64,14 @@ func parsePositiveMsEnv(name string) (time.Duration, bool) {
 }
 
 // SlowResponseTimeout resolves the global per-target / slow-response
-// budget for every provider type. Precedence: a valid positive
-// GOROUTE_SLOW_RESPONSE_MS (milliseconds) wins; otherwise
-// DefaultSlowResponseTimeout (300s).
+// budget for every provider type. Precedence: a valid non-negative
+// GOROUTE_SLOW_RESPONSE_MS (milliseconds) wins (0 = off, N > 0 = N ms);
+// otherwise (unset, empty, or invalid/negative) the built-in default
+// DefaultSlowResponseTimeout, which is itself 0 (off). So unset and
+// invalid behave exactly like an explicit 0 today, while a positive
+// value such as 300000 restores a finite 300s budget.
 func SlowResponseTimeout() time.Duration {
-	if d, ok := parsePositiveMsEnv("GOROUTE_SLOW_RESPONSE_MS"); ok {
+	if d, ok := parseNonNegativeMsEnv("GOROUTE_SLOW_RESPONSE_MS"); ok {
 		return d
 	}
 	return DefaultSlowResponseTimeout
@@ -68,23 +79,26 @@ func SlowResponseTimeout() time.Duration {
 
 // OpenCodeCLIGenerationTimeout bounds one opencode-cli generation end to
 // end (session create/model, prompt, /wait, and the message poll that
-// follows). It is shared by the router's per-target timeout and the
-// provider's whole-generation budget context so the two budgets cannot
-// drift apart. Precedence: a valid positive
-// GOROUTE_OPENCODE_CLI_TIMEOUT_MS (milliseconds) is an opencode-cli-only
-// override that wins over the global budget (so the cli type can stay
-// longer, or shorter, than other providers if desired); otherwise the
-// cli type inherits the global budget from SlowResponseTimeout
-// (GOROUTE_SLOW_RESPONSE_MS, else the 300s default). Invalid, zero, or
-// negative values in either variable fall back per that precedence.
+// follows) when the budget is on. It is shared by the router's
+// per-target timeout and the provider's whole-generation budget context
+// so the two budgets cannot drift apart. Precedence: a valid
+// non-negative GOROUTE_OPENCODE_CLI_TIMEOUT_MS (milliseconds) is an
+// opencode-cli-only override that wins over the global budget (0 turns
+// the cli budget off even when the global budget is positive, and a
+// positive value can keep the cli type longer, or shorter, than other
+// providers if desired); otherwise the cli type inherits the global
+// budget from SlowResponseTimeout (a valid non-negative
+// GOROUTE_SLOW_RESPONSE_MS, else the off default). Unset, empty,
+// invalid, or negative values in either variable fall back per that
+// precedence.
 //
-// WARNING (footgun): setting a small GOROUTE_SLOW_RESPONSE_MS also
-// shrinks the opencode-cli generation budget when
+// WARNING (footgun): setting a small (or 0/off) GOROUTE_SLOW_RESPONSE_MS
+// also shrinks/turns off the opencode-cli generation budget when
 // GOROUTE_OPENCODE_CLI_TIMEOUT_MS is unset or invalid. Set the
 // cli-specific variable explicitly to keep the cli budget independent
-// of a small global slow-response budget.
+// of the global slow-response budget.
 func OpenCodeCLIGenerationTimeout() time.Duration {
-	if d, ok := parsePositiveMsEnv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS"); ok {
+	if d, ok := parseNonNegativeMsEnv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS"); ok {
 		return d
 	}
 	return SlowResponseTimeout()

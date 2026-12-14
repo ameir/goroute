@@ -400,9 +400,9 @@ func (p *Provider) runBlockingConsume(args eventTurnParams, c *turnCollector, pr
 			return blockingConsumeOutcome{terminal: true}, ""
 		}
 		// Nothing resolvable yet: the generation may be slow
-		// between frames. Resume consuming events (budget
-		// remains the hard bound); the next watchdog firing
-		// checkpoints again.
+		// between frames. Resume consuming events (the budget,
+		// when on, remains the hard bound); the next watchdog
+		// firing checkpoints again.
 	}
 }
 

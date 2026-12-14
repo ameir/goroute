@@ -441,3 +441,175 @@ func TestParentDeadlineAndCancelStatusShapes(t *testing.T) {
 		})
 	}
 }
+
+// generationContext with an off budget (0) must derive a cancellable
+// context with NO deadline and a zero deadline sentinel — never an
+// already-expired WithTimeout(0) context.
+func TestGenerationContextOffBudget(t *testing.T) {
+	ctx, cancel, deadline := generationContext(context.Background(), 0)
+	defer cancel()
+	if !deadline.IsZero() {
+		t.Errorf("off-budget deadline = %v, want zero time (no deadline)", deadline)
+	}
+	if _, ok := ctx.Deadline(); ok {
+		t.Error("off-budget context must have no deadline")
+	}
+	if err := ctx.Err(); err != nil {
+		t.Errorf("off-budget context already expired: %v", err)
+	}
+	if _, _, ok := generationCtxError(context.Background(), ctx, 0, deadline); ok {
+		t.Error("off budget with zero deadline must never report generation expiry")
+	}
+	// Even a (hypothetical) past deadline must not expire an off budget.
+	if _, _, ok := generationCtxError(context.Background(), ctx, 0, time.Now().Add(-time.Hour)); ok {
+		t.Error("off budget must ignore deadline state entirely")
+	}
+}
+
+// generationContext with a positive budget keeps the previous shape: a
+// real deadline on both the context and the returned sentinel, expiring
+// via generationCtxError once the deadline passes.
+func TestGenerationContextPositiveBudget(t *testing.T) {
+	ctx, cancel, deadline := generationContext(context.Background(), time.Hour)
+	defer cancel()
+	if deadline.IsZero() {
+		t.Fatal("positive budget deadline must be non-zero")
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		t.Error("positive-budget context must carry a deadline")
+	}
+	if _, _, ok := generationCtxError(context.Background(), ctx, time.Hour, deadline); ok {
+		t.Error("fresh positive budget must not report expiry")
+	}
+	if _, _, ok := generationCtxError(context.Background(), ctx, time.Hour, time.Now().Add(-time.Hour)); !ok {
+		t.Error("past deadline with positive budget must report expiry")
+	}
+}
+
+// Parent cancellation/deadline still decides the outcome when the budget
+// is off: generationCtxError keeps the parent shapes (deadline -> 504
+// wrapping DeadlineExceeded, cancel -> 502 wrapping Canceled).
+func TestGenerationCtxErrorOffBudgetParentShapes(t *testing.T) {
+	ctx, cancel, deadline := generationContext(context.Background(), 0)
+	cancel()
+	if status, err, ok := generationCtxError(context.Background(), ctx, 0, deadline); ok {
+		t.Errorf("cancelling only the derived ctx (parent alive) must not report expiry, got status=%d err=%v", status, err)
+	}
+
+	parent, parentCancel := context.WithCancel(context.Background())
+	parentCancel()
+	derived, derivedCancel, d2 := generationContext(parent, 0)
+	defer derivedCancel()
+	status, err, ok := generationCtxError(parent, derived, 0, d2)
+	if !ok || status != http.StatusBadGateway || !errors.Is(err, context.Canceled) {
+		t.Errorf("off budget + parent cancel: status=%d err=%v ok=%v, want 502/Canceled/true", status, err, ok)
+	}
+
+	parentTO, parentTOCancel := context.WithTimeout(context.Background(), -time.Second)
+	defer parentTOCancel()
+	derivedTO, derivedTOCancel, d3 := generationContext(parentTO, 0)
+	defer derivedTOCancel()
+	status, err, ok = generationCtxError(parentTO, derivedTO, 0, d3)
+	if !ok || status != http.StatusGatewayTimeout || !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("off budget + parent deadline: status=%d err=%v ok=%v, want 504/DeadlineExceeded/true", status, err, ok)
+	}
+}
+
+// KEY REGRESSION (off budget): with GOROUTE_OPENCODE_CLI_TIMEOUT_MS=0 a
+// normal turn whose reply takes any real time completes — the
+// generation context is not already expired — and nothing is interrupted.
+func TestPollOffBudgetNormalTurnCompletes(t *testing.T) {
+	shrinkPollInterval(t)
+	t.Setenv("GOROUTE_SLOW_RESPONSE_MS", "")
+	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "0")
+
+	srv, interrupts := newPollTestServer(400 * time.Millisecond)
+	defer srv.Close()
+
+	p := New("opencode-cli", srv.URL, "", nil)
+	body, _, status, err := p.ChatCompletion(context.Background(), &providers.ChatRequest{
+		Model:    "opencode/hy4-flash-free",
+		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("ChatCompletion with off budget: %v (status %d)", err, status)
+	}
+	defer body.Close()
+	data, _ := io.ReadAll(body)
+	if !strings.Contains(string(data), "late reply") {
+		t.Fatalf("unexpected body: %s", data)
+	}
+	if n := interrupts.Load(); n != 0 {
+		t.Errorf("off-budget success must not interrupt the session, got %d interrupts", n)
+	}
+}
+
+// Same guarantee with no env at all: the default budget is off, so a
+// normal turn completes instead of expiring against a zero deadline.
+func TestPollDefaultBudgetOffNormalTurnCompletes(t *testing.T) {
+	shrinkPollInterval(t)
+	t.Setenv("GOROUTE_SLOW_RESPONSE_MS", "")
+	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "")
+
+	srv, interrupts := newPollTestServer(400 * time.Millisecond)
+	defer srv.Close()
+
+	p := New("opencode-cli", srv.URL, "", nil)
+	body, _, status, err := p.ChatCompletion(context.Background(), &providers.ChatRequest{
+		Model:    "opencode/hy4-flash-free",
+		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("ChatCompletion with default (off) budget: %v (status %d)", err, status)
+	}
+	defer body.Close()
+	data, _ := io.ReadAll(body)
+	if !strings.Contains(string(data), "late reply") {
+		t.Fatalf("unexpected body: %s", data)
+	}
+	if n := interrupts.Load(); n != 0 {
+		t.Errorf("default-off success must not interrupt the session, got %d interrupts", n)
+	}
+}
+
+// Off budget is not "unbounded and unstoppable": cancelling the parent
+// context still aborts the poll promptly, interrupts the session
+// exactly once, and keeps the parent-cancellation shape (502 wrapping
+// context.Canceled, NOT a generation-timeout 504).
+func TestPollOffBudgetParentCancelStillAborts(t *testing.T) {
+	shrinkPollInterval(t)
+	t.Setenv("GOROUTE_SLOW_RESPONSE_MS", "")
+	t.Setenv("GOROUTE_OPENCODE_CLI_TIMEOUT_MS", "0")
+
+	srv, interrupts := newPollTestServer(time.Hour)
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		cancel()
+	}()
+
+	p := New("opencode-cli", srv.URL, "", nil)
+	start := time.Now()
+	_, _, status, err := p.ChatCompletion(ctx, &providers.ChatRequest{
+		Model:    "opencode/hy4-flash-free",
+		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("want error after parent cancellation under off budget")
+	}
+	if !errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("err = %v, want wrapping context.Canceled only (parent shape, not generation timeout)", err)
+	}
+	if status != http.StatusBadGateway {
+		t.Errorf("status = %d, want %d (parent-cancel shape)", status, http.StatusBadGateway)
+	}
+	if elapsed > 3*time.Second {
+		t.Errorf("parent cancel took %s to abort an off-budget poll", elapsed)
+	}
+	if n := interrupts.Load(); n != 1 {
+		t.Errorf("parent cancellation must interrupt the session exactly once, got %d interrupts", n)
+	}
+}

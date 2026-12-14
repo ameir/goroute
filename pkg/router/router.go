@@ -81,22 +81,25 @@ func newCascadeState() *cascadeState {
 // slowResponseMs is the global response-time threshold (ms), above which a
 // target is counted as a failure and failed over, for ALL provider types.
 // It resolves through the shared providers.SlowResponseTimeout: a valid
-// positive GOROUTE_SLOW_RESPONSE_MS (milliseconds) wins, otherwise the
-// global default (providers.DefaultSlowResponseTimeout, 300s = 300000ms).
-// Both the combo-cascade and direct-failover paths enforce it via
-// targetTimeout/targetTimeoutMs below.
+// non-negative GOROUTE_SLOW_RESPONSE_MS (milliseconds) wins (0 = off),
+// otherwise the global default (providers.DefaultSlowResponseTimeout,
+// 0 = off). Both the combo-cascade and direct-failover paths enforce it
+// via targetTimeout/targetTimeoutMs below, and both must skip the
+// slow-response comparison entirely when the budget is off (see
+// isSlowResponse).
 func slowResponseMs() int64 {
 	return providers.SlowResponseTimeout().Milliseconds()
 }
 
 // targetTimeoutMs is the per-target budget for one provider type.
 // Precedence, implemented once in pkg/providers so the router and the
-// opencode-cli provider cannot drift apart: a valid positive
+// opencode-cli provider cannot drift apart: a valid non-negative
 // GOROUTE_OPENCODE_CLI_TIMEOUT_MS applies to opencode-cli only and wins
-// over the global budget; otherwise every provider type — opencode-cli
-// included — inherits the global budget (GOROUTE_SLOW_RESPONSE_MS if
-// valid and positive, else the 300s default). Invalid, zero, or negative
-// env values fall back per that precedence.
+// over the global budget (0 = off for the cli type); otherwise every
+// provider type — opencode-cli included — inherits the global budget
+// (GOROUTE_SLOW_RESPONSE_MS if valid and non-negative, else the off
+// default). Unset, empty, invalid, or negative env values fall back
+// per that precedence.
 func targetTimeoutMs(providerType string) int64 {
 	if strings.EqualFold(providerType, "opencode-cli") {
 		return providers.OpenCodeCLIGenerationTimeout().Milliseconds()
@@ -106,6 +109,15 @@ func targetTimeoutMs(providerType string) int64 {
 
 func targetTimeout(providerType string) time.Duration {
 	return time.Duration(targetTimeoutMs(providerType)) * time.Millisecond
+}
+
+// isSlowResponse reports whether a successful response that took
+// elapsedMs exceeded a budget of budgetMs. An off budget (budgetMs
+// <= 0, i.e. 0 from the default or an explicit "=0") is never exceeded:
+// elapsed time must not be compared against it at all, or every real
+// response would count as slow and cool the target down.
+func isSlowResponse(elapsedMs, budgetMs int64) bool {
+	return budgetMs > 0 && elapsedMs > budgetMs
 }
 
 // upstreamResult is the outcome of a single upstream call.
@@ -121,25 +133,32 @@ type upstreamResult struct {
 // callUpstream invokes fn with a hard timeout. If fn has not returned a
 // successful response by the timeout, the call context is cancelled (aborting
 // the request so it can't hang) and timedOut is set. A successful response
-// stops the timer so an already-returned stream is not cut.
+// stops the timer so an already-returned stream is not cut. A timeout of
+// 0 (or less) means OFF: no timer is armed at all (arming one would fire
+// immediately and expire every call), timedOut stays false, and the call
+// is bounded only by the caller's context — cctx is still a cancellable
+// child of ctx, and cancel() still runs on failure below.
 func callUpstream(ctx context.Context, timeout time.Duration, fn func(context.Context) (io.ReadCloser, bool, int, error)) upstreamResult {
 	cctx, cancel := context.WithCancel(ctx)
 	var mu sync.Mutex
 	var timedOut int32
 	done := false
-	timer := time.AfterFunc(timeout, func() {
-		mu.Lock()
-		if !done {
-			atomic.StoreInt32(&timedOut, 1)
-			cancel()
-		}
-		mu.Unlock()
-	})
+	var timer *time.Timer
+	if timeout > 0 {
+		timer = time.AfterFunc(timeout, func() {
+			mu.Lock()
+			if !done {
+				atomic.StoreInt32(&timedOut, 1)
+				cancel()
+			}
+			mu.Unlock()
+		})
+	}
 	body, isStream, status, err := fn(cctx)
 	mu.Lock()
 	done = true
 	success := err == nil && status >= 200 && status < 400
-	if success {
+	if success && timer != nil {
 		timer.Stop()
 	}
 	mu.Unlock()
@@ -1024,9 +1043,11 @@ func (r *Router) executeComboRecursive(ctx context.Context, combo *Combo, req *p
 
 			// If success (2xx or 3xx), check the slow-response threshold before
 			// recording success so the circuit breaker sees exactly one outcome.
+			// An off budget (0) never counts as slow: isSlowResponse skips the
+			// comparison entirely so elapsed time cannot exceed it.
 			if statusCode >= 200 && statusCode < 400 {
-				if elapsedMs > targetTimeoutMs(prov.Type()) {
-					log.Printf("[GoRoute] Slow response: %s/%s took %dms (>%dms), counting as failure", target.ProviderID, target.Model, elapsedMs, targetTimeoutMs(prov.Type()))
+				if budgetMs := targetTimeoutMs(prov.Type()); isSlowResponse(elapsedMs, budgetMs) {
+					log.Printf("[GoRoute] Slow response: %s/%s took %dms (>%dms), counting as failure", target.ProviderID, target.Model, elapsedMs, budgetMs)
 					cb.RecordFailure()
 					resilience.GlobalCooldown.MarkCooldown(target.ProviderID, target.Model, 0, "slow response", timeout)
 					lastErr = fmt.Errorf("slow response: %s/%s took %dms", target.ProviderID, target.Model, elapsedMs)
@@ -1262,7 +1283,9 @@ func (r *Router) executeDirect(ctx context.Context, req *providers.ChatRequest, 
 				return nil, false, 499, ctx.Err()
 			}
 			if err == nil && statusCode >= 200 && statusCode < 400 {
-				if elapsed := time.Since(start).Milliseconds(); elapsed > targetTimeoutMs(p.Type()) {
+				// Off budget (0) never counts as slow: isSlowResponse skips
+				// the comparison entirely so elapsed time cannot exceed it.
+				if elapsed := time.Since(start).Milliseconds(); isSlowResponse(elapsed, targetTimeoutMs(p.Type())) {
 					log.Printf("[GoRoute] Slow response: %s/%s took %dms (>%dms), counting as failure", p.ID(), req.Model, elapsed, targetTimeoutMs(p.Type()))
 					cb.RecordFailure()
 					resilience.GlobalCooldown.MarkCooldown(p.ID(), req.Model, 0, "slow response", timeout)
