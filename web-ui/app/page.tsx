@@ -685,12 +685,84 @@ wire_api = "responses"`;
     }, null, 2);
   };
 
+  const TOAST_AUTO_DISMISS_MS = 30000;
+
   const [toastMsg, setToastMsg] = useState('');
+  // The active dismissal timer is held in a ref so the previous timer can be
+  // cancelled before a new message is scheduled. Without this, an older timer
+  // fires and wipes a newer message (e.g. the "Sync All" summary inheriting the
+  // countdown started by the "Syncing..." toast).
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Remaining countdown while hover-paused, the timestamp the current window
+  // started, and whether the pointer is currently over the toast.
+  const toastRemainingRef = useRef<number>(TOAST_AUTO_DISMISS_MS);
+  const toastStartedAtRef = useRef<number>(0);
+  const toastHoveredRef = useRef(false);
+
+  const clearToastTimer = () => {
+    if (toastTimerRef.current !== null) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+  };
+
+  const armToastTimer = (delay: number) => {
+    clearToastTimer();
+    toastStartedAtRef.current = Date.now();
+    toastTimerRef.current = setTimeout(() => {
+      toastTimerRef.current = null;
+      toastHoveredRef.current = false;
+      setToastMsg('');
+    }, delay);
+  };
 
   const showToast = (msg: string) => {
+    // Cancel any pending dismissal from an earlier message before showing the
+    // new one, so every notification gets its own full window.
+    clearToastTimer();
+    toastRemainingRef.current = TOAST_AUTO_DISMISS_MS;
     setToastMsg(msg);
-    setTimeout(() => setToastMsg(''), 3500);
+    // If a progress update arrives while the user is already hovering the
+    // toast, do not start a countdown underneath the pointer.
+    if (!toastHoveredRef.current) {
+      armToastTimer(TOAST_AUTO_DISMISS_MS);
+    }
   };
+
+  const dismissToast = () => {
+    clearToastTimer();
+    toastHoveredRef.current = false;
+    toastRemainingRef.current = TOAST_AUTO_DISMISS_MS;
+    setToastMsg('');
+  };
+
+  const pauseToastCountdown = () => {
+    toastHoveredRef.current = true;
+    if (toastTimerRef.current !== null) {
+      // Freeze the time left so hovering never gets raced by the timer.
+      const elapsed = Date.now() - toastStartedAtRef.current;
+      toastRemainingRef.current = Math.max(0, toastRemainingRef.current - elapsed);
+      clearToastTimer();
+    }
+  };
+
+  const resumeToastCountdown = () => {
+    toastHoveredRef.current = false;
+    // Re-arm only for a visible message whose timer was actually paused.
+    if (toastMsg && toastTimerRef.current === null) {
+      armToastTimer(toastRemainingRef.current);
+    }
+  };
+
+  // Never leave a dismissal timer running after the dashboard unmounts.
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const fetchAllData = async () => {
     try {
@@ -1751,9 +1823,24 @@ wire_api = "responses"`;
       
       {/* Toast Notification */}
       {toastMsg && (
-        <div className="fixed bottom-6 right-6 z-50 flex items-center gap-2.5 rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs font-semibold text-slate-900 shadow-xl dark:border-slate-800 dark:bg-slate-900 dark:text-white">
-          <span className="h-2 w-2 rounded-full bg-rose-500 animate-ping" />
-          <span>{toastMsg}</span>
+        <div
+          role="status"
+          aria-live="polite"
+          onMouseEnter={pauseToastCountdown}
+          onMouseLeave={resumeToastCountdown}
+          className="fixed bottom-6 right-6 z-50 flex max-w-md items-center gap-2.5 rounded-xl border border-slate-200 bg-white px-4 py-3 pr-2.5 text-xs font-semibold text-slate-900 shadow-xl dark:border-slate-800 dark:bg-slate-900 dark:text-white"
+        >
+          <span className="h-2 w-2 shrink-0 rounded-full bg-rose-500 animate-ping" />
+          <span className="break-words">{toastMsg}</span>
+          <button
+            type="button"
+            onClick={dismissToast}
+            aria-label="Dismiss notification"
+            title="Dismiss"
+            className="ml-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 
