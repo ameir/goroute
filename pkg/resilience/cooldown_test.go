@@ -7,8 +7,9 @@ import (
 )
 
 // A 429 carrying an upstream Retry-After gets that exact lockout from
-// ClassifyFailure; with none, the existing defaults are untouched
-// (1h for quota exhaustion, 60s for rate limits).
+// ClassifyFailure; with none, quota exhaustion gets the same short
+// transient lockout as a plain rate limit (60s). A body string alone
+// is not evidence of a daily-quota reset, so it must not earn 1h.
 func TestClassifyFailureRetryAfterOn429(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -19,7 +20,7 @@ func TestClassifyFailureRetryAfterOn429(t *testing.T) {
 		wantAfter  time.Duration
 	}{
 		{"quota with retry-after", "daily quota exceeded", 120, FailureQuotaExhausted, 120 * time.Second, 120 * time.Second},
-		{"quota without retry-after", "daily quota exceeded", 0, FailureQuotaExhausted, time.Hour, 0},
+		{"quota without retry-after", "daily quota exceeded", 0, FailureQuotaExhausted, 60 * time.Second, 0},
 		{"rate limit with retry-after", "rate limit hit", 120, FailureRateLimit, 120 * time.Second, 120 * time.Second},
 		{"rate limit without retry-after", "rate limit hit", 0, FailureRateLimit, 60 * time.Second, 0},
 	} {
@@ -56,5 +57,70 @@ func TestMarkCooldownExactZeroFallsBackToDefault(t *testing.T) {
 	rem := cm.CooldownRemaining("p", "m")
 	if rem <= 0 || rem > 30*time.Second {
 		t.Fatalf("CooldownRemaining = %v, want in (0, 30s] default", rem)
+	}
+}
+
+// Defect 2 regression (production VPS log 2026-12-14): the free-lane
+// 429 body carries NO Retry-After. It must yield a short transient
+// lockout (60s, the rate-limit value), not 1h — neither from
+// ClassifyFailure nor from MarkCooldown's old daily-quota override,
+// which escalated this exact body ("usage limit reached") to 1h
+// even though ClassifyFailure had classified it as a rate limit.
+func TestFreeUsageLimit429WithoutRetryAfterShortLockout(t *testing.T) {
+	body := `{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode ..."}}`
+	pf := ClassifyFailure("p", http.StatusTooManyRequests, body, 0)
+	if pf.LockoutDelay == time.Hour {
+		t.Fatalf("429 without Retry-After lockout = %v, must not be 1h", pf.LockoutDelay)
+	}
+	if pf.LockoutDelay != 60*time.Second {
+		t.Fatalf("429 without Retry-After lockout = %v, want short transient 60s", pf.LockoutDelay)
+	}
+	if pf.RetryAfter != 0 {
+		t.Fatalf("RetryAfter = %v, want 0 (none supplied)", pf.RetryAfter)
+	}
+	// End to end through MarkCooldown (the router's no-Retry-After
+	// path): the remaining cooldown must be the short lockout.
+	cm := NewCooldownManager(30 * time.Second)
+	cm.MarkCooldown("p", "m", http.StatusTooManyRequests, body, pf.LockoutDelay)
+	rem := cm.CooldownRemaining("p", "m")
+	if rem <= 0 || rem > 60*time.Second {
+		t.Fatalf("CooldownRemaining after no-Retry-After 429 = %v, want in (0, 60s] (was 1h)", rem)
+	}
+}
+
+// MarkCooldown must honour the caller's explicit TTL even when the
+// reason text looks like daily-quota exhaustion: the lockout
+// duration is ClassifyFailure's decision, and with no Retry-After
+// that decision is the short transient value.
+func TestMarkCooldownHonoursExplicitTTLForQuotaText(t *testing.T) {
+	for _, reason := range []string{
+		"daily quota exceeded",
+		"Free usage limit reached. Free models work in OpenCode ...",
+	} {
+		cm := NewCooldownManager(30 * time.Second)
+		cm.MarkCooldown("p", "m", http.StatusTooManyRequests, reason, 60*time.Second)
+		rem := cm.CooldownRemaining("p", "m")
+		if rem <= 0 || rem > 60*time.Second {
+			t.Errorf("MarkCooldown(%q, 60s) remaining = %v, want in (0, 60s] (was forced to 1h)", reason, rem)
+		}
+	}
+}
+
+// Regression guard: a 429 WITH a real Retry-After still yields that
+// exact lockout from ClassifyFailure, and MarkCooldownExact (the
+// router's Retry-After path) still honours it verbatim.
+func TestQuota429WithRetryAfterKeepsExactLockout(t *testing.T) {
+	pf := ClassifyFailure("p", http.StatusTooManyRequests, "daily quota exceeded", 120)
+	if pf.Type != FailureQuotaExhausted {
+		t.Fatalf("Type = %s, want %s", pf.Type, FailureQuotaExhausted)
+	}
+	if pf.RetryAfter != 120*time.Second || pf.LockoutDelay != 120*time.Second {
+		t.Fatalf("RetryAfter=%v LockoutDelay=%v, want both 120s", pf.RetryAfter, pf.LockoutDelay)
+	}
+	cm := NewCooldownManager(30 * time.Second)
+	cm.MarkCooldownExact("p", "m", http.StatusTooManyRequests, "daily quota exceeded", pf.LockoutDelay)
+	rem := cm.CooldownRemaining("p", "m")
+	if rem <= 119*time.Second || rem > 120*time.Second {
+		t.Fatalf("CooldownRemaining with Retry-After = %v, want ~120s", rem)
 	}
 }

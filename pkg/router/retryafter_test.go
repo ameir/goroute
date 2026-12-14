@@ -89,17 +89,20 @@ func TestMarkFailureCooldownHonoursRetryAfter(t *testing.T) {
 	}
 }
 
-// With no Retry-After, markFailureCooldown keeps the existing default
-// behaviour: a quota-exhausted 429 locks out for 1h.
-func TestMarkFailureCooldownDefaultWithoutRetryAfter(t *testing.T) {
+// With no Retry-After, a quota-class 429 gets the short transient
+// lockout (60s, same as a plain rate limit), not 1h: a body string
+// alone is not evidence of a daily-quota reset. Only a real
+// Retry-After earns a long lockout (see
+// TestMarkFailureCooldownHonoursRetryAfter above).
+func TestMarkFailureCooldownShortWithoutRetryAfter(t *testing.T) {
 	pf := resilience.ClassifyFailure("ra-test", http.StatusTooManyRequests, "daily quota exceeded", 0)
-	if pf.LockoutDelay != time.Hour {
-		t.Fatalf("ClassifyFailure without Retry-After lockout = %v, want 1h default", pf.LockoutDelay)
+	if pf.LockoutDelay != 60*time.Second {
+		t.Fatalf("ClassifyFailure without Retry-After lockout = %v, want short 60s transient", pf.LockoutDelay)
 	}
 	markFailureCooldown("ra-test", "model-default", http.StatusTooManyRequests, "daily quota exceeded", pf)
 	defer resilience.GlobalCooldown.Reset("ra-test/model-default")
 	rem := resilience.GlobalCooldown.CooldownRemaining("ra-test", "model-default")
-	if rem <= 59*time.Minute || rem > time.Hour {
-		t.Fatalf("CooldownRemaining = %v, want ~1h default", rem)
+	if rem <= 0 || rem > 60*time.Second {
+		t.Fatalf("CooldownRemaining = %v, want in (0, 60s] short transient (was ~1h)", rem)
 	}
 }

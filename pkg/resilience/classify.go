@@ -74,12 +74,17 @@ func ClassifyFailure(providerID string, statusCode int, message string, retryAft
 			pf.Type = FailureQuotaExhausted
 			pf.Retryable = false
 			if pf.RetryAfter > 0 {
-				// Upstream gave a real reset time; honor it instead
-				// of the 1h default. With no Retry-After (the common
-				// case) the 1h quota lockout below is unchanged.
+				// Upstream gave a real reset time; honor it exactly.
 				pf.LockoutDelay = pf.RetryAfter
 			} else {
-				pf.LockoutDelay = 1 * time.Hour // Quota exhaustion locks out for 1 hour
+				// No Retry-After: a quota-looking body is not
+				// evidence of a daily reset (shared free-lane
+				// budgets blip and recover in seconds), so use
+				// the same short transient lockout as a plain
+				// rate limit. Repeated failures still back off
+				// exponentially in MarkCooldown, and a later
+				// success clears the cooldown (router).
+				pf.LockoutDelay = 60 * time.Second
 			}
 		} else {
 			pf.Type = FailureRateLimit

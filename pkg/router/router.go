@@ -1056,6 +1056,11 @@ func (r *Router) executeComboRecursive(ctx context.Context, combo *Combo, req *p
 					continue
 				}
 				cb.RecordSuccess()
+				// A genuine success proves the target is not
+				// exhausted: clear any cooldown a parallel
+				// request's 429 may have recorded (same
+				// providerID+"/"+model key MarkCooldown writes).
+				resilience.GlobalCooldown.Reset(target.ProviderID + "/" + target.Model)
 				r.RecordTargetLatency(target.ProviderID, target.Model, elapsedMs)
 				state.providerID, state.model, state.elapsedMs = target.ProviderID, target.Model, elapsedMs
 				state.retries = attempt + rateLimitRetries
@@ -1074,8 +1079,10 @@ func (r *Router) executeComboRecursive(ctx context.Context, combo *Combo, req *p
 			}
 			log.Printf("[GoRoute] Failover: target %s/%s returned HTTP %d (%s), trying next target...", target.ProviderID, target.Model, statusCode, errReason)
 
-			// Cooldown policy: classify failure using resilience engine. Transient rate limits (60s)
-			// and 5xx outages (20s) use short cooloffs; daily quota exhaustion gets 1h; 400/422 are skipped.
+			// Cooldown policy: classify failure using resilience engine. Transient rate limits
+			// and quota-class 429s without a Retry-After get a short 60s cooloff (a real
+			// Retry-After is honoured exactly via markFailureCooldown); 5xx outages get 20s;
+			// 400/422 are skipped.
 			if statusCode != 400 && statusCode != 422 {
 				pf := resilience.ClassifyFailure(target.ProviderID, statusCode, errReason, retryAfterSecFor(prov))
 				markFailureCooldown(target.ProviderID, target.Model, statusCode, errReason, pf)
@@ -1215,6 +1222,11 @@ func (r *Router) executeDirect(ctx context.Context, req *providers.ChatRequest, 
 			}
 			if err == nil && statusCode >= 200 && statusCode < 400 {
 				r.RecordTargetLatency(provID, modelName, time.Since(start).Milliseconds())
+				// Same success-clears-cooldown rule as the
+				// combo/direct-failover sites above, under
+				// the provID+"/"+modelName key this branch
+				// uses to label the target.
+				resilience.GlobalCooldown.Reset(provID + "/" + modelName)
 				state.providerID, state.model, state.elapsedMs = provID, modelName, time.Since(start).Milliseconds()
 			}
 			return body, isStream, statusCode, err
@@ -1296,6 +1308,11 @@ func (r *Router) executeDirect(ctx context.Context, req *providers.ChatRequest, 
 				}
 				r.RecordTargetLatency(p.ID(), req.Model, time.Since(start).Milliseconds())
 				cb.RecordSuccess()
+				// A genuine success proves the target is not
+				// exhausted: clear any cooldown a parallel
+				// request's 429 may have recorded (same
+				// providerID+"/"+model key MarkCooldown writes).
+				resilience.GlobalCooldown.Reset(p.ID() + "/" + req.Model)
 				state.providerID, state.model, state.elapsedMs = p.ID(), req.Model, time.Since(start).Milliseconds()
 				state.retries = attempt + rateLimitRetries
 				return body, isStream, statusCode, nil

@@ -70,11 +70,15 @@ func IsDailyQuotaExhausted(text string) bool {
 }
 
 func (cm *CooldownManager) MarkCooldown(providerID, model string, statusCode int, reason string, ttl time.Duration) {
+	// The caller decides the lockout duration (ClassifyFailure via
+	// the router): a daily-quota-looking reason no longer overrides
+	// an explicit ttl to a fixed 1h. Reasons such as "Free usage
+	// limit reached" carry no reset time, so a 429 without a real
+	// Retry-After keeps its short transient lockout; a real
+	// Retry-After goes through MarkCooldownExact instead. The
+	// exhausted flag below is still recorded for observability.
 	exhausted := IsDailyQuotaExhausted(reason)
-	if exhausted {
-		// Daily quota exhausted: lock out for 1 hour instead of transient 10m
-		ttl = 1 * time.Hour
-	} else if ttl <= 0 {
+	if ttl <= 0 {
 		ttl = cm.defaultTTL
 	}
 	key := providerID + "/" + model
@@ -97,12 +101,7 @@ func (cm *CooldownManager) MarkCooldown(providerID, model string, statusCode int
 	target.StatusCode = statusCode
 	target.Attempts++
 	target.Exhausted = exhausted
-	if exhausted {
-		// Daily quota exhaustion: fixed 1h lockout (no exponential growth).
-		target.CoolingUntil = now.Add(1 * time.Hour)
-	} else {
-		target.CoolingUntil = now.Add(expBackoff(ttl, target.Attempts-1))
-	}
+	target.CoolingUntil = now.Add(expBackoff(ttl, target.Attempts-1))
 }
 
 // MarkCooldownExact records a cooldown of exactly ttl: no exponential
