@@ -98,6 +98,25 @@ interface Provider {
   };
 }
 
+// Cap sync-failure detail in toasts: first 3 failed providers, each error truncated to 80 chars.
+const SYNC_FAILURE_DISPLAY_CAP = 3;
+const SYNC_FAILURE_ERROR_MAX = 80;
+
+function formatSyncFailures(results: any[] | undefined): string {
+  const failed = (results ?? []).filter((r: any) => r?.status === 'error');
+  if (failed.length === 0) return '';
+  const shown = failed.slice(0, SYNC_FAILURE_DISPLAY_CAP);
+  const parts = shown.map((r: any) => {
+    const name = r.provider ?? 'unknown';
+    const err = typeof r.error === 'string' ? r.error.trim() : '';
+    if (!err) return name;
+    const truncated = err.length > SYNC_FAILURE_ERROR_MAX ? `${err.slice(0, SYNC_FAILURE_ERROR_MAX)}…` : err;
+    return `${name} (${truncated})`;
+  });
+  const extra = failed.length - shown.length;
+  return extra > 0 ? `${parts.join(', ')}, +${extra} more` : parts.join(', ');
+}
+
 function ProviderBadgeIcon({ id, className = "h-4 w-4" }: { id: string; className?: string }) {
   if (id.includes('antigravity')) return <Zap className={className} />;
   if (id.includes('kiro')) return <Cloud className={className} />;
@@ -965,10 +984,10 @@ wire_api = "responses"`;
         );
         fetchAllData();
       } else {
-        showToast(`Sync error: ${res.error || 'Failed'}`);
+        showToast(`Sync error for ${providerId}: ${res.error || 'Failed'}`);
       }
     } catch (e: any) {
-      showToast(`Sync error: ${e.message}`);
+      showToast(`Sync error for ${providerId}: ${e.message}`);
     } finally {
       setSyncingModels(false);
     }
@@ -985,15 +1004,21 @@ wire_api = "responses"`;
 
       if (res.status === 'ok' || res.status === 'partial') {
         const failedCount = res.failed_count ?? res.results?.filter((r: any) => r.status === 'error').length ?? 0;
+        const failedDetail = formatSyncFailures(res.results);
         showToast(
           `Sync complete: ${res.synced_providers ?? 0}/${res.total_providers ?? 0} providers, ${res.saved_count ?? 0} models` +
             ((res.pruned_count ?? 0) > 0 ? ` · removed ${res.pruned_count} stale` : '') +
-            (failedCount > 0 ? ` · ${failedCount} failed` : '')
+            (failedDetail ? ` · failed: ${failedDetail}` : failedCount > 0 ? ` · ${failedCount} failed` : '')
         );
         fetchAllData();
       } else {
-        const firstError = res.results?.find((r: any) => r.status === 'error')?.error;
-        showToast(`Sync all failed${firstError ? `: ${firstError}` : ''}`);
+        const failedDetail = formatSyncFailures(res.results);
+        if (failedDetail) {
+          showToast(`Sync all failed: ${failedDetail}`);
+        } else {
+          const firstError = res.results?.find((r: any) => r.status === 'error')?.error;
+          showToast(`Sync all failed${firstError ? `: ${firstError}` : ''}`);
+        }
       }
     } catch (e: any) {
       showToast(`Sync all failed: ${e.message}`);

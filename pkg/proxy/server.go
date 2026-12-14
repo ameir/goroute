@@ -4023,6 +4023,7 @@ func (s *Server) handleSyncAllProviderModels(w http.ResponseWriter, r *http.Requ
 			if err != nil {
 				result["status"] = "error"
 				result["error"] = err.Error()
+				log.Printf("[GoRoute] Sync models failed for provider %s: %v", providerID, err)
 			} else {
 				result["status"] = "ok"
 			}
