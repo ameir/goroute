@@ -238,14 +238,38 @@ func unwrap(raw json.RawMessage) json.RawMessage {
 	return raw
 }
 
+// modelsEmptyRetryBackoffs bounds the retry applied when GET /api/model
+// succeeds (200) but parses to zero models. The local service reloads
+// its catalog asynchronously (model.updated burst) and answers 200
+// with data:[] during the reload window, so a single empty probe is
+// not evidence of an empty catalog. The budget below gives five
+// attempts total (the initial probe plus one retry after each
+// backoff, ~3.75s of sleeps), covering the observed reload windows
+// without masking a genuinely empty catalog for long. Only the
+// empty-success case retries; transport/HTTP errors return
+// immediately, exactly as before.
+var modelsEmptyRetryBackoffs = []time.Duration{
+	250 * time.Millisecond,
+	500 * time.Millisecond,
+	time.Second,
+	2 * time.Second,
+}
+
 func (p *Provider) Models(ctx context.Context) ([]providers.ModelInfo, error) {
-	var resp struct {
-		Data []struct {
-			ProviderID string `json:"providerID"`
-			ModelID    string `json:"modelID"`
-		} `json:"data"`
-	}
-	if code, err := p.do(ctx, http.MethodGet, "/api/model", nil, &resp); err == nil && code == http.StatusOK {
+	for attempt := 0; ; attempt++ {
+		var resp struct {
+			Data []struct {
+				ProviderID string `json:"providerID"`
+				ModelID    string `json:"modelID"`
+			} `json:"data"`
+		}
+		code, err := p.do(ctx, http.MethodGet, "/api/model", nil, &resp)
+		if err != nil {
+			return nil, err
+		}
+		if code != http.StatusOK {
+			return nil, fmt.Errorf("opencode: no models found")
+		}
 		var out []providers.ModelInfo
 		for _, m := range resp.Data {
 			id := m.ModelID
@@ -259,8 +283,17 @@ func (p *Provider) Models(ctx context.Context) ([]providers.ModelInfo, error) {
 		if len(out) > 0 {
 			return out, nil
 		}
-	} else if err != nil {
-		return nil, err
+		// Empty success: the catalog may still be reloading (see
+		// modelsEmptyRetryBackoffs). Retry until the budget is spent,
+		// honouring ctx cancellation promptly during the sleeps.
+		if attempt >= len(modelsEmptyRetryBackoffs) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(modelsEmptyRetryBackoffs[attempt]):
+		}
 	}
 	return nil, fmt.Errorf("opencode: no models found")
 }
@@ -632,8 +665,11 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 	// cross-model reuse it is the re-issue that switches the reused
 	// session to the new model. A failed re-issue (non-context error)
 	// falls back to the old behaviour — log once, evict, fresh
-	// session, full history — while same-model/fresh calls keep the
-	// historical ignore-the-error behaviour.
+	// session, full history — while same-model/fresh failures are
+	// logged and otherwise ignored (the turn continues on the
+	// session, exactly as before: visibility only, no control-flow
+	// change). The fresh-session replacement selection after a
+	// cross-model fallback gets the same log-and-continue treatment.
 	if providerID != "" && modelID != "" {
 		code, mErr := p.do(ctx, http.MethodPost, "/api/session/"+sessionID+"/model",
 			map[string]interface{}{"model": map[string]interface{}{"providerID": providerID, "id": modelID}}, nil)
@@ -653,14 +689,24 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 			}
 			sessionID = id
 			// Select the model on the fresh session with the usual
-			// ignore-the-error semantics; promptToSend is already
+			// log-and-continue semantics; promptToSend is already
 			// the full history on this path.
-			_, _ = p.do(ctx, http.MethodPost, "/api/session/"+sessionID+"/model",
+			freshCode, freshErr := p.do(ctx, http.MethodPost, "/api/session/"+sessionID+"/model",
 				map[string]interface{}{"model": map[string]interface{}{"providerID": providerID, "id": modelID}}, nil)
 			if status, exp, ok := generationCtxError(parentCtx, ctx, budget, deadline); ok {
 				p.abortSession(sessionID)
 				return nil, false, status, exp
 			}
+			if freshErr != nil {
+				log.Printf("[opencode-cli] model selection failed for session %s model %s/%s (status=%d): %v; continuing (fresh-session attempt)", sessionID, providerID, modelID, freshCode, freshErr)
+			}
+		} else if mErr != nil {
+			// Same-model hit or fresh session: keep the historical
+			// ignore-the-error behaviour, but make the failure
+			// visible (one line naming session/model/status/error).
+			// The cross-model case above keeps its single existing
+			// log line and is not double-logged here.
+			log.Printf("[opencode-cli] model selection failed for session %s model %s/%s (status=%d): %v; continuing", sessionID, providerID, modelID, code, mErr)
 		} else if mErr == nil && crossModel {
 			// Successful switch: record the new model now, preserving
 			// the sent-prefix state (the post-prompt record below

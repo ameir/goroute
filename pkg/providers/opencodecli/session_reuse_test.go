@@ -68,9 +68,12 @@ type fakeOpenCodeService struct {
 	// "opencode/model-b") makes the first matching selection fail 500
 	// without changing the session's model (later ones succeed, so a
 	// fallback fresh session can still select the same model).
-	modelCalls    []string
-	failModelSpec string
-	modelFailUsed bool
+	// failAllModelSpec instead makes EVERY matching selection fail
+	// 500, including a fallback fresh session's selection.
+	modelCalls       []string
+	failModelSpec    string
+	failAllModelSpec string
+	modelFailUsed    bool
 
 	// Prompt blocking hook for the concurrency test: when armed, each
 	// prompt announces itself on entered and parks until release is
@@ -143,10 +146,11 @@ func (f *fakeOpenCodeService) handle(w http.ResponseWriter, r *http.Request) {
 			spec := body.Model.ProviderID + "/" + body.Model.ID
 			f.mu.Lock()
 			f.modelCalls = append(f.modelCalls, id+"="+spec)
-			fail := f.failModelSpec != "" && spec == f.failModelSpec && !f.modelFailUsed
-			if fail {
+			failOnce := f.failModelSpec != "" && spec == f.failModelSpec && !f.modelFailUsed
+			if failOnce {
 				f.modelFailUsed = true
 			}
+			fail := failOnce || (f.failAllModelSpec != "" && spec == f.failAllModelSpec)
 			if !fail {
 				if s, ok := f.sessions[id]; ok {
 					s.model = spec
