@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/ziuus/goroute/pkg/quota"
 	"github.com/ziuus/goroute/pkg/router"
 	"github.com/ziuus/goroute/pkg/storage"
+	"github.com/ziuus/goroute/pkg/websearch"
 )
 
 func TestExtendedOmniRouteParitySubsystems(t *testing.T) {
@@ -206,14 +208,57 @@ func TestExtendedOmniRouteParitySubsystems(t *testing.T) {
 
 	// 6. Web Search
 	t.Run("Web Search Endpoints", func(t *testing.T) {
+		// Hermetic: serve a trimmed real Bing SERP and point the websearch
+		// test seam at it, so this subtest never depends on live network
+		// reachability of Bing (Search fails loudly when unreachable).
+		// Mutating websearch.BingSearchURL is process-global; safe only
+		// because these parity subtests run sequentially (no t.Parallel).
+		fixture, err := os.ReadFile(filepath.Join("..", "websearch", "testdata", "bing_results.html"))
+		if err != nil {
+			t.Fatalf("read bing fixture: %v", err)
+		}
+		var gotQ, gotCount string
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotQ = r.URL.Query().Get("q")
+			gotCount = r.URL.Query().Get("count")
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write(fixture)
+		}))
+		defer upstream.Close()
+		oldSearchURL := websearch.BingSearchURL
+		websearch.BingSearchURL = upstream.URL + "/search"
+		t.Cleanup(func() { websearch.BingSearchURL = oldSearchURL })
+
 		searchBody := `{"query":"GoRoute high performance","max_results":3}`
 		req := httptest.NewRequest(http.MethodPost, "/v1/search", strings.NewReader(searchBody))
 		req.Header.Set("Content-Type", "application/json")
 		rr := httptest.NewRecorder()
 		handler.ServeHTTP(rr, req)
-		// Should succeed (or return graceful response)
 		if rr.Code != http.StatusOK {
-			t.Fatalf("expected 200 for search, got %d", rr.Code)
+			t.Fatalf("expected 200 for search, got %d: %s", rr.Code, rr.Body.String())
+		}
+
+		var resp websearch.SearchResponse
+		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode search response: %v", err)
+		}
+		if resp.Provider != "bing" {
+			t.Errorf("provider = %q, want bing", resp.Provider)
+		}
+		if resp.Total < 1 || len(resp.Results) < 1 {
+			t.Fatalf("expected at least 1 result, got total=%d results=%v", resp.Total, resp.Results)
+		}
+		if resp.Results[0].URL != "https://opencode.ai/" {
+			t.Errorf("first result URL = %q, want decoded destination https://opencode.ai/", resp.Results[0].URL)
+		}
+		if strings.Contains(resp.Results[0].URL, "/ck/a") {
+			t.Errorf("first result URL still a Bing redirect: %q", resp.Results[0].URL)
+		}
+		if gotQ != "GoRoute high performance" {
+			t.Errorf("upstream q = %q, want %q", gotQ, "GoRoute high performance")
+		}
+		if gotCount != "3" {
+			t.Errorf("upstream count = %q, want 3", gotCount)
 		}
 	})
 }

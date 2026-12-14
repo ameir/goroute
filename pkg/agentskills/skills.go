@@ -100,7 +100,7 @@ var Catalog = []AgentSkill{
 		Name:        "Web Search & Content Extraction",
 		Category:    "api",
 		Area:        "multimodal",
-		Description: "Zero-key web search via DuckDuckGo lite and readability web fetching.",
+		Description: "Zero-key web search via Bing and readability web fetching.",
 		Tags:        []string{"search", "fetch", "web"},
 	},
 	{

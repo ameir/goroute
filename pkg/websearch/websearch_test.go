@@ -135,9 +135,9 @@ func TestParseBingResultsNoResults(t *testing.T) {
 
 func setSearchURL(t *testing.T, url string) {
 	t.Helper()
-	old := bingSearchURL
-	bingSearchURL = url
-	t.Cleanup(func() { bingSearchURL = old })
+	old := BingSearchURL
+	BingSearchURL = url
+	t.Cleanup(func() { BingSearchURL = old })
 }
 
 func TestSearchBingSuccess(t *testing.T) {

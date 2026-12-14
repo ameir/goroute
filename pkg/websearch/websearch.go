@@ -92,9 +92,10 @@ const userAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, li
 // continues to use userAgent unchanged.
 const bingUserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
 
-// bingSearchURL is the Bing search endpoint. It is a package-level variable
-// so tests can point Search at an httptest server.
-var bingSearchURL = "https://www.bing.com/search"
+// BingSearchURL is the Bing search endpoint. It is exported as a test seam
+// so tests in other packages can point Search at an httptest server.
+// Tests that mutate it must not run in parallel.
+var BingSearchURL = "https://www.bing.com/search"
 
 // Fetch extracts readable content and metadata from a target web URL.
 func Fetch(ctx context.Context, req FetchRequest) (*FetchResponse, error) {
@@ -360,10 +361,10 @@ func Search(ctx context.Context, req SearchRequest) (*SearchResponse, error) {
 	params.Set("q", req.Query)
 	params.Set("count", strconv.Itoa(maxResults))
 	sep := "?"
-	if strings.Contains(bingSearchURL, "?") {
+	if strings.Contains(BingSearchURL, "?") {
 		sep = "&"
 	}
-	endpoint := bingSearchURL + sep + params.Encode()
+	endpoint := BingSearchURL + sep + params.Encode()
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {

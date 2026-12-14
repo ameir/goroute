@@ -74,7 +74,7 @@ func GetAgentCard(baseURL string) AgentCard {
 			{
 				ID:          "web-search",
 				Name:        "Web Search & Extraction",
-				Description: "Fetches live web content and conducts DuckDuckGo/Tavily search without API keys.",
+				Description: "Fetches live web content and conducts Bing search without API keys.",
 				Tags:        []string{"web", "search", "reader", "scraping"},
 				Examples:    []string{"Search for recent updates on Go 1.25 release notes"},
 			},
