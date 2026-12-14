@@ -2,12 +2,14 @@ package websearch
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"html"
 	"io"
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -83,6 +85,16 @@ var (
 )
 
 const userAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36 GoRoute/1.0"
+
+// bingUserAgent is a plain Chrome UA used only for Bing search requests.
+// Verified against live Bing (HTTP 200 with li.b_algo results); the
+// GoRoute/1.0 suffix from userAgent is intentionally omitted here. Fetch
+// continues to use userAgent unchanged.
+const bingUserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
+
+// bingSearchURL is the Bing search endpoint. It is a package-level variable
+// so tests can point Search at an httptest server.
+var bingSearchURL = "https://www.bing.com/search"
 
 // Fetch extracts readable content and metadata from a target web URL.
 func Fetch(ctx context.Context, req FetchRequest) (*FetchResponse, error) {
@@ -219,11 +231,121 @@ func Map(ctx context.Context, req MapRequest) (*MapResponse, error) {
 }
 
 var (
-	ddgAnchorRe  = regexp.MustCompile(`(?i)<a\b[^>]*?class=['"][^'"]*result-link[^'"]*['"][^>]*href=['"]([^'"]+)['"][^>]*>([\s\S]*?)</a>`)
-	ddgSnippetRe = regexp.MustCompile(`(?i)<td\b[^>]*?class=['"][^'"]*result-snippet[^'"]*['"][^>]*>([\s\S]*?)</td>`)
+	bingBlockRe   = regexp.MustCompile(`(?i)<li\b[^>]*\bclass=["'][^"']*\bb_algo\b[^"']*["'][^>]*>`)
+	bingTitleRe   = regexp.MustCompile(`(?i)<h2\b[^>]*>\s*<a\b[^>]*\bhref=["']([^"']+)["'][^>]*>([\s\S]*?)</a\s*>`)
+	bingSnippetRe = regexp.MustCompile(`(?i)<p\b[^>]*\bclass=["'][^"']*\bb_lineclamp[^"']*["'][^>]*>([\s\S]*?)</p\s*>`)
 )
 
-// Search conducts web search using DuckDuckGo lite HTML parser with zero API key dependencies.
+// decodeBingRedirect resolves a Bing /ck/a redirect href to its destination
+// URL. The "u" query parameter is "a1" followed by base64url-encoded real
+// URL; everything is HTML-unescaped first (hrefs carry &amp; entities).
+// On any failure the raw (unescaped) href is returned unchanged.
+func decodeBingRedirect(href string) string {
+	href = html.UnescapeString(strings.TrimSpace(href))
+	if !strings.Contains(href, "/ck/a") {
+		return href
+	}
+	parsed, err := url.Parse(href)
+	if err != nil {
+		return href
+	}
+	u := parsed.Query().Get("u")
+	if !strings.HasPrefix(u, "a1") {
+		return href
+	}
+	payload := strings.TrimPrefix(u, "a1")
+	if payload == "" {
+		return href
+	}
+	if rem := len(payload) % 4; rem != 0 {
+		payload += strings.Repeat("=", 4-rem)
+	}
+	decoded, err := base64.URLEncoding.DecodeString(payload)
+	if err != nil {
+		decoded, err = base64.RawURLEncoding.DecodeString(strings.TrimRight(payload, "="))
+		if err != nil {
+			return href
+		}
+	}
+	dest := string(decoded)
+	if du, err := url.Parse(dest); err == nil && (du.Scheme == "http" || du.Scheme == "https") && du.Host != "" {
+		return dest
+	}
+	return href
+}
+
+// parseBingResults extracts search results from a Bing SERP page, one per
+// li.b_algo block: title from h2 > a, snippet from the b_lineclamp*
+// paragraph inside .b_caption (empty if absent), and URL decoded from the
+// Bing /ck/a redirect. Results are deduped by final URL, order-preserving,
+// and capped at maxResults.
+func parseBingResults(body string, maxResults int) []SearchResultItem {
+	if maxResults <= 0 {
+		maxResults = 10
+	}
+	items := make([]SearchResultItem, 0)
+	seen := make(map[string]bool)
+
+	locs := bingBlockRe.FindAllStringIndex(body, -1)
+	for i, loc := range locs {
+		if len(items) >= maxResults {
+			break
+		}
+		end := len(body)
+		if i+1 < len(locs) {
+			end = locs[i+1][0]
+		}
+		block := body[loc[0]:end]
+
+		m := bingTitleRe.FindStringSubmatch(block)
+		if m == nil {
+			continue
+		}
+		title := stripTags(html.UnescapeString(m[2]))
+		realURL := decodeBingRedirect(m[1])
+		if title == "" || realURL == "" || seen[realURL] {
+			continue
+		}
+		seen[realURL] = true
+
+		snippet := ""
+		if sm := bingSnippetRe.FindStringSubmatch(block); sm != nil {
+			snippet = stripTags(html.UnescapeString(sm[1]))
+		}
+
+		items = append(items, SearchResultItem{
+			Title:   title,
+			URL:     realURL,
+			Snippet: snippet,
+			Content: snippet,
+		})
+	}
+	return items
+}
+
+// looksLikeBingChallenge reports whether a response body looks like a
+// Bing anti-bot challenge page rather than a normal results page. This is
+// only used to phrase the zero-results error; an unclassified zero-results
+// page is an error either way.
+func looksLikeBingChallenge(body string) bool {
+	lower := strings.ToLower(body)
+	for _, marker := range []string{
+		"unusual traffic",
+		"verify you are a human",
+		"please solve the challenge",
+		"are you a robot",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// Search conducts web search via Bing HTML with zero API key dependencies.
+// Failures are loud: transport errors, non-200 statuses, and pages from
+// which no results can be parsed all return an error rather than an empty
+// successful response.
 func Search(ctx context.Context, req SearchRequest) (*SearchResponse, error) {
 	if req.Query == "" {
 		return nil, fmt.Errorf("query parameter is required")
@@ -234,66 +356,50 @@ func Search(ctx context.Context, req SearchRequest) (*SearchResponse, error) {
 		maxResults = 10
 	}
 
-	endpoint := "https://lite.duckduckgo.com/lite/"
-	data := url.Values{}
-	data.Set("q", req.Query)
-
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(data.Encode()))
-	if err != nil {
-		return nil, err
+	params := url.Values{}
+	params.Set("q", req.Query)
+	params.Set("count", strconv.Itoa(maxResults))
+	sep := "?"
+	if strings.Contains(bingSearchURL, "?") {
+		sep = "&"
 	}
-	httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	httpReq.Header.Set("User-Agent", userAgent)
+	endpoint := bingSearchURL + sep + params.Encode()
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, fmt.Errorf("bing search failed: %w", err)
+	}
+	httpReq.Header.Set("User-Agent", bingUserAgent)
+	httpReq.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 
 	client := &http.Client{Timeout: 10 * time.Second}
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		// Return graceful fallback
-		return &SearchResponse{
-			Query:    req.Query,
-			Provider: "duckduckgo-free",
-			Results:  []SearchResultItem{},
-			Total:    0,
-		}, nil
+		return nil, fmt.Errorf("bing search failed: %w", err)
 	}
 	defer resp.Body.Close()
 
-	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("bing search failed: unexpected HTTP status %d (%s)", resp.StatusCode, resp.Status)
+	}
+
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if err != nil {
+		return nil, fmt.Errorf("bing search failed: %w", err)
+	}
 	body := string(bodyBytes)
 
-	anchors := ddgAnchorRe.FindAllStringSubmatch(body, -1)
-	snippets := ddgSnippetRe.FindAllStringSubmatch(body, -1)
-
-	var items []SearchResultItem
-	for i := 0; i < len(anchors) && i < maxResults; i++ {
-		rawURL := anchors[i][1]
-		title := stripTags(html.UnescapeString(anchors[i][2]))
-
-		// Decode DDG redirect URL if necessary
-		if strings.Contains(rawURL, "duckduckgo.com/l/?uddg=") {
-			if u, err := url.Parse(rawURL); err == nil {
-				if actual := u.Query().Get("uddg"); actual != "" {
-					rawURL = actual
-				}
-			}
+	items := parseBingResults(body, maxResults)
+	if len(items) == 0 {
+		if looksLikeBingChallenge(body) {
+			return nil, fmt.Errorf("bing search blocked: challenge page detected, no results parsed")
 		}
-
-		snippet := ""
-		if i < len(snippets) {
-			snippet = stripTags(html.UnescapeString(snippets[i][1]))
-		}
-
-		items = append(items, SearchResultItem{
-			Title:   title,
-			URL:     rawURL,
-			Snippet: snippet,
-			Content: snippet,
-		})
+		return nil, fmt.Errorf("bing search failed: no results parsed from response")
 	}
 
 	return &SearchResponse{
 		Query:    req.Query,
-		Provider: "duckduckgo-free",
+		Provider: "bing",
 		Results:  items,
 		Total:    len(items),
 	}, nil
