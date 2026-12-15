@@ -174,10 +174,18 @@ type providerCallFunc func(context.Context) (io.ReadCloser, bool, int, error)
 
 // callWithRateLimitRetry invokes fn once. If it replies HTTP 429, it waits
 // 1.5s and retries exactly once before returning the final result to callers,
-// so the first 429 is not recorded as a failure/cooldown.
-func callWithRateLimitRetry(ctx context.Context, providerLabel string, fn providerCallFunc) (io.ReadCloser, bool, int, error, bool) {
+// so the first 429 is not recorded as a failure/cooldown. When the provider
+// already reported a fresh Retry-After for that 429, the retry is skipped:
+// waiting 1.5s cannot beat a reset the upstream placed far in the future,
+// so the 429 is returned unchanged and the caller's cooldown/failover path
+// honours the exact Retry-After instead.
+func callWithRateLimitRetry(ctx context.Context, providerLabel string, p providers.Provider, fn providerCallFunc) (io.ReadCloser, bool, int, error, bool) {
 	body, isStream, status, err := fn(ctx)
 	if status != http.StatusTooManyRequests || ctx.Err() != nil {
+		return body, isStream, status, err, false
+	}
+	if ra := retryAfterDurationFor(p); ra > 0 {
+		log.Printf("[GoRoute] trace=%s Provider %s returned HTTP 429 with Retry-After %s; skipping in-place retry (failing over)", trace.FromContext(ctx), providerLabel, ra)
 		return body, isStream, status, err, false
 	}
 	if body != nil {
@@ -194,10 +202,16 @@ func callWithRateLimitRetry(ctx context.Context, providerLabel string, fn provid
 // callUpstreamWithRateLimitRetry is callWithRateLimitRetry for callUpstream
 // callers. Each attempt gets its own timeout window. allowRetry is governed by
 // the caller's combo attempt budget; rateLimitRetried reports whether the
-// second upstream call was made.
-func callUpstreamWithRateLimitRetry(ctx context.Context, timeout time.Duration, providerLabel string, allowRetry bool, fn providerCallFunc) upstreamResult {
+// second upstream call was made. As in callWithRateLimitRetry, a fresh
+// provider Retry-After skips the in-place retry and returns the 429
+// unchanged for immediate cooldown/failover.
+func callUpstreamWithRateLimitRetry(ctx context.Context, timeout time.Duration, providerLabel string, p providers.Provider, allowRetry bool, fn providerCallFunc) upstreamResult {
 	first := callUpstream(ctx, timeout, fn)
 	if !allowRetry || first.status != http.StatusTooManyRequests || first.timedOut || ctx.Err() != nil {
+		return first
+	}
+	if ra := retryAfterDurationFor(p); ra > 0 {
+		log.Printf("[GoRoute] trace=%s Provider %s returned HTTP 429 with Retry-After %s; skipping in-place retry (failing over)", trace.FromContext(ctx), providerLabel, ra)
 		return first
 	}
 	if first.body != nil {
@@ -232,6 +246,25 @@ func isTransientStatus(code int) bool {
 // provider out for weeks.
 const maxRetryAfterCooldown = 48 * time.Hour
 
+// retryAfterDurationFor returns the provider's fresh Retry-After via the
+// optional RetryAfter() interface (never added to the shared
+// providers.Provider interface), or 0 when the provider does not expose
+// one or has no fresh value. This is the raw duration;
+// retryAfterSecFor applies the cooldown clamp on top of it.
+func retryAfterDurationFor(p providers.Provider) time.Duration {
+	if p == nil {
+		return 0
+	}
+	ra, ok := p.(interface{ RetryAfter() time.Duration })
+	if !ok {
+		return 0
+	}
+	if d := ra.RetryAfter(); d > 0 {
+		return d
+	}
+	return 0
+}
+
 // retryAfterSecFor returns the provider's last parsed Retry-After in
 // seconds via the optional RetryAfter() interface (never added to the
 // shared providers.Provider interface), clamped to
@@ -239,11 +272,7 @@ const maxRetryAfterCooldown = 48 * time.Hour
 // without the method, or with no fresh value, yield 0 and callers keep
 // the existing ClassifyFailure defaults.
 func retryAfterSecFor(p providers.Provider) int {
-	ra, ok := p.(interface{ RetryAfter() time.Duration })
-	if !ok {
-		return 0
-	}
-	d := ra.RetryAfter()
+	d := retryAfterDurationFor(p)
 	if d <= 0 {
 		return 0
 	}
@@ -984,7 +1013,7 @@ func (r *Router) executeComboRecursive(ctx context.Context, combo *Combo, req *p
 
 			start := time.Now()
 			timeout := targetTimeout(prov.Type())
-			res := callUpstreamWithRateLimitRetry(ctx, timeout, target.ProviderID+"/"+target.Model, state.attempts < maxComboAttempts, func(c context.Context) (io.ReadCloser, bool, int, error) {
+			res := callUpstreamWithRateLimitRetry(ctx, timeout, target.ProviderID+"/"+target.Model, prov, state.attempts < maxComboAttempts, func(c context.Context) (io.ReadCloser, bool, int, error) {
 				return prov.ChatCompletion(c, &targetReq)
 			})
 			if res.rateLimitRetried {
@@ -1212,7 +1241,7 @@ func (r *Router) executeDirect(ctx context.Context, req *providers.ChatRequest, 
 			}
 			translator.SanitizeChatRequest(prov.ID(), prov.Type(), &targetReq)
 			start := time.Now()
-			body, isStream, statusCode, err, rateLimitRetried := callWithRateLimitRetry(ctx, provID+"/"+modelName, func(c context.Context) (io.ReadCloser, bool, int, error) {
+			body, isStream, statusCode, err, rateLimitRetried := callWithRateLimitRetry(ctx, provID+"/"+modelName, prov, func(c context.Context) (io.ReadCloser, bool, int, error) {
 				return prov.ChatCompletion(c, &targetReq)
 			})
 			state.retries = 0
@@ -1263,7 +1292,7 @@ func (r *Router) executeDirect(ctx context.Context, req *providers.ChatRequest, 
 			translator.SanitizeChatRequest(p.ID(), p.Type(), &targetReq)
 			start := time.Now()
 			timeout := targetTimeout(p.Type())
-			res := callUpstreamWithRateLimitRetry(ctx, timeout, p.ID()+"/"+req.Model, state.attempts < maxComboAttempts, func(c context.Context) (io.ReadCloser, bool, int, error) {
+			res := callUpstreamWithRateLimitRetry(ctx, timeout, p.ID()+"/"+req.Model, p, state.attempts < maxComboAttempts, func(c context.Context) (io.ReadCloser, bool, int, error) {
 				return p.ChatCompletion(c, &targetReq)
 			})
 			if res.rateLimitRetried {
