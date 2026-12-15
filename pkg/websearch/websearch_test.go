@@ -156,7 +156,7 @@ func TestSearchBingSuccess(t *testing.T) {
 	defer srv.Close()
 	setSearchURL(t, srv.URL+"/search")
 
-	resp, err := Search(context.Background(), SearchRequest{Query: "opencode ai", MaxResults: 10})
+	resp, err := Search(context.Background(), SearchRequest{Query: "opencode ai", Provider: "bing", MaxResults: 10})
 	if err != nil {
 		t.Fatalf("Search: %v", err)
 	}
@@ -193,7 +193,7 @@ func TestSearchNon200IsError(t *testing.T) {
 	defer srv.Close()
 	setSearchURL(t, srv.URL+"/search")
 
-	resp, err := Search(context.Background(), SearchRequest{Query: "anything"})
+	resp, err := Search(context.Background(), SearchRequest{Query: "anything", Provider: "bing"})
 	if err == nil {
 		t.Fatalf("want error for 403, got resp=%+v", resp)
 	}
@@ -219,7 +219,7 @@ func TestSearchZeroResultsIsError(t *testing.T) {
 			defer srv.Close()
 			setSearchURL(t, srv.URL+"/search")
 
-			resp, err := Search(context.Background(), SearchRequest{Query: "anything"})
+			resp, err := Search(context.Background(), SearchRequest{Query: "anything", Provider: "bing"})
 			if err == nil {
 				t.Fatalf("want error for zero parsed results, got resp=%+v", resp)
 			}
@@ -234,7 +234,7 @@ func TestSearchTransportErrorIsError(t *testing.T) {
 	// Loopback port 1 refuses connections; hermetic, no external network.
 	setSearchURL(t, "http://127.0.0.1:1/search")
 
-	resp, err := Search(context.Background(), SearchRequest{Query: "anything"})
+	resp, err := Search(context.Background(), SearchRequest{Query: "anything", Provider: "bing"})
 	if err == nil {
 		t.Fatalf("want error for transport failure, got resp=%+v", resp)
 	}

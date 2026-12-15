@@ -208,28 +208,27 @@ func TestExtendedOmniRouteParitySubsystems(t *testing.T) {
 
 	// 6. Web Search
 	t.Run("Web Search Endpoints", func(t *testing.T) {
-		// Hermetic: serve a trimmed real Bing SERP and point the websearch
+		// Hermetic: serve a trimmed real Yahoo SERP and point the websearch
 		// test seam at it, so this subtest never depends on live network
-		// reachability of Bing (Search fails loudly when unreachable).
-		// Mutating websearch.BingSearchURL is process-global; safe only
+		// reachability of Yahoo (Search fails loudly when unreachable).
+		// Mutating websearch.YahooSearchURL is process-global; safe only
 		// because these parity subtests run sequentially (no t.Parallel).
-		fixture, err := os.ReadFile(filepath.Join("..", "websearch", "testdata", "bing_results.html"))
+		fixture, err := os.ReadFile(filepath.Join("..", "websearch", "testdata", "yahoo_results.html"))
 		if err != nil {
-			t.Fatalf("read bing fixture: %v", err)
+			t.Fatalf("read yahoo fixture: %v", err)
 		}
-		var gotQ, gotCount string
+		var gotP string
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			gotQ = r.URL.Query().Get("q")
-			gotCount = r.URL.Query().Get("count")
+			gotP = r.URL.Query().Get("p")
 			w.Header().Set("Content-Type", "text/html")
 			_, _ = w.Write(fixture)
 		}))
 		defer upstream.Close()
-		oldSearchURL := websearch.BingSearchURL
-		websearch.BingSearchURL = upstream.URL + "/search"
-		t.Cleanup(func() { websearch.BingSearchURL = oldSearchURL })
+		oldSearchURL := websearch.YahooSearchURL
+		websearch.YahooSearchURL = upstream.URL + "/search"
+		t.Cleanup(func() { websearch.YahooSearchURL = oldSearchURL })
 
-		searchBody := `{"query":"GoRoute high performance","max_results":3}`
+		searchBody := `{"query":"GoRoute high performance","max_results":3,"provider":"yahoo"}`
 		req := httptest.NewRequest(http.MethodPost, "/v1/search", strings.NewReader(searchBody))
 		req.Header.Set("Content-Type", "application/json")
 		rr := httptest.NewRecorder()
@@ -242,8 +241,8 @@ func TestExtendedOmniRouteParitySubsystems(t *testing.T) {
 		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
 			t.Fatalf("decode search response: %v", err)
 		}
-		if resp.Provider != "bing" {
-			t.Errorf("provider = %q, want bing", resp.Provider)
+		if resp.Provider != "yahoo" {
+			t.Errorf("provider = %q, want yahoo", resp.Provider)
 		}
 		if resp.Total < 1 || len(resp.Results) < 1 {
 			t.Fatalf("expected at least 1 result, got total=%d results=%v", resp.Total, resp.Results)
@@ -251,14 +250,11 @@ func TestExtendedOmniRouteParitySubsystems(t *testing.T) {
 		if resp.Results[0].URL != "https://opencode.ai/" {
 			t.Errorf("first result URL = %q, want decoded destination https://opencode.ai/", resp.Results[0].URL)
 		}
-		if strings.Contains(resp.Results[0].URL, "/ck/a") {
-			t.Errorf("first result URL still a Bing redirect: %q", resp.Results[0].URL)
+		if strings.Contains(resp.Results[0].URL, "search.yahoo.com") || strings.Contains(resp.Results[0].URL, "/RU=") {
+			t.Errorf("first result URL still a Yahoo redirect: %q", resp.Results[0].URL)
 		}
-		if gotQ != "GoRoute high performance" {
-			t.Errorf("upstream q = %q, want %q", gotQ, "GoRoute high performance")
-		}
-		if gotCount != "3" {
-			t.Errorf("upstream count = %q, want 3", gotCount)
+		if gotP != "GoRoute high performance" {
+			t.Errorf("upstream p = %q, want %q", gotP, "GoRoute high performance")
 		}
 	})
 }

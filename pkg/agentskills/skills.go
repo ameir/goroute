@@ -100,7 +100,7 @@ var Catalog = []AgentSkill{
 		Name:        "Web Search & Content Extraction",
 		Category:    "api",
 		Area:        "multimodal",
-		Description: "Zero-key web search via Bing and readability web fetching.",
+		Description: "Zero-key multi-engine web search (Yahoo, Yandex, Bing) and readability web fetching.",
 		Tags:        []string{"search", "fetch", "web"},
 	},
 	{

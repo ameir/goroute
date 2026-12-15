@@ -6,11 +6,12 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"regexp"
-	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -343,10 +344,24 @@ func looksLikeBingChallenge(body string) bool {
 	return false
 }
 
-// Search conducts web search via Bing HTML with zero API key dependencies.
-// Failures are loud: transport errors, non-200 statuses, and pages from
-// which no results can be parsed all return an error rather than an empty
-// successful response.
+// engineTimeout bounds each engine's fetch within Search. The engines
+// run in parallel, so Search latency is bounded by the slowest engine
+// rather than their sum.
+const engineTimeout = 8 * time.Second
+
+// Search conducts web search across HTML search engines with zero API key
+// dependencies, ddgs-style: the selected engines (Yahoo and Yandex by
+// default; see selectEngines) run in parallel, their results are merged,
+// deduped by final URL (first occurrence wins), ranked by query-token
+// match (wikipedia.org first, then title+snippet, title-only,
+// snippet-only), and capped at maxResults.
+//
+// Failures are loud: if every selected engine fails or returns no
+// results parsed, Search returns an error naming each engine's failure
+// rather than an empty successful response. If some engines fail but at
+// least one returns results, Search succeeds with those results and logs
+// one line per failed engine. The response Provider lists, in the order
+// the engines were selected, those that contributed results.
 func Search(ctx context.Context, req SearchRequest) (*SearchResponse, error) {
 	if req.Query == "" {
 		return nil, fmt.Errorf("query parameter is required")
@@ -357,52 +372,77 @@ func Search(ctx context.Context, req SearchRequest) (*SearchResponse, error) {
 		maxResults = 10
 	}
 
-	params := url.Values{}
-	params.Set("q", req.Query)
-	params.Set("count", strconv.Itoa(maxResults))
-	sep := "?"
-	if strings.Contains(BingSearchURL, "?") {
-		sep = "&"
-	}
-	endpoint := BingSearchURL + sep + params.Encode()
-
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	names, err := selectEngines(req.Provider)
 	if err != nil {
-		return nil, fmt.Errorf("bing search failed: %w", err)
-	}
-	httpReq.Header.Set("User-Agent", bingUserAgent)
-	httpReq.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("bing search failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("bing search failed: unexpected HTTP status %d (%s)", resp.StatusCode, resp.Status)
+		return nil, err
 	}
 
-	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
-	if err != nil {
-		return nil, fmt.Errorf("bing search failed: %w", err)
+	type engineOutcome struct {
+		items []SearchResultItem
+		err   error
 	}
-	body := string(bodyBytes)
+	outcomes := make([]engineOutcome, len(names))
+	var wg sync.WaitGroup
+	for i, name := range names {
+		wg.Add(1)
+		go func(i int, name string) {
+			defer wg.Done()
+			ectx, cancel := context.WithTimeout(ctx, engineTimeout)
+			defer cancel()
+			items, err := searchEngines[name].fetch(ectx, req.Query, maxResults, nil)
+			outcomes[i] = engineOutcome{items: items, err: err}
+		}(i, name)
+	}
+	wg.Wait()
 
-	items := parseBingResults(body, maxResults)
-	if len(items) == 0 {
-		if looksLikeBingChallenge(body) {
-			return nil, fmt.Errorf("bing search blocked: challenge page detected, no results parsed")
+	// Merge in selected-engine order so the result is deterministic
+	// regardless of goroutine completion order; first occurrence of a
+	// URL wins.
+	merged := make([]SearchResultItem, 0)
+	seen := make(map[string]bool)
+	var contributors []string
+	var failures []string
+	for i, name := range names {
+		o := outcomes[i]
+		if o.err != nil {
+			failures = append(failures, fmt.Sprintf("%s: %v", name, o.err))
+			continue
 		}
-		return nil, fmt.Errorf("bing search failed: no results parsed from response")
+		added := 0
+		for _, it := range o.items {
+			if !seen[it.URL] {
+				seen[it.URL] = true
+				merged = append(merged, it)
+				added++
+			}
+		}
+		if added > 0 {
+			contributors = append(contributors, name)
+		}
+	}
+
+	if len(merged) == 0 {
+		if len(failures) > 0 {
+			return nil, fmt.Errorf("web search failed for all engines: %s", strings.Join(failures, "; "))
+		}
+		return nil, fmt.Errorf("web search failed: no results from engines %s", strings.Join(names, ","))
+	}
+	for i, name := range names {
+		if outcomes[i].err != nil {
+			log.Printf("[GoRoute] websearch: engine %s failed: %v", name, outcomes[i].err)
+		}
+	}
+
+	ranked := rankResults(req.Query, merged)
+	if len(ranked) > maxResults {
+		ranked = ranked[:maxResults]
 	}
 
 	return &SearchResponse{
 		Query:    req.Query,
-		Provider: "bing",
-		Results:  items,
-		Total:    len(items),
+		Provider: strings.Join(contributors, ","),
+		Results:  ranked,
+		Total:    len(ranked),
 	}, nil
 }
 
