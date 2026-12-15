@@ -3352,6 +3352,8 @@ func (s *Server) handleAddAccount(w http.ResponseWriter, r *http.Request) {
 			prunedCount = len(removed)
 			combosModified = cMod
 			combosDeleted = cDel
+		} else {
+			log.Printf("[GoRoute] WARNING: model sync failed for provider %s after adding account %s: %v", id, accID, mErr)
 		}
 	}
 
@@ -3928,6 +3930,26 @@ func (s *Server) handleProviderModels(w http.ResponseWriter, r *http.Request) {
 // locally-stored models the endpoint no longer reports. It also prunes combo
 // targets that reference removed models. It is shared by the manual "Sync
 // Models" button, new-provider auto-sync, and add-account sync.
+//
+// Ordering and failure handling (sync is a background reconciliation, so a
+// failure in one step does not abort the steps that are still safe, but every
+// failure is logged and returned so handlers can report it instead of a false
+// success):
+//  1. Models() error: prune nothing, return the error.
+//  2. Empty catalog (zero models, nil error): prune nothing, return an
+//     error. A transient empty response must never mass-delete models/combo
+//     targets. A genuinely decommissioned provider therefore never prunes via
+//     sync and keeps reporting this error until it is removed from config.
+//  3. InsertOrUpdateModels error: log it, remember it, continue — pruning
+//     stale models is reconciled against the upstream list, not the upsert.
+//  4. PruneModels error: log it, remember it, and stop. The removed list is
+//     unreliable, so combo pruning must NOT run on it.
+//  5. PruneComboModelsDetailed error: log it, remember it (the transaction
+//     rolled back, so no combo changes were persisted and none are logged).
+//
+// Every radar model removed, every combo target dropped, and every combo
+// deleted for losing its last target is logged with provider/combo/model
+// names so destructive sync effects are attributable after the fact.
 func (s *Server) syncProviderModels(id string, timeout time.Duration) (saved int, removed []string, combosModified int, combosDeleted int, err error) {
 	p, ok := s.router.GetProvider(id)
 	if !ok {
@@ -3948,17 +3970,48 @@ func (s *Server) syncProviderModels(id string, timeout time.Duration) (saved int
 			names = append(names, m.ID)
 		}
 	}
+	if len(names) == 0 {
+		log.Printf("[GoRoute] WARNING: provider %s returned an empty model catalog; skipping model sync (no models or combos pruned)", id)
+		return 0, nil, 0, 0, fmt.Errorf("provider %q returned an empty model catalog; skipping prune", id)
+	}
+
+	var errs []error
 
 	radarStore := storage.GetRadarStore()
-	saved, _ = radarStore.InsertOrUpdateModels(id, names)
-	removed, _ = radarStore.PruneModels(id, names)
+	saved, insertErr := radarStore.InsertOrUpdateModels(id, names)
+	if insertErr != nil {
+		log.Printf("[GoRoute] WARNING: failed to save synced models for provider %s: %v", id, insertErr)
+		errs = append(errs, fmt.Errorf("save models for provider %q: %w", id, insertErr))
+	}
+
+	removed, pruneErr := radarStore.PruneModels(id, names)
+	if pruneErr != nil {
+		log.Printf("[GoRoute] WARNING: failed to prune stale models for provider %s: %v; combo pruning skipped", id, pruneErr)
+		errs = append(errs, fmt.Errorf("prune stale models for provider %q: %w", id, pruneErr))
+		return saved, nil, 0, 0, errors.Join(errs...)
+	}
+	for _, m := range removed {
+		log.Printf("[GoRoute] Pruned stale model %s/%s: provider no longer advertises it, removed from radar catalog", id, m)
+	}
 
 	// Prune combo targets that reference removed models
 	if len(removed) > 0 {
 		db := storage.GetDB()
-		combosModified, combosDeleted, _ = db.PruneComboModels(id, removed)
+		var detail storage.ComboPruneDetail
+		combosModified, combosDeleted, detail, err = db.PruneComboModelsDetailed(id, removed)
+		if err != nil {
+			log.Printf("[GoRoute] WARNING: failed to prune combo targets referencing removed models for provider %s: %v", id, err)
+			errs = append(errs, fmt.Errorf("prune combo targets for provider %q: %w", id, err))
+			return saved, removed, combosModified, combosDeleted, errors.Join(errs...)
+		}
+		for _, d := range detail.DroppedTargets {
+			log.Printf("[GoRoute] Removed target %s/%s from combo %q: model no longer advertised by provider", d.ProviderID, d.Model, d.ComboName)
+		}
+		for _, name := range detail.DeletedCombos {
+			log.Printf("[GoRoute] WARNING: deleted combo %q: lost its last target after pruning models no longer advertised by provider %s", name, id)
+		}
 	}
-	return saved, removed, combosModified, combosDeleted, nil
+	return saved, removed, combosModified, combosDeleted, errors.Join(errs...)
 }
 
 func (s *Server) handleSyncModels(w http.ResponseWriter, r *http.Request) {
@@ -3969,11 +4022,20 @@ func (s *Server) handleSyncModels(w http.ResponseWriter, r *http.Request) {
 	}
 
 	savedCount, removed, combosModified, combosDeleted, err := s.syncProviderModels(id, 15*time.Second)
+	if removed == nil {
+		removed = []string{}
+	}
 	if err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{
-			"status": "error",
-			"error":  fmt.Sprintf("failed to sync models: %s", err.Error()),
+			"status":          "error",
+			"error":           fmt.Sprintf("failed to sync models: %s", err.Error()),
+			"provider":        id,
+			"saved_count":     savedCount,
+			"pruned_count":    len(removed),
+			"removed":         removed,
+			"combos_modified": combosModified,
+			"combos_deleted":  combosDeleted,
 		})
 		return
 	}

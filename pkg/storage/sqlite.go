@@ -270,11 +270,35 @@ func (s *DBStore) DeleteCombo(name string) error {
 	return err
 }
 
+// ComboTargetDrop identifies one combo target removed by PruneComboModelsDetailed.
+type ComboTargetDrop struct {
+	ComboName  string
+	ProviderID string
+	Model      string
+}
+
+// ComboPruneDetail describes exactly which combos were changed by a prune so
+// callers can log the affected combos/targets without re-querying afterwards.
+// It is only populated on success; on error the transaction was rolled back
+// and the detail is empty.
+type ComboPruneDetail struct {
+	DroppedTargets []ComboTargetDrop
+	DeletedCombos  []string
+}
+
 // PruneComboModels removes combo targets that reference models no longer available
 // for a given provider. Returns the number of combos modified and deleted.
 func (s *DBStore) PruneComboModels(provider string, removedModels []string) (int, int, error) {
+	modified, deleted, _, err := s.PruneComboModelsDetailed(provider, removedModels)
+	return modified, deleted, err
+}
+
+// PruneComboModelsDetailed is PruneComboModels plus a ComboPruneDetail naming
+// every dropped target and every combo deleted because it lost its last
+// target. Counts keep the same semantics as PruneComboModels.
+func (s *DBStore) PruneComboModelsDetailed(provider string, removedModels []string) (int, int, ComboPruneDetail, error) {
 	if len(removedModels) == 0 {
-		return 0, 0, nil
+		return 0, 0, ComboPruneDetail{}, nil
 	}
 
 	s.mu.Lock()
@@ -287,7 +311,7 @@ func (s *DBStore) PruneComboModels(provider string, removedModels []string) (int
 
 	rows, err := s.db.Query(`SELECT name, strategy, targets_json FROM combos`)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, ComboPruneDetail{}, err
 	}
 	defer rows.Close()
 
@@ -309,39 +333,49 @@ func (s *DBStore) PruneComboModels(provider string, removedModels []string) (int
 	}
 
 	if len(combos) == 0 {
-		return 0, 0, nil
+		return 0, 0, ComboPruneDetail{}, nil
 	}
 
 	tx, err := s.db.Begin()
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, ComboPruneDetail{}, err
 	}
 
 	modified := 0
 	deleted := 0
+	detail := ComboPruneDetail{}
 	stmtUpdate, err := tx.Prepare(`UPDATE combos SET targets_json = ?, updated_at = CURRENT_TIMESTAMP WHERE name = ?`)
 	if err != nil {
 		_ = tx.Rollback()
-		return 0, 0, err
+		return 0, 0, ComboPruneDetail{}, err
 	}
 	stmtDelete, err := tx.Prepare(`DELETE FROM combos WHERE name = ?`)
 	if err != nil {
 		_ = stmtUpdate.Close()
 		_ = tx.Rollback()
-		return 0, 0, err
+		return 0, 0, ComboPruneDetail{}, err
 	}
 
 	for _, c := range combos {
 		var kept []map[string]interface{}
+		var dropped []ComboTargetDrop
 		for _, t := range c.targets {
 			provID, _ := t["provider_id"].(string)
 			model, _ := t["model"].(string)
 			// Only prune if the target's provider matches and model is in removed set
 			if provID == provider && removedSet[model] {
+				dropped = append(dropped, ComboTargetDrop{ComboName: c.name, ProviderID: provID, Model: model})
 				continue // skip this target (prune it)
 			}
 			kept = append(kept, t)
 		}
+
+		if len(dropped) == 0 {
+			// Nothing pruned from this combo. In particular a combo that
+			// already had zero targets is left alone, not deleted.
+			continue
+		}
+		detail.DroppedTargets = append(detail.DroppedTargets, dropped...)
 
 		if len(kept) == 0 {
 			// No targets left, delete the combo
@@ -349,17 +383,18 @@ func (s *DBStore) PruneComboModels(provider string, removedModels []string) (int
 				_ = stmtUpdate.Close()
 				_ = stmtDelete.Close()
 				_ = tx.Rollback()
-				return modified, deleted, err
+				return 0, 0, ComboPruneDetail{}, err
 			}
 			deleted++
-		} else if len(kept) != len(c.targets) {
+			detail.DeletedCombos = append(detail.DeletedCombos, c.name)
+		} else {
 			// Some targets were pruned, update the combo
 			newJSON, _ := json.Marshal(kept)
 			if _, err := stmtUpdate.Exec(string(newJSON), c.name); err != nil {
 				_ = stmtUpdate.Close()
 				_ = stmtDelete.Close()
 				_ = tx.Rollback()
-				return modified, deleted, err
+				return 0, 0, ComboPruneDetail{}, err
 			}
 			modified++
 		}
@@ -368,9 +403,9 @@ func (s *DBStore) PruneComboModels(provider string, removedModels []string) (int
 	_ = stmtUpdate.Close()
 	_ = stmtDelete.Close()
 	if err := tx.Commit(); err != nil {
-		return modified, deleted, err
+		return 0, 0, ComboPruneDetail{}, err
 	}
-	return modified, deleted, nil
+	return modified, deleted, detail, nil
 }
 func (s *DBStore) RecordCall(log CallLog) error {
 	s.mu.Lock()

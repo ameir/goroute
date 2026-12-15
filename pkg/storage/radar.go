@@ -9,14 +9,14 @@ import (
 
 // RadarCatalogEntry matches an active provider model availability intelligence entry.
 type RadarCatalogEntry struct {
-	ID          string  `json:"id"`
-	Provider    string  `json:"provider"`
-	Model       string  `json:"model"`
-	Status      string  `json:"status"` // "online", "degraded", "offline"
-	LatencyP50  int     `json:"latencyP50"`
-	LatencyP99  int     `json:"latencyP99"`
-	SuccessRate float64 `json:"successRate"`
-	FreeTier    bool    `json:"freeTier"`
+	ID          string    `json:"id"`
+	Provider    string    `json:"provider"`
+	Model       string    `json:"model"`
+	Status      string    `json:"status"` // "online", "degraded", "offline"
+	LatencyP50  int       `json:"latencyP50"`
+	LatencyP99  int       `json:"latencyP99"`
+	SuccessRate float64   `json:"successRate"`
+	FreeTier    bool      `json:"freeTier"`
 	UpdatedAt   time.Time `json:"updatedAt"`
 }
 
@@ -38,16 +38,31 @@ type RadarStore struct {
 
 var (
 	globalRadarStore *RadarStore
-	radarOnce        sync.Once
+	radarStoreMu     sync.Mutex
 )
 
+// GetRadarStore returns the radar store bound to the current global DB. It
+// rebinds when the global DB has been replaced (Close + InitDB), so it never
+// keeps writing to a superseded store. If the global DB is currently nil
+// (closed and not yet reopened) and a store already exists, the stale store
+// is returned as-is: its operations will report "database not initialized"
+// instead of silently reopening an unrelated database file.
 func GetRadarStore() *RadarStore {
-	radarOnce.Do(func() {
-		globalRadarStore = &RadarStore{
-			db: GetDB(),
+	radarStoreMu.Lock()
+	defer radarStoreMu.Unlock()
+
+	if db := globalDB.Load(); db != nil {
+		if globalRadarStore == nil || globalRadarStore.db != db {
+			globalRadarStore = &RadarStore{db: db}
+			globalRadarStore.ensureTable()
 		}
-		globalRadarStore.ensureTable()
-	})
+		return globalRadarStore
+	}
+	if globalRadarStore != nil {
+		return globalRadarStore
+	}
+	globalRadarStore = &RadarStore{db: GetDB()}
+	globalRadarStore.ensureTable()
 	return globalRadarStore
 }
 
@@ -163,6 +178,7 @@ func (s *RadarStore) InsertOrUpdateModels(provider string, models []string) (int
 	}
 
 	count := 0
+	var firstErr error
 	for _, m := range models {
 		m = strings.TrimSpace(m)
 		if m == "" {
@@ -175,9 +191,11 @@ func (s *RadarStore) InsertOrUpdateModels(provider string, models []string) (int
 		`, id, provider, m)
 		if err == nil {
 			count++
+		} else if firstErr == nil {
+			firstErr = fmt.Errorf("insert model %q for provider %q: %w", m, provider, err)
 		}
 	}
-	return count, nil
+	return count, firstErr
 }
 
 // PruneModels reconciles the local radar_catalog against the authoritative
@@ -185,6 +203,12 @@ func (s *RadarStore) InsertOrUpdateModels(provider string, models []string) (int
 // provider that is NOT present in keep is deleted. An empty keep slice means
 // the upstream endpoint reported zero models, so every stored model for the
 // provider is removed. Returns the list of removed model names.
+//
+// Note: this primitive intentionally treats an empty keep list as "delete
+// everything". The model-sync orchestration layer (syncProviderModels)
+// guards against a transient empty upstream catalog before calling here, so
+// an empty-but-successful Models() response never reaches this function from
+// the sync path.
 func (s *RadarStore) PruneModels(provider string, keep []string) ([]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -240,4 +264,3 @@ func (s *RadarStore) PruneModels(provider string, keep []string) ([]string, erro
 	}
 	return toDelete, nil
 }
-
