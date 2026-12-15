@@ -1,6 +1,7 @@
 package router
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -151,5 +152,78 @@ func TestRouterRetryAfter429SkipsInPlaceRetryPrefixDirect(t *testing.T) {
 	}
 	if elapsed >= time.Second {
 		t.Errorf("expected return well under the %s in-place retry delay, got %s", rateLimitRetryDelay, elapsed)
+	}
+}
+
+// closeCountingBody counts Close calls so a regression test can assert the
+// direct-failover error path closes the upstream body exactly once.
+type closeCountingBody struct {
+	*bytes.Reader
+	closes int
+}
+
+func (b *closeCountingBody) Close() error {
+	b.closes++
+	return nil
+}
+
+// closeCountingFailProvider always fails with a non-transient 400 and hands
+// out a fresh closeCountingBody per call, recording each one handed out.
+type closeCountingFailProvider struct {
+	id     string
+	calls  int
+	bodies []*closeCountingBody
+}
+
+func (m *closeCountingFailProvider) ID() string      { return m.id }
+func (m *closeCountingFailProvider) Type() string    { return "mock" }
+func (m *closeCountingFailProvider) IsHealthy() bool { return true }
+func (m *closeCountingFailProvider) Models(ctx context.Context) ([]providers.ModelInfo, error) {
+	return []providers.ModelInfo{{ID: "claude-3-7-sonnet", Object: "model"}}, nil
+}
+func (m *closeCountingFailProvider) Embeddings(ctx context.Context, req *providers.EmbeddingRequest) (*providers.EmbeddingResponse, error) {
+	return nil, nil
+}
+func (m *closeCountingFailProvider) ChatCompletion(ctx context.Context, req *providers.ChatRequest) (io.ReadCloser, bool, int, error) {
+	m.calls++
+	b := &closeCountingBody{Reader: bytes.NewReader([]byte("bad request"))}
+	m.bodies = append(m.bodies, b)
+	return b, false, http.StatusBadRequest, nil
+}
+
+// Regression test for the double body.Close in executeDirect's failover
+// path: the error body is read for errMsg, then must be closed exactly once
+// before failing over to the next provider.
+func TestRouterDirectFailoverClosesBodyExactlyOnce(t *testing.T) {
+	primary := &closeCountingFailProvider{id: "a-close-count"}
+	backup := &mockProvider{id: "b-close-backup"}
+
+	r := NewRouter()
+	r.RegisterProvider(primary)
+	r.RegisterProvider(backup)
+
+	body, _, status, meta, err := r.ExecuteEx(context.Background(), &providers.ChatRequest{
+		Model:    "unknown/close-count-model",
+		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	defer body.Close()
+
+	if status != http.StatusOK {
+		t.Errorf("expected 200 from backup after primary 400, got %d", status)
+	}
+	if meta == nil || meta.ProviderID != "b-close-backup" {
+		t.Errorf("expected failover to b-close-backup, got meta %+v", meta)
+	}
+	if primary.calls != 1 {
+		t.Errorf("expected primary called exactly once, got %d", primary.calls)
+	}
+	if len(primary.bodies) != 1 {
+		t.Fatalf("expected exactly 1 body handed out by primary, got %d", len(primary.bodies))
+	}
+	if got := primary.bodies[0].closes; got != 1 {
+		t.Errorf("expected primary error body closed exactly once, got %d closes", got)
 	}
 }

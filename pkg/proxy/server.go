@@ -3991,7 +3991,7 @@ func (s *Server) syncProviderModels(id string, timeout time.Duration) (saved int
 		return saved, nil, 0, 0, errors.Join(errs...)
 	}
 	for _, m := range removed {
-		log.Printf("[GoRoute] Pruned stale model %s/%s: provider no longer advertises it, removed from radar catalog", id, m)
+		log.Printf("[GoRoute] Pruned stale model %q/%q: provider no longer advertises it, removed from radar catalog", id, m)
 	}
 
 	// Prune combo targets that reference removed models
@@ -4005,10 +4005,10 @@ func (s *Server) syncProviderModels(id string, timeout time.Duration) (saved int
 			return saved, removed, combosModified, combosDeleted, errors.Join(errs...)
 		}
 		for _, d := range detail.DroppedTargets {
-			log.Printf("[GoRoute] Removed target %s/%s from combo %q: model no longer advertised by provider", d.ProviderID, d.Model, d.ComboName)
+			log.Printf("[GoRoute] Removed target %q/%q from combo %q: model no longer advertised by provider", d.ProviderID, d.Model, d.ComboName)
 		}
 		for _, name := range detail.DeletedCombos {
-			log.Printf("[GoRoute] WARNING: deleted combo %q: lost its last target after pruning models no longer advertised by provider %s", name, id)
+			log.Printf("[GoRoute] WARNING: deleted combo %q: lost its last target after pruning models no longer advertised by provider %q", name, id)
 		}
 	}
 	return saved, removed, combosModified, combosDeleted, errors.Join(errs...)

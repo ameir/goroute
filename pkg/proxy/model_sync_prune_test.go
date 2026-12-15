@@ -184,9 +184,9 @@ func TestSyncProviderModelsLogsPrunedModelsAndCombos(t *testing.T) {
 
 	logs := logBuf.String()
 	wantOnce := []string{
-		"Pruned stale model syncprov-log/stale-model",
-		`Removed target syncprov-log/stale-model from combo "sync-log-main"`,
-		`Removed target syncprov-log/stale-model from combo "sync-log-doomed"`,
+		`Pruned stale model "syncprov-log"/"stale-model"`,
+		`Removed target "syncprov-log"/"stale-model" from combo "sync-log-main"`,
+		`Removed target "syncprov-log"/"stale-model" from combo "sync-log-doomed"`,
 		`deleted combo "sync-log-doomed"`,
 	}
 	for _, want := range wantOnce {

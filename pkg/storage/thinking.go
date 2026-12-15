@@ -9,7 +9,9 @@ import (
 type ThinkingBudgetConfig struct {
 	Mode         string `json:"mode"`         // "passthrough", "auto", "custom", "adaptive"
 	CustomBudget int    `json:"customBudget"` // token limit when mode is "custom"
-	EffortLevel  string `json:"effortLevel"`  // "none", "low", "medium", "high", "max"
+	// EffortLevel is currently unused for outbound requests: kept for
+	// API/DB compatibility only — do not synthesize reasoning_effort from it.
+	EffortLevel string `json:"effortLevel"` // "none", "low", "medium", "high", "max"
 }
 
 var (

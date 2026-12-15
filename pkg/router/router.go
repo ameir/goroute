@@ -185,7 +185,7 @@ func callWithRateLimitRetry(ctx context.Context, providerLabel string, p provide
 		return body, isStream, status, err, false
 	}
 	if ra := retryAfterDurationFor(p); ra > 0 {
-		log.Printf("[GoRoute] trace=%s Provider %s returned HTTP 429 with Retry-After %s; skipping in-place retry (failing over)", trace.FromContext(ctx), providerLabel, ra)
+		log.Printf("[GoRoute] trace=%s Provider %s returned HTTP 429 with Retry-After %s; skipping in-place retry; returning 429 for cooldown/failover", trace.FromContext(ctx), providerLabel, ra)
 		return body, isStream, status, err, false
 	}
 	if body != nil {
@@ -211,7 +211,7 @@ func callUpstreamWithRateLimitRetry(ctx context.Context, timeout time.Duration, 
 		return first
 	}
 	if ra := retryAfterDurationFor(p); ra > 0 {
-		log.Printf("[GoRoute] trace=%s Provider %s returned HTTP 429 with Retry-After %s; skipping in-place retry (failing over)", trace.FromContext(ctx), providerLabel, ra)
+		log.Printf("[GoRoute] trace=%s Provider %s returned HTTP 429 with Retry-After %s; skipping in-place retry; returning 429 for cooldown/failover", trace.FromContext(ctx), providerLabel, ra)
 		return first
 	}
 	if first.body != nil {
@@ -1352,7 +1352,6 @@ func (r *Router) executeDirect(ctx context.Context, req *providers.ChatRequest, 
 			} else if body != nil {
 				errBytes, _ := io.ReadAll(io.LimitReader(body, 2048))
 				errMsg = string(errBytes)
-				body.Close()
 			}
 			if errMsg == "" {
 				errMsg = fmt.Sprintf("HTTP %d", statusCode)

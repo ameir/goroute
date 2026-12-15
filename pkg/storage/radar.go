@@ -45,8 +45,11 @@ var (
 // rebinds when the global DB has been replaced (Close + InitDB), so it never
 // keeps writing to a superseded store. If the global DB is currently nil
 // (closed and not yet reopened) and a store already exists, the stale store
-// is returned as-is: its operations will report "database not initialized"
-// instead of silently reopening an unrelated database file.
+// is returned as-is (no lazy reopen): DBStore.Close sets s.db = nil, so its
+// write operations (SyncRadarCatalog, InsertOrUpdateModels, PruneModels)
+// report "database not initialized", while read-only GetStatus/ListEntries
+// return empty results instead of silently reopening an unrelated database
+// file.
 func GetRadarStore() *RadarStore {
 	radarStoreMu.Lock()
 	defer radarStoreMu.Unlock()
@@ -135,6 +138,9 @@ func (s *RadarStore) ListEntries() ([]RadarCatalogEntry, error) {
 			e.UpdatedAt, _ = time.Parse(time.RFC3339, upStr)
 			entries = append(entries, e)
 		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return entries, nil
 }
@@ -237,6 +243,9 @@ func (s *RadarStore) PruneModels(provider string, keep []string) ([]string, erro
 		}
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 
 	if len(toDelete) == 0 {
 		return nil, nil
