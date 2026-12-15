@@ -127,7 +127,7 @@ func (s *RadarStore) ListEntries() ([]RadarCatalogEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer rows.Close() // safety net for early returns; the explicit Close below is the checked one
 
 	for rows.Next() {
 		var e RadarCatalogEntry
@@ -140,6 +140,9 @@ func (s *RadarStore) ListEntries() ([]RadarCatalogEntry, error) {
 		}
 	}
 	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
 		return nil, err
 	}
 	return entries, nil

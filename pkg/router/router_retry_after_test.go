@@ -194,6 +194,14 @@ func (m *closeCountingFailProvider) ChatCompletion(ctx context.Context, req *pro
 // Regression test for the double body.Close in executeDirect's failover
 // path: the error body is read for errMsg, then must be closed exactly once
 // before failing over to the next provider.
+//
+// The err != nil + non-nil body sub-path is not exercised here: no real
+// provider returns a body and an error together (every ChatCompletion
+// returns either a body with err == nil — including non-2xx bodies the
+// caller reads for errMsg — or a nil body with a non-nil err). That
+// sub-path is structurally covered regardless: executeDirect's single
+// close site runs for both err shapes, and the err != nil branch only
+// sets errMsg without touching the body.
 func TestRouterDirectFailoverClosesBodyExactlyOnce(t *testing.T) {
 	primary := &closeCountingFailProvider{id: "a-close-count"}
 	backup := &mockProvider{id: "b-close-backup"}
