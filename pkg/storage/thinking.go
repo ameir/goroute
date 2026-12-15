@@ -83,9 +83,9 @@ func ApplyThinkingBudget(reasoningEffort *string, maxTokens *int, thinking *inte
 				*maxTokens = cfg.CustomBudget
 			}
 		}
-		if reasoningEffort != nil && cfg.EffortLevel != "" {
-			*reasoningEffort = cfg.EffortLevel
-		}
+		// reasoning_effort is client-driven only: never synthesize it
+		// from EffortLevel, and never overwrite a client-sent value.
+		// (Some upstreams reject a synthesized effort outright.)
 	case "adaptive":
 		// Cap reasoning budget at CustomBudget (default 4000) to prevent runaway token burns
 		capBudget := cfg.CustomBudget
@@ -108,9 +108,10 @@ func ApplyThinkingBudget(reasoningEffort *string, maxTokens *int, thinking *inte
 				}
 			}
 		}
-		if reasoningEffort != nil && *reasoningEffort == "" {
-			*reasoningEffort = cfg.EffortLevel
-		}
+		// reasoning_effort is client-driven only: leave it untouched
+		// here (empty stays empty; a client-sent value is normalized
+		// later by TranslateThinking). Never synthesize it from
+		// EffortLevel — some upstreams reject a synthesized effort.
 	case "passthrough":
 		fallthrough
 	default:

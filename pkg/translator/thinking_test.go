@@ -36,12 +36,13 @@ func TestTranslateThinking_AdaptiveBudgetCap(t *testing.T) {
 		t.Errorf("expected budget_tokens to be capped at 4000, got %v", budget)
 	}
 
-	// 2. Empty reasoning effort defaults to medium
+	// 2. Empty reasoning effort stays empty: goroute must not synthesize
+	// reasoning_effort the client did not send (some upstreams reject it).
 	req2 := &providers.ChatRequest{
 		Model: "claude-3-7-sonnet",
 	}
 	TranslateThinking("antigravity", "antigravity", req2)
-	if req2.ReasoningEffort != "medium" {
-		t.Errorf("expected empty reasoning_effort to default to medium, got %q", req2.ReasoningEffort)
+	if req2.ReasoningEffort != "" {
+		t.Errorf("expected empty reasoning_effort to stay empty, got %q", req2.ReasoningEffort)
 	}
 }

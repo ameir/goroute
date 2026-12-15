@@ -213,8 +213,8 @@ func mergeAnonymousStreamOptions(v interface{}) interface{} {
 // When anonymous (Bearer public), the body also mirrors the genuine CLI's
 // anonymous chat shape captured live: stream_options.include_usage, a
 // default max_completion_tokens of 65536 (only when the caller set no
-// output budget), and no reasoning_effort (the sanitizer's "medium"
-// default is not part of the CLI's anonymous request). Caller-supplied
+// output budget), and no reasoning_effort (a caller reasoning_effort
+// is not part of the CLI's anonymous request). Caller-supplied
 // stream_options keys are preserved (see mergeAnonymousStreamOptions):
 // include_usage is defaulted true only when the caller did not specify
 // it, mirroring how caller budgets win over the synthesis above.

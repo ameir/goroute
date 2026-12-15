@@ -1,9 +1,11 @@
 package translator
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/ziuus/goroute/pkg/providers"
+	"github.com/ziuus/goroute/pkg/storage"
 )
 
 func sanIntPtr(v int) *int { return &v }
@@ -67,6 +69,68 @@ func TestSanitizeMaxCompletionTokensNormalization(t *testing.T) {
 	SanitizeChatRequest("opencode", "opencode", muse)
 	if muse.MaxTokens == nil || *muse.MaxTokens != providers.MuseMinOutputTokens {
 		t.Fatalf("muse MaxTokens=%v, want floored %d", muse.MaxTokens, providers.MuseMinOutputTokens)
+	}
+}
+
+// TestSanitizeNoSynthesizedReasoningEffort: a client request sent without
+// reasoning_effort must marshal without a reasoning_effort field after
+// sanitizing (even under the default adaptive config whose EffortLevel is
+// "medium"), and a client-sent reasoning_effort must survive. Hermetic
+// regression test for upstreams that reject a synthesized
+// "reasoning_effort":"medium" they never received from the client; no live
+// upstream is contacted.
+func TestSanitizeNoSynthesizedReasoningEffort(t *testing.T) {
+	prev := storage.GetThinkingBudgetConfig()
+	defer func() { _ = storage.SetThinkingBudgetConfig(nil, prev) }()
+	if err := storage.SetThinkingBudgetConfig(nil, storage.ThinkingBudgetConfig{
+		Mode:         "adaptive",
+		CustomBudget: 4000,
+		EffortLevel:  "medium",
+	}); err != nil {
+		t.Fatalf("SetThinkingBudgetConfig: %v", err)
+	}
+
+	marshalMap := func(t *testing.T, req *providers.ChatRequest) map[string]interface{} {
+		t.Helper()
+		raw, err := json.Marshal(req)
+		if err != nil {
+			t.Fatalf("marshal sanitized request: %v", err)
+		}
+		var m map[string]interface{}
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("unmarshal sanitized request %s: %v", raw, err)
+		}
+		return m
+	}
+
+	// Client sent no reasoning_effort (the NVIDIA/Qwen streaming-with-tools
+	// shape that broke): none may be synthesized.
+	req := &providers.ChatRequest{
+		Model:    "nvidia/qwen/qwen4-35b-a3b",
+		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+		Stream:   true,
+		Tools: []interface{}{
+			map[string]interface{}{"type": "function", "function": map[string]interface{}{"name": "lookup", "parameters": map[string]interface{}{"type": "object"}}},
+		},
+	}
+	SanitizeChatRequest("nvidia", "nvidia", req)
+	if req.ReasoningEffort != "" {
+		t.Fatalf("ReasoningEffort = %q, want \"\" (client sent none)", req.ReasoningEffort)
+	}
+	m := marshalMap(t, req)
+	if v, present := m["reasoning_effort"]; present {
+		t.Fatalf("marshaled request carries reasoning_effort=%v, want field absent", v)
+	}
+
+	// Client-sent reasoning_effort is preserved (normalized) through sanitize.
+	sent := &providers.ChatRequest{
+		Model:           "nvidia/qwen/qwen4-35b-a3b",
+		Messages:        []providers.ChatMessage{{Role: "user", Content: "hi"}},
+		ReasoningEffort: "high",
+	}
+	SanitizeChatRequest("nvidia", "nvidia", sent)
+	if m := marshalMap(t, sent); m["reasoning_effort"] != "high" {
+		t.Fatalf("client-sent reasoning_effort marshaled as %v, want \"high\"", m["reasoning_effort"])
 	}
 }
 
