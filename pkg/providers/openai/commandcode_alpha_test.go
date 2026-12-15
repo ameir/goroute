@@ -64,8 +64,8 @@ func TestCommandCodeAlphaFallback(t *testing.T) {
 	// Regression pin: /alpha/generate returns 403 unless BOTH the CLI version
 	// is >= 1.96.0 AND User-Agent is exactly "cli" (Go's default
 	// Go-http-client/1.1 UA gets FORBIDDEN on Go plans).
-	if alphaVer != "1.96.0" {
-		t.Errorf("alpha x-command-code-version=%q, want 1.96.0", alphaVer)
+	if alphaVer != "1.96.2" {
+		t.Errorf("alpha x-command-code-version=%q, want 1.96.2", alphaVer)
 	}
 	if alphaUA != "cli" {
 		t.Errorf("alpha User-Agent=%q, want %q", alphaUA, "cli")

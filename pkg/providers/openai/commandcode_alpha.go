@@ -32,7 +32,7 @@ import (
 // The gateway rejects versions below 1.96.0 with 403 upgrade_required, and
 // additionally requires User-Agent: cli (see ccCLIHeaders). Keep in sync with
 // oauth.CommandCodeVersion in pkg/oauth/commandcode_validate.go.
-const commandCodeVersion = "1.96.0"
+const commandCodeVersion = "1.96.2"
 
 // ccAlphaDebug enables per-event alpha stream logging (non-delta events:
 // start/tool-call/finish/error/unknown types with raw finishReason). Off by

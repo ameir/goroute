@@ -17,7 +17,7 @@ import (
 // The gateway rejects versions below 1.96.0 with 403 upgrade_required, and
 // additionally requires User-Agent: cli (see CommandCodeCLIHeaders). Keep in
 // sync with commandCodeVersion in pkg/providers/openai/commandcode_alpha.go.
-const CommandCodeVersion = "1.96.0"
+const CommandCodeVersion = "1.96.2"
 
 // CommandCodeZDRHeader enables per-connection zero data retention when set to "1".
 const CommandCodeZDRHeader = "x-cmd-zdr"
