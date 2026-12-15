@@ -44,7 +44,7 @@ func TestCommandCodeValidateChat401(t *testing.T) {
 // TestCommandCodeValidateAlphaFallback: a 403 on chat (Go plan) falls back to
 // /alpha/generate with CLI headers + session id; 200 there passes.
 func TestCommandCodeValidateAlphaFallback(t *testing.T) {
-	var alphaAuth, alphaSession, alphaVer, alphaPath string
+	var alphaAuth, alphaSession, alphaVer, alphaPath, alphaUA string
 	var alphaBody map[string]interface{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -55,6 +55,7 @@ func TestCommandCodeValidateAlphaFallback(t *testing.T) {
 			alphaAuth = r.Header.Get("Authorization")
 			alphaSession = r.Header.Get("x-session-id")
 			alphaVer = r.Header.Get("x-command-code-version")
+			alphaUA = r.Header.Get("User-Agent")
 			json.NewDecoder(r.Body).Decode(&alphaBody)
 			w.WriteHeader(http.StatusOK)
 		default:
@@ -71,6 +72,14 @@ func TestCommandCodeValidateAlphaFallback(t *testing.T) {
 	}
 	if alphaVer == "" || alphaSession == "" || !strings.HasPrefix(alphaAuth, "Bearer ") {
 		t.Errorf("missing CLI headers: auth=%q session=%q ver=%q", alphaAuth, alphaSession, alphaVer)
+	}
+	// Regression pin: /alpha/generate returns 403 unless BOTH the CLI version
+	// is >= 1.96.0 AND User-Agent is exactly "cli".
+	if alphaVer != "1.96.0" {
+		t.Errorf("alpha x-command-code-version=%q, want 1.96.0", alphaVer)
+	}
+	if alphaUA != "cli" {
+		t.Errorf("alpha User-Agent=%q, want %q", alphaUA, "cli")
 	}
 	if tid, _ := alphaBody["threadId"].(string); tid != alphaSession {
 		t.Errorf("envelope threadId %q != x-session-id %q", tid, alphaSession)

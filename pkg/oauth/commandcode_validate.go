@@ -14,7 +14,10 @@ import (
 
 // CommandCodeVersion is the CLI version stamped on /alpha/generate and probe
 // requests, matching the official CLI (see OmniRoute buildCommandCodeCliHeaders).
-const CommandCodeVersion = "1.88.0"
+// The gateway rejects versions below 1.96.0 with 403 upgrade_required, and
+// additionally requires User-Agent: cli (see CommandCodeCLIHeaders). Keep in
+// sync with commandCodeVersion in pkg/providers/openai/commandcode_alpha.go.
+const CommandCodeVersion = "1.96.0"
 
 // CommandCodeZDRHeader enables per-connection zero data retention when set to "1".
 const CommandCodeZDRHeader = "x-cmd-zdr"
@@ -25,6 +28,7 @@ const CommandCodeZDRHeader = "x-cmd-zdr"
 func CommandCodeCLIHeaders(apiKey, sessionID string) map[string]string {
 	return map[string]string{
 		"Content-Type":           "application/json",
+		"User-Agent":             "cli",
 		"Authorization":          "Bearer " + apiKey,
 		"x-command-code-version": CommandCodeVersion,
 		"x-cli-environment":      "production",

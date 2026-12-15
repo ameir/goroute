@@ -16,7 +16,7 @@ import (
 // TestCommandCodeAlphaFallback exercises the 403-on-chat → /alpha/generate
 // fallback: the alpha SSE events must be translated into OpenAI chat chunks.
 func TestCommandCodeAlphaFallback(t *testing.T) {
-	var alphaPath, sessionID string
+	var alphaPath, sessionID, alphaVer, alphaUA string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/provider/v1/chat/completions":
@@ -25,9 +25,8 @@ func TestCommandCodeAlphaFallback(t *testing.T) {
 		case "/alpha/generate":
 			alphaPath = r.URL.Path
 			sessionID = r.Header.Get("x-session-id")
-			if r.Header.Get("x-command-code-version") == "" {
-				t.Errorf("missing CLI version header on alpha request")
-			}
+			alphaVer = r.Header.Get("x-command-code-version")
+			alphaUA = r.Header.Get("User-Agent")
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
 			io.WriteString(w, "data: {\"type\":\"text-delta\",\"text\":\"Hel\"}\n\n")
@@ -61,6 +60,15 @@ func TestCommandCodeAlphaFallback(t *testing.T) {
 	}
 	if sessionID == "" {
 		t.Errorf("alpha request missing x-session-id")
+	}
+	// Regression pin: /alpha/generate returns 403 unless BOTH the CLI version
+	// is >= 1.96.0 AND User-Agent is exactly "cli" (Go's default
+	// Go-http-client/1.1 UA gets FORBIDDEN on Go plans).
+	if alphaVer != "1.96.0" {
+		t.Errorf("alpha x-command-code-version=%q, want 1.96.0", alphaVer)
+	}
+	if alphaUA != "cli" {
+		t.Errorf("alpha User-Agent=%q, want %q", alphaUA, "cli")
 	}
 	if !strings.Contains(got, `"content":"Hel"`) || !strings.Contains(got, `"content":"lo"`) {
 		t.Errorf("alpha text-deltas not translated to content chunks: %s", got)

@@ -29,7 +29,10 @@ import (
 )
 
 // commandCodeVersion is the CLI version stamped on /alpha/generate requests.
-const commandCodeVersion = "1.88.0"
+// The gateway rejects versions below 1.96.0 with 403 upgrade_required, and
+// additionally requires User-Agent: cli (see ccCLIHeaders). Keep in sync with
+// oauth.CommandCodeVersion in pkg/oauth/commandcode_validate.go.
+const commandCodeVersion = "1.96.0"
 
 // ccAlphaDebug enables per-event alpha stream logging (non-delta events:
 // start/tool-call/finish/error/unknown types with raw finishReason). Off by
@@ -77,6 +80,7 @@ func ccSessionID(tenantKey, system string, messages []interface{}) string {
 func ccCLIHeaders(apiKey, sessionID string) map[string]string {
 	return map[string]string{
 		"Content-Type":           "application/json",
+		"User-Agent":             "cli",
 		"Authorization":          "Bearer " + apiKey,
 		"x-command-code-version": commandCodeVersion,
 		"x-cli-environment":      "production",
