@@ -34,6 +34,7 @@
   <a href="#installation">Installation</a> &bull;
   <a href="#quickstart">Quickstart</a> &bull;
   <a href="#usage-examples">Usage Examples</a> &bull;
+  <a href="#web-search--web-fetch">Web Search & Web Fetch</a> &bull;
   <a href="#combos--failover">Combos & Failover</a> &bull;
   <a href="#benchmarks">Benchmarks</a> &bull;
   <a href="#contributing">Contributing</a>
@@ -270,6 +271,94 @@ goroute setup opencode   # Configure OpenCode (~/.config/opencode/opencode.json)
 goroute setup cursor     # Configure Cursor IDE (~/.config/Cursor/User/settings.json)
 goroute setup codex      # Configure OpenAI Codex CLI (~/.codex/config.toml)
 ```
+
+---
+
+## Web Search & Web Fetch
+GoRoute ships three **keyless** web endpoints alongside the LLM gateway — no API key, no dashboard session, no env vars (`/v1/...` paths are auth-exempt; sending `Authorization: Bearer <key>` is harmless but unnecessary). Full reference: [docs/websearch.md](docs/websearch.md).
+
+| Endpoint | Method | Purpose |
+| :--- | :--- | :--- |
+| `/v1/search` | `GET`, `POST` | Multi-engine web search |
+| `/v1/web/fetch` | `POST` | Fetch a URL → cleaned readable text (+ links & metadata) |
+| `/v1/web/map` | `POST` | List the links on a page |
+
+`/api/v1/...` aliases behave identically. Default port `8128`.
+
+### Search
+```bash
+# GET
+curl -s "http://localhost:8128/v1/search?q=opencode+ai&max_results=3"
+# POST
+curl -s -X POST http://localhost:8128/v1/search \
+  -H "Content-Type: application/json" \
+  -d '{"query":"opencode ai","max_results":3}'
+# pick engines (single name or comma list)
+curl -s -X POST http://localhost:8128/v1/search -H "Content-Type: application/json" \
+  -d '{"query":"opencode ai","provider":"bing","max_results":2}'
+```
+
+Request fields: `query` (required), `provider`, `max_results` (default 10, max 50). Response:
+
+```json
+{"query":"opencode ai","provider":"yahoo,yandex","results":[{"title":"...","url":"...","snippet":"...","content":"..."}],"total":3}
+```
+
+- **Engines:** `provider` empty / `auto` / `all` → default set **`yahoo,yandex`**; selectable engines are `yahoo`, `yandex`, `bing` (single or comma-separated). Unknown name → HTTP 500.
+- **How it runs:** engines are queried **in parallel** (8 s per-engine timeout). Yahoo/Yandex go through GoRoute's uTLS browser-fingerprint transport because plain HTTP clients are blocked there; Bing is selectable but kept out of the default set (datacenter IPs get largely irrelevant Bing results). Results are merged, deduped by URL, then ranked Wikipedia-first, then title+snippet query matches → title-only → snippet-only → neither.
+- **Errors are loud:** HTTP 400 for bad JSON / missing query; HTTP 500 if *every* engine fails or returns nothing — **never an empty 200**. One dead engine + one working engine still succeeds (and logs the failure). The response `provider` lists only engines that contributed results.
+
+### Fetch & Map
+```bash
+curl -s -X POST http://localhost:8128/v1/web/fetch \
+  -H "Content-Type: application/json" \
+  -d '{"url":"https://example.com","format":"text"}'
+# → {"provider":"direct","url":"...","content":"<clean readable text>","links":["..."],"metadata":{"title":"...","description":"...","statusCode":200}}
+
+curl -s -X POST http://localhost:8128/v1/web/map \
+  -H "Content-Type: application/json" \
+  -d '{"url":"https://example.com","limit":20,"search":"docs"}'
+# → {"success":true,"links":["https://..."]}
+```
+
+Fetch: 15 s timeout, 2 MB body cap, `format` is `text` (default) / `markdown` (same cleaned text) / `html` (raw). Map returns links extracted from the page HTML (not a sitemap crawl); `limit` defaults to 100 (max 1000), `search` filters by substring, `includeSubdomains` / `ignoreQueryParameters` tweak matching. See [docs/websearch.md](docs/websearch.md) for every field.
+
+### Using search from OpenCode
+
+OpenCode's built-in `websearch` tool runs in the client harness, not the gateway. To point it at GoRoute's keyless search instead of OpenCode's credit-based hosted search:
+
+1. Save `~/.config/opencode/plugins/goroute-search.js`:
+
+```js
+const SEARCH_URL = process.env.GOROUTE_SEARCH_URL ?? "http://localhost:8128/v1/search"
+export default {
+  id: "goroute-search",
+  async setup(ctx) {
+    await ctx.websearch.transform((editor) => {
+      editor.add({
+        id: "goroute",
+        name: "GoRoute Search",
+        async execute(input) {
+          const res = await fetch(SEARCH_URL, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ query: input.query, max_results: 5 }),
+          })
+          if (!res.ok) throw new Error("goroute search failed: " + res.status)
+          const data = await res.json()
+          return (data.results || []).map((r) => ({ url: r.url, title: r.title, content: r.snippet, time: {} }))
+        },
+      })
+      editor.default.set("goroute")
+    })
+  },
+}
+```
+
+2. In `~/.config/opencode/opencode.jsonc` add `"websearch": { "provider": "goroute" }` (optional — the plugin sets itself as default).
+3. Reload with `opencode reload`; verify via `opencode api websearch.query --data '{"query":"opencode ai"}'` → `providerID: "goroute"`.
+
+`GOROUTE_SEARCH_URL` overrides the endpoint (e.g. a remote GoRoute VPS). Note: in OpenCode's schema `websearch` is `false | { provider: ... }` — **`"websearch": false` disables the tool**, it does not enable it.
 
 ---
 
