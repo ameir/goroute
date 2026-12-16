@@ -2,6 +2,7 @@ package websearch
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -241,11 +242,20 @@ func TestSearchTransportErrorIsError(t *testing.T) {
 	if resp != nil {
 		t.Errorf("resp must be nil on error (no silent empty fallback), got %+v", resp)
 	}
+	if errors.Is(err, ErrInvalidRequest) {
+		t.Errorf("transport failure must not match ErrInvalidRequest, got %v", err)
+	}
 }
 
 func TestSearchEmptyQueryIsError(t *testing.T) {
 	resp, err := Search(context.Background(), SearchRequest{Query: ""})
 	if err == nil {
 		t.Fatalf("want error for empty query, got resp=%+v", resp)
+	}
+	if !errors.Is(err, ErrInvalidRequest) {
+		t.Errorf("want errors.Is(err, ErrInvalidRequest), got %v", err)
+	}
+	if err.Error() != "query parameter is required" {
+		t.Errorf("error = %q, want %q", err.Error(), "query parameter is required")
 	}
 }

@@ -25,7 +25,7 @@ Default port: `8128` (examples below use `http://localhost:8128`).
 
 | Field | Type | Required | Notes |
 | :--- | :--- | :--- | :--- |
-| `query` | string | yes | Search terms. Empty/missing on POST → HTTP 500 `query parameter is required`. |
+| `query` | string | yes | Search terms. Empty/missing on POST → HTTP 400 `query parameter is required`. |
 | `provider` | string | no | Engine selection (see below). |
 | `max_results` | int | no | Default `10`; values `<= 0` or `> 50` fall back to the default `10` (effective maximum `50`). |
 
@@ -75,7 +75,7 @@ returned (after ranking and the `max_results` cap).
 | `yahoo` / `yandex` / `bing` | That single engine |
 | `yahoo,bing` (comma list) | Those engines, in the given order |
 
-Any other name fails the request with HTTP 500:
+Any other name fails the request with HTTP 400:
 `unknown provider "<name>" (want yahoo, yandex or bing)`.
 
 How it works:
@@ -95,9 +95,10 @@ How it works:
 
 ### Failure contract (loud errors, never an empty 200)
 
-- **HTTP 400** — invalid JSON body; or a GET with no `q`/`query` (`q parameter is required`).
-- **HTTP 500** — a POST with missing/empty `query` (`query parameter is required`);
-  an unknown `provider`; every selected engine failed (the error message lists
+- **HTTP 400** — invalid JSON body; a GET with no `q`/`query`
+  (`q parameter is required`); a POST with missing/empty `query`
+  (`query parameter is required`); or an unknown `provider`.
+- **HTTP 500** — every selected engine failed (the error message lists
   each engine's failure); or all engines returned no parsed results. Search
   never returns a successful-but-empty response.
 - **Partial failure still succeeds** — if one engine fails and another returns

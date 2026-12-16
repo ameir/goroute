@@ -108,7 +108,7 @@ func selectEngines(provider string) ([]string, error) {
 			}
 		default:
 			if _, ok := searchEngines[t]; !ok {
-				return nil, fmt.Errorf("web search: unknown provider %q (want yahoo, yandex or bing)", t)
+				return nil, &invalidRequestError{msg: fmt.Sprintf("web search: unknown provider %q (want yahoo, yandex or bing)", t)}
 			}
 			add(t)
 		}

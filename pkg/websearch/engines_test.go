@@ -3,6 +3,7 @@ package websearch
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -450,6 +451,9 @@ func TestSearchUnknownProviderIsError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "google") {
 		t.Errorf("error should name the unknown provider, got %q", err.Error())
+	}
+	if !errors.Is(err, ErrInvalidRequest) {
+		t.Errorf("want errors.Is(err, ErrInvalidRequest), got %v", err)
 	}
 }
 

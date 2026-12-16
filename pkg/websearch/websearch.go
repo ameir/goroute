@@ -3,6 +3,7 @@ package websearch
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -74,6 +75,23 @@ type SearchResponse struct {
 	Results  []SearchResultItem `json:"results"`
 	Total    int                `json:"total"`
 }
+
+// ErrInvalidRequest marks client-input validation errors returned by
+// Search (empty query, unknown provider). Callers such as the HTTP
+// handlers map it to HTTP 400 via errors.Is; every other Search error
+// (engine failures, zero results) is an upstream failure and stays 5xx.
+var ErrInvalidRequest = errors.New("invalid request")
+
+// invalidRequestError carries a client-input validation message while
+// matching ErrInvalidRequest under errors.Is, so the message text seen
+// by clients stays exactly the historical validation string.
+type invalidRequestError struct {
+	msg string
+}
+
+func (e *invalidRequestError) Error() string { return e.msg }
+
+func (e *invalidRequestError) Is(target error) bool { return target == ErrInvalidRequest }
 
 var (
 	titleRegex   = regexp.MustCompile(`(?i)<title[^>]*>([\s\S]*?)</title>`)
@@ -364,7 +382,7 @@ const engineTimeout = 8 * time.Second
 // the engines were selected, those that contributed results.
 func Search(ctx context.Context, req SearchRequest) (*SearchResponse, error) {
 	if req.Query == "" {
-		return nil, fmt.Errorf("query parameter is required")
+		return nil, &invalidRequestError{msg: "query parameter is required"}
 	}
 
 	maxResults := req.MaxResults

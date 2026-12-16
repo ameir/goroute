@@ -304,9 +304,9 @@ Request fields: `query` (required), `provider`, `max_results` (default 10, max 5
 {"query":"opencode ai","provider":"yahoo,yandex","results":[{"title":"...","url":"...","snippet":"...","content":"..."}],"total":3}
 ```
 
-- **Engines:** `provider` empty / `auto` / `all` → default set **`yahoo,yandex`**; selectable engines are `yahoo`, `yandex`, `bing` (single or comma-separated). Unknown name → HTTP 500.
+- **Engines:** `provider` empty / `auto` / `all` → default set **`yahoo,yandex`**; selectable engines are `yahoo`, `yandex`, `bing` (single or comma-separated). Unknown name → HTTP 400.
 - **How it runs:** engines are queried **in parallel** (8 s per-engine timeout). Yahoo/Yandex go through GoRoute's uTLS browser-fingerprint transport because plain HTTP clients are blocked there; Bing is selectable but kept out of the default set (datacenter IPs get largely irrelevant Bing results). Results are merged, deduped by URL, then ranked Wikipedia-first, then title+snippet query matches → title-only → snippet-only → neither.
-- **Errors are loud:** HTTP 400 for bad JSON or a GET without `q`; HTTP 500 for a POST with missing/empty `query`, for an unknown `provider`, or if *every* engine fails or returns nothing — **never an empty 200**. One dead engine + one working engine still succeeds (and logs the failure). The response `provider` lists only engines that contributed results.
+- **Errors are loud:** HTTP 400 for bad JSON, a GET without `q`, a POST with a missing/empty `query`, or an unknown `provider`; HTTP 500 if *every* engine fails or returns nothing — **never an empty 200**. One dead engine + one working engine still succeeds (and logs the failure). The response `provider` lists only engines that contributed results.
 
 ### Fetch & Map
 ```bash
