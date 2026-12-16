@@ -25,9 +25,9 @@ Default port: `8128` (examples below use `http://localhost:8128`).
 
 | Field | Type | Required | Notes |
 | :--- | :--- | :--- | :--- |
-| `query` | string | yes | Search terms. Missing/empty → HTTP 400. |
+| `query` | string | yes | Search terms. Empty/missing on POST → HTTP 500 `query parameter is required`. |
 | `provider` | string | no | Engine selection (see below). |
-| `max_results` | int | no | Default `10` when `<= 0` or `> 50`; maximum `50`. |
+| `max_results` | int | no | Default `10`; values `<= 0` or `> 50` fall back to the default `10` (effective maximum `50`). |
 
 ```bash
 curl -s -X POST http://localhost:8128/v1/search \
@@ -95,10 +95,11 @@ How it works:
 
 ### Failure contract (loud errors, never an empty 200)
 
-- **HTTP 400** — invalid JSON body, or missing `query`.
-- **HTTP 500** — every selected engine failed (the error message lists each
-  engine's failure), or all engines returned no parsed results. Search never
-  returns a successful-but-empty response.
+- **HTTP 400** — invalid JSON body; or a GET with no `q`/`query` (`q parameter is required`).
+- **HTTP 500** — a POST with missing/empty `query` (`query parameter is required`);
+  an unknown `provider`; every selected engine failed (the error message lists
+  each engine's failure); or all engines returned no parsed results. Search
+  never returns a successful-but-empty response.
 - **Partial failure still succeeds** — if one engine fails and another returns
   results, you get the working engine's results, and GoRoute logs
   `[GoRoute] websearch: engine <name> failed: ...` for each failed engine.
@@ -163,7 +164,7 @@ curl -s -X POST http://localhost:8128/v1/web/fetch \
 | `url` | string | yes | Page to list links from. |
 | `limit` | int | no | Max links returned. Default `100`, maximum `1000`. |
 | `search` | string | no | Substring filter — only links containing it are returned. |
-| `includeSubdomains` | bool | no | Default: only same-host links. `true` also includes subdomain links. |
+| `includeSubdomains` | bool | no | Default: only same-host links. `true` skips the host filter entirely, so links to any host (subdomains and third parties) are returned. |
 | `ignoreQueryParameters` | bool | no | Strip `?…` query strings from returned links. |
 
 (The request struct also accepts a `sitemap` field, but it is unused: Web Map
