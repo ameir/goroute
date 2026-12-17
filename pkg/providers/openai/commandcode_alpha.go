@@ -16,6 +16,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -423,6 +424,120 @@ func ccUsage(usage map[string]interface{}) map[string]interface{} {
 	}
 }
 
+// ccStreamErrorBody renders the JSON error body returned for a
+// pre-content alpha stream failure, mirroring opencodecli's
+// streamErrorBody: {"error":{"message":...,"type":"upstream_error","code":N}}.
+func ccStreamErrorBody(status int, msg string) []byte {
+	if status == 0 {
+		status = http.StatusBadGateway
+	}
+	if msg == "" {
+		msg = "upstream error"
+	}
+	b, _ := json.Marshal(map[string]interface{}{
+		"error": map[string]interface{}{"message": msg, "type": "upstream_error", "code": status},
+	})
+	return b
+}
+
+// ccAlphaErrorMessage extracts the message from an alpha error event.
+func ccAlphaErrorMessage(ev map[string]interface{}) string {
+	if em, ok := ev["error"].(map[string]interface{}); ok {
+		if s, _ := em["message"].(string); s != "" {
+			return s
+		}
+	}
+	return "Command Code stream error"
+}
+
+// ccEventCommits reports whether an alpha event is meaningful content
+// that commits the HTTP 200: a non-empty text/reasoning delta, a
+// tool-call, or a finish event.
+func ccEventCommits(ev map[string]interface{}) bool {
+	switch ev["type"] {
+	case "text-delta", "reasoning-delta":
+		t, _ := ev["text"].(string)
+		return t != ""
+	case "tool-call", "finish":
+		return true
+	}
+	return false
+}
+
+// ccAlphaStreamError is returned by ccAggregateJSON when the alpha
+// stream's error event arrived before any content/finish.
+type ccAlphaStreamError struct {
+	msg string
+}
+
+func (e *ccAlphaStreamError) Error() string {
+	return "commandcode alpha stream error: " + e.msg
+}
+
+// ccPrependReadCloser replays already-read buffered lines ahead of the
+// live upstream body and closes the upstream body.
+type ccPrependReadCloser struct {
+	io.Reader
+	closer io.Closer
+}
+
+func (c *ccPrependReadCloser) Close() error { return c.closer.Close() }
+
+// ccPreContentFailure describes a stream that ended before any
+// committing event. err is non-nil only when ctx was cancelled/expired,
+// in which case the caller returns it directly.
+type ccPreContentFailure struct {
+	msg string
+	err error
+}
+
+// ccGateAlphaStream defers committing the HTTP 200 until the first
+// meaningful alpha event (see ccEventCommits), mirroring opencodecli's
+// streamGate. Unlike opencodecli's shared event subscription, the alpha
+// body is a plain HTTP response, so the gate is a synchronous pre-read:
+// lines up to and including the first committing event are buffered and
+// replayed ahead of the live body (via the same bufio.Reader, so no
+// read-ahead bytes are lost). An error event, EOF, or read error before
+// any commit closes the body and reports a pre-content failure, so the
+// caller can return a non-2xx JSON error the router fails over on
+// instead of an in-band finish_reason=error chunk. No goroutine or pipe
+// is started yet, so there is nothing to leak and no reader to deadlock
+// against; ctx cancellation aborts the read through the request ctx.
+func ccGateAlphaStream(ctx context.Context, body io.ReadCloser, model string) (io.ReadCloser, *ccPreContentFailure) {
+	br := bufio.NewReaderSize(body, 64*1024)
+	var buffered bytes.Buffer
+	for {
+		line, err := br.ReadString('\n')
+		if len(line) > 0 {
+			buffered.WriteString(line)
+			if ev := ccParseLine(line); ev != nil {
+				if ev["type"] == "error" {
+					msg := ccAlphaErrorMessage(ev)
+					log.Printf("[openai] commandcode alpha stream error for %s: %s", model, msg)
+					body.Close()
+					return nil, &ccPreContentFailure{msg: "commandcode alpha stream error: " + msg}
+				}
+				if ccEventCommits(ev) {
+					return &ccPrependReadCloser{
+						Reader: io.MultiReader(bytes.NewReader(buffered.Bytes()), br),
+						closer: body,
+					}, nil
+				}
+			}
+		}
+		if err != nil {
+			body.Close()
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, &ccPreContentFailure{err: ctxErr}
+			}
+			if errors.Is(err, io.EOF) {
+				return nil, &ccPreContentFailure{msg: "commandcode alpha stream ended before any content"}
+			}
+			return nil, &ccPreContentFailure{msg: fmt.Sprintf("commandcode alpha stream read error: %v", err)}
+		}
+	}
+}
+
 // ccDoAlpha posts one /alpha/generate request with the CLI envelope.
 func (p *Provider) ccDoAlpha(ctx context.Context, envelope map[string]interface{}, apiKey, sessionID, baseURL string) (*http.Response, error) {
 	body, err := json.Marshal(envelope)
@@ -507,11 +622,26 @@ func (p *Provider) commandCodeAlpha(ctx context.Context, req *providers.ChatRequ
 				return resp2.Body, nil
 			}
 		}
-		return ccTranslateStream(resp.Body, req.Model, next), true, http.StatusOK, nil
+		// Commit-on-first-content gate (see ccGateAlphaStream): a
+		// pre-content error/EOF returns a 502 JSON error body the
+		// router fails over on, instead of a 200 stream whose first
+		// chunk is finish_reason=error (which interrupts clients).
+		gated, failure := ccGateAlphaStream(ctx, resp.Body, req.Model)
+		if failure != nil {
+			if failure.err != nil {
+				return nil, false, http.StatusBadGateway, failure.err
+			}
+			return io.NopCloser(bytes.NewReader(ccStreamErrorBody(http.StatusBadGateway, failure.msg))), false, http.StatusBadGateway, nil
+		}
+		return ccTranslateStream(gated, req.Model, next), true, http.StatusOK, nil
 	}
 	defer resp.Body.Close()
 	out, err := ccAggregateJSON(resp.Body, req.Model)
 	if err != nil {
+		var streamErr *ccAlphaStreamError
+		if errors.As(err, &streamErr) {
+			return io.NopCloser(bytes.NewReader(ccStreamErrorBody(http.StatusBadGateway, streamErr.Error()))), false, http.StatusBadGateway, nil
+		}
 		return nil, false, http.StatusBadGateway, err
 	}
 	return io.NopCloser(bytes.NewReader(out)), false, http.StatusOK, nil
@@ -673,12 +803,11 @@ func ccTranslateStream(r io.ReadCloser, model string, next func(contentSoFar str
 				state.finishReason = ccMapFinish(ev["finishReason"])
 				segDone = true
 			case "error":
-				msg := "Command Code stream error"
-				if em, ok := ev["error"].(map[string]interface{}); ok {
-					if s, _ := em["message"].(string); s != "" {
-						msg = s
-					}
-				}
+				// Content was already committed before this event
+				// (pre-content errors never reach the translator —
+				// see ccGateAlphaStream), so the failure can only be
+				// signalled in-band.
+				msg := ccAlphaErrorMessage(ev)
 				log.Printf("[openai] commandcode alpha stream error for %s: %s", model, msg)
 				pw.Write(ccChunk(id, model, map[string]interface{}{}, "error"))
 				pw.Write([]byte("data: [DONE]\n\n"))
@@ -731,7 +860,11 @@ func ccTranslateStream(r io.ReadCloser, model string, next func(contentSoFar str
 				// No finish event arrived. If output was already sent the
 				// upstream stream was cut — surface that instead of faking a
 				// clean stop (OmniRoute STREAM_CUT parity). A stream that
-				// never sent output keeps the legacy empty stop.
+				// never sent output keeps the legacy empty stop (only
+				// reachable when the gate committed on a finish/tool-call
+				// shape the translator did not accumulate, or a later
+				// continuation segment; first-segment pre-content EOF is
+				// failed over by ccGateAlphaStream before translation).
 				if state.content.Len() > 0 || state.reasoning.Len() > 0 || toolIndex > 0 {
 					log.Printf("[openai] commandcode alpha stream cut for %s: ended before finish event after %d content chars", model, state.content.Len())
 					finish = "error"
@@ -775,8 +908,17 @@ func ccRoot(baseURL string) string {
 }
 
 // ccAggregateJSON collects the alpha stream into one chat-completion JSON body.
+// An error event that arrives before any content/finish (the streaming
+// gate's commit rule) is returned as a *ccAlphaStreamError so the caller
+// fails over with a 502 instead of a 200 empty completion. An error after
+// content keeps the historical in-band behaviour: the JSON already
+// carries finish_reason=error when no finish event arrived.
 func ccAggregateJSON(r io.Reader, model string) ([]byte, error) {
 	var state ccAggState
+	var preContentErr string
+	hasOutput := func() bool {
+		return state.content.Len() > 0 || state.reasoning.Len() > 0 || len(state.toolCalls) > 0 || state.finishReason != ""
+	}
 	reader := bufio.NewReaderSize(r, 64*1024)
 	for {
 		line, err := reader.ReadString('\n')
@@ -802,6 +944,16 @@ func ccAggregateJSON(r io.Reader, model string) ([]byte, error) {
 					})
 				case "finish":
 					state.finishReason = ccMapFinish(ev["finishReason"])
+				case "error":
+					// After a finish the streaming translator ignores
+					// trailing events; mirror that here.
+					if state.finishReason == "" {
+						msg := ccAlphaErrorMessage(ev)
+						log.Printf("[openai] commandcode alpha stream error for %s: %s", model, msg)
+						if preContentErr == "" && !hasOutput() {
+							preContentErr = msg
+						}
+					}
 				}
 				if u, ok := ev["usage"].(map[string]interface{}); ok {
 					state.usage = u
@@ -811,6 +963,9 @@ func ccAggregateJSON(r io.Reader, model string) ([]byte, error) {
 		if err != nil {
 			break
 		}
+	}
+	if preContentErr != "" {
+		return nil, &ccAlphaStreamError{msg: preContentErr}
 	}
 	content := state.content.String()
 	msg := map[string]interface{}{"role": "assistant", "content": content}

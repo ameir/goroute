@@ -456,6 +456,194 @@ func TestCommandCodeAlphaNoContinueOnFinalAnswer(t *testing.T) {
 	}
 }
 
+// TestCommandCodeAlphaPreContentErrorFailsOver: an alpha SSE whose FIRST
+// event is an error (no text/reasoning/tool-call/finish before it) must not
+// be returned to the client as a committed 200 stream with an in-band
+// finish_reason=error (which interrupts the client session). ChatCompletion
+// must instead return a non-stream 502 JSON error body so the router fails
+// over to the next combo target.
+func TestCommandCodeAlphaPreContentErrorFailsOver(t *testing.T) {
+	server := alphaTestServer(t,
+		"data: {\"type\":\"error\",\"error\":{\"message\":\"Bad Request\"}}\n\n",
+	)
+	defer server.Close()
+	prov := NewProvider("commandcode", server.URL+"/provider/v1", "cc_key", nil)
+	req := &providers.ChatRequest{
+		Model:    "recursive/flint-v1.1:free",
+		Stream:   true,
+		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+	}
+	body, isStream, code, err := prov.ChatCompletion(context.Background(), req)
+	if err != nil {
+		t.Fatalf("err=%v, want nil (non-2xx body result)", err)
+	}
+	if isStream {
+		t.Fatalf("isStream=true, want false (pre-content error must not commit a stream)")
+	}
+	if code != http.StatusBadGateway {
+		t.Fatalf("status=%d, want 502", code)
+	}
+	if body == nil {
+		t.Fatal("body=nil, want JSON error body")
+	}
+	defer body.Close()
+	out, _ := io.ReadAll(body)
+	got := string(out)
+	if !strings.Contains(got, "Bad Request") {
+		t.Fatalf("error body missing alpha message: %s", got)
+	}
+	if strings.Contains(got, `"finish_reason":"error"`) || strings.Contains(got, "data: [DONE]") {
+		t.Fatalf("pre-content error leaked an in-band stream finish to the client: %s", got)
+	}
+}
+
+// TestCommandCodeAlphaPreContentEOFIs502: an alpha stream that ends (EOF)
+// with zero events before any content/finish is a pre-content failure, not
+// a silent empty stop: ChatCompletion returns a non-stream 502.
+func TestCommandCodeAlphaPreContentEOFIs502(t *testing.T) {
+	server := alphaTestServer(t, "")
+	defer server.Close()
+	prov := NewProvider("commandcode", server.URL+"/provider/v1", "cc_key", nil)
+	req := &providers.ChatRequest{
+		Model:    "recursive/flint-v1.1:free",
+		Stream:   true,
+		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+	}
+	body, isStream, code, err := prov.ChatCompletion(context.Background(), req)
+	if err != nil {
+		t.Fatalf("err=%v, want nil (non-2xx body result)", err)
+	}
+	if isStream {
+		t.Fatalf("isStream=true, want false (pre-content EOF must not commit a stream)")
+	}
+	if code != http.StatusBadGateway {
+		t.Fatalf("status=%d, want 502", code)
+	}
+	if body == nil {
+		t.Fatal("body=nil, want JSON error body")
+	}
+	defer body.Close()
+	out, _ := io.ReadAll(body)
+	got := string(out)
+	if strings.Contains(got, `"finish_reason":"stop"`) {
+		t.Fatalf("pre-content EOF surfaced as silent stop: %s", got)
+	}
+}
+
+// TestCommandCodeAlphaFinishOnlyCommits: a finish event as the first
+// meaningful event commits the 200 (empty but successful stream still ends
+// with a stop finish and one [DONE]), mirroring opencodecli's streamGate.
+func TestCommandCodeAlphaFinishOnlyCommits(t *testing.T) {
+	server := alphaTestServer(t,
+		"data: {\"type\":\"finish\",\"finishReason\":\"stop\"}\n\n",
+	)
+	defer server.Close()
+	prov := NewProvider("commandcode", server.URL+"/provider/v1", "cc_key", nil)
+	req := &providers.ChatRequest{
+		Model:    "m",
+		Stream:   true,
+		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+	}
+	body, isStream, code, err := prov.ChatCompletion(context.Background(), req)
+	if err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	if !isStream || code != http.StatusOK {
+		t.Fatalf("stream=%v code=%d, want true/200 (finish commits)", isStream, code)
+	}
+	out, _ := io.ReadAll(body)
+	body.Close()
+	if !strings.Contains(string(out), `"finish_reason":"stop"`) {
+		t.Fatalf("finish-only stream missing stop finish: %s", out)
+	}
+	if n := strings.Count(string(out), "data: [DONE]"); n != 1 {
+		t.Fatalf("[DONE] count=%d, want 1: %s", n, out)
+	}
+}
+
+// TestCommandCodeAlphaNonStreamPreContentError: a non-streaming alpha
+// stream containing only an error event (no content) returns a 502 JSON
+// error body, not a 200 completion with empty content.
+func TestCommandCodeAlphaNonStreamPreContentError(t *testing.T) {
+	server := alphaTestServer(t,
+		"data: {\"type\":\"error\",\"error\":{\"message\":\"Bad Request\"}}\n\n",
+	)
+	defer server.Close()
+	prov := NewProvider("commandcode", server.URL+"/provider/v1", "cc_key", nil)
+	req := &providers.ChatRequest{
+		Model:    "recursive/flint-v1.1:free",
+		Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+	}
+	body, isStream, code, err := prov.ChatCompletion(context.Background(), req)
+	if err != nil {
+		t.Fatalf("err=%v, want nil (non-2xx body result)", err)
+	}
+	if isStream {
+		t.Fatalf("isStream=true, want false")
+	}
+	if code != http.StatusBadGateway {
+		t.Fatalf("status=%d, want 502", code)
+	}
+	if body == nil {
+		t.Fatal("body=nil, want JSON error body")
+	}
+	defer body.Close()
+	out, _ := io.ReadAll(body)
+	if !strings.Contains(string(out), "Bad Request") {
+		t.Fatalf("error body missing alpha message: %s", out)
+	}
+}
+
+// TestCommandCodeAlphaStartEventGating: non-meaningful preamble events
+// (e.g. type=start) neither commit the 200 nor are lost: start-then-error
+// still fails over with a 502, and start-then-content still streams the
+// content normally.
+func TestCommandCodeAlphaStartEventGating(t *testing.T) {
+	t.Run("start then error is 502", func(t *testing.T) {
+		server := alphaTestServer(t,
+			"data: {\"type\":\"start\"}\n\n",
+			"data: {\"type\":\"error\",\"error\":{\"message\":\"Bad Request\"}}\n\n",
+		)
+		defer server.Close()
+		prov := NewProvider("commandcode", server.URL+"/provider/v1", "cc_key", nil)
+		req := &providers.ChatRequest{
+			Model:    "recursive/flint-v1.1:free",
+			Stream:   true,
+			Messages: []providers.ChatMessage{{Role: "user", Content: "hi"}},
+		}
+		body, isStream, code, err := prov.ChatCompletion(context.Background(), req)
+		if err != nil {
+			t.Fatalf("err=%v, want nil", err)
+		}
+		if isStream || code != http.StatusBadGateway {
+			t.Fatalf("stream=%v code=%d, want false/502", isStream, code)
+		}
+		out, _ := io.ReadAll(body)
+		body.Close()
+		if !strings.Contains(string(out), "Bad Request") {
+			t.Fatalf("error body missing alpha message: %s", out)
+		}
+	})
+	t.Run("start then content streams", func(t *testing.T) {
+		server := alphaTestServer(t,
+			"data: {\"type\":\"start\"}\n\n",
+			"data: {\"type\":\"text-delta\",\"text\":\"hi\"}\n\n",
+			"data: {\"type\":\"finish\",\"finishReason\":\"stop\"}\n\n",
+		)
+		defer server.Close()
+		got := alphaStreamChat(t, server)
+		if !strings.Contains(got, `"content":"hi"`) {
+			t.Fatalf("content after start missing: %s", got)
+		}
+		if !strings.Contains(got, `"finish_reason":"stop"`) {
+			t.Fatalf("stop finish missing: %s", got)
+		}
+		if n := strings.Count(got, "data: [DONE]"); n != 1 {
+			t.Fatalf("[DONE] count=%d, want 1: %s", n, got)
+		}
+	})
+}
+
 // TestCommandCodeAlphaContinuationBounded: a model that keeps narrating
 // without tool calls is continued at most ccMaxContinuations times, then
 // the stream finishes normally with a single [DONE].
