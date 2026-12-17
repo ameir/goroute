@@ -178,15 +178,40 @@ func (s *RadarStore) SyncRadarCatalog() (int, error) {
 	return len(defaultCatalog), nil
 }
 
-func (s *RadarStore) InsertOrUpdateModels(provider string, models []string) (int, error) {
+// InsertOrUpdateModels upserts models into the radar catalog for provider.
+// It returns saved (the number of successful upserts, counting duplicates in
+// models) and added (the number of distinct model names that were not already
+// stored for this provider when the call began). A model that already existed
+// and was merely updated is not counted as added; a model pruned earlier and
+// re-inserted counts as added again. The existing-name snapshot and the
+// inserts run under the same lock, so added is race-safe within the store.
+func (s *RadarStore) InsertOrUpdateModels(provider string, models []string) (int, int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if s.db == nil || s.db.db == nil {
-		return 0, fmt.Errorf("database not initialized")
+		return 0, 0, fmt.Errorf("database not initialized")
+	}
+
+	rows, err := s.db.db.Query(`SELECT model FROM radar_catalog WHERE provider = ?`, provider)
+	if err != nil {
+		return 0, 0, fmt.Errorf("query existing models for provider %q: %w", provider, err)
+	}
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var m string
+		if scanErr := rows.Scan(&m); scanErr == nil {
+			existing[m] = true
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, 0, fmt.Errorf("query existing models for provider %q: %w", provider, err)
 	}
 
 	count := 0
+	added := 0
+	seenNew := make(map[string]bool)
 	var firstErr error
 	for _, m := range models {
 		m = strings.TrimSpace(m)
@@ -200,11 +225,15 @@ func (s *RadarStore) InsertOrUpdateModels(provider string, models []string) (int
 		`, id, provider, m)
 		if err == nil {
 			count++
+			if !existing[m] && !seenNew[m] {
+				seenNew[m] = true
+				added++
+			}
 		} else if firstErr == nil {
 			firstErr = fmt.Errorf("insert model %q for provider %q: %w", m, provider, err)
 		}
 	}
-	return count, firstErr
+	return count, added, firstErr
 }
 
 // PruneModels reconciles the local radar_catalog against the authoritative

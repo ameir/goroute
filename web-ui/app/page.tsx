@@ -977,11 +977,9 @@ wire_api = "responses"`;
         method: 'POST',
       }).then(r => r.json());
       if (res.status === 'ok') {
+        const added = res.added_count ?? 0;
         const pruned = res.pruned_count ?? 0;
-        showToast(
-          `Synced ${res.saved_count ?? 0} models for ${providerId}` +
-            (pruned > 0 ? ` · removed ${pruned} stale` : '')
-        );
+        showToast(`Synced ${providerId}: ${added} added, ${pruned} removed`);
         fetchAllData();
       } else {
         showToast(`Sync error for ${providerId}: ${res.error || 'Failed'}`);
@@ -1006,8 +1004,7 @@ wire_api = "responses"`;
         const failedCount = res.failed_count ?? res.results?.filter((r: any) => r.status === 'error').length ?? 0;
         const failedDetail = formatSyncFailures(res.results);
         showToast(
-          `Sync complete: ${res.synced_providers ?? 0}/${res.total_providers ?? 0} providers, ${res.saved_count ?? 0} models` +
-            ((res.pruned_count ?? 0) > 0 ? ` · removed ${res.pruned_count} stale` : '') +
+          `Sync complete: ${res.synced_providers ?? 0}/${res.total_providers ?? 0} providers · ${res.added_count ?? 0} added · ${res.pruned_count ?? 0} removed` +
             (failedDetail ? ` · failed: ${failedDetail}` : failedCount > 0 ? ` · ${failedCount} failed` : '')
         );
         fetchAllData();

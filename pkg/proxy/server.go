@@ -2612,13 +2612,14 @@ func (s *Server) handleAddProvider(w http.ResponseWriter, r *http.Request) {
 
 	// Automatically sync the upstream model catalog for the newly added or
 	// updated provider. Best-effort: a sync failure must not fail the add.
-	syncedCount, removed, combosModified, combosDeleted, syncErr := s.syncProviderModels(req.ID, 12*time.Second)
+	syncedCount, addedCount, removed, combosModified, combosDeleted, syncErr := s.syncProviderModels(req.ID, 12*time.Second)
 
 	w.Header().Set("Content-Type", "application/json")
 	resp := map[string]interface{}{
 		"status":          "ok",
 		"id":              req.ID,
 		"synced_count":    syncedCount,
+		"added_count":     addedCount,
 		"pruned_count":    len(removed),
 		"combos_modified": combosModified,
 		"combos_deleted":  combosDeleted,
@@ -3343,12 +3344,14 @@ func (s *Server) handleAddAccount(w http.ResponseWriter, r *http.Request) {
 	_ = s.Reload()
 
 	syncedCount := 0
+	addedCount := 0
 	prunedCount := 0
 	combosModified := 0
 	combosDeleted := 0
 	if req.SyncModels {
-		if saved, removed, cMod, cDel, mErr := s.syncProviderModels(id, 12*time.Second); mErr == nil {
+		if saved, added, removed, cMod, cDel, mErr := s.syncProviderModels(id, 12*time.Second); mErr == nil {
 			syncedCount = saved
+			addedCount = added
 			prunedCount = len(removed)
 			combosModified = cMod
 			combosDeleted = cDel
@@ -3364,6 +3367,7 @@ func (s *Server) handleAddAccount(w http.ResponseWriter, r *http.Request) {
 		"account_id":      accID,
 		"pool":            req.Pool,
 		"synced_count":    syncedCount,
+		"added_count":     addedCount,
 		"pruned_count":    prunedCount,
 		"combos_modified": combosModified,
 		"combos_deleted":  combosDeleted,
@@ -3950,10 +3954,10 @@ func (s *Server) handleProviderModels(w http.ResponseWriter, r *http.Request) {
 // Every radar model removed, every combo target dropped, and every combo
 // deleted for losing its last target is logged with provider/combo/model
 // names so destructive sync effects are attributable after the fact.
-func (s *Server) syncProviderModels(id string, timeout time.Duration) (saved int, removed []string, combosModified int, combosDeleted int, err error) {
+func (s *Server) syncProviderModels(id string, timeout time.Duration) (saved int, added int, removed []string, combosModified int, combosDeleted int, err error) {
 	p, ok := s.router.GetProvider(id)
 	if !ok {
-		return 0, nil, 0, 0, fmt.Errorf("provider %q not found in active router", id)
+		return 0, 0, nil, 0, 0, fmt.Errorf("provider %q not found in active router", id)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -3961,7 +3965,7 @@ func (s *Server) syncProviderModels(id string, timeout time.Duration) (saved int
 
 	models, err := p.Models(ctx)
 	if err != nil {
-		return 0, nil, 0, 0, err
+		return 0, 0, nil, 0, 0, err
 	}
 
 	var names []string
@@ -3972,13 +3976,13 @@ func (s *Server) syncProviderModels(id string, timeout time.Duration) (saved int
 	}
 	if len(names) == 0 {
 		log.Printf("[GoRoute] WARNING: provider %s returned an empty model catalog; skipping model sync (no models or combos pruned)", id)
-		return 0, nil, 0, 0, fmt.Errorf("provider %q returned an empty model catalog; skipping prune", id)
+		return 0, 0, nil, 0, 0, fmt.Errorf("provider %q returned an empty model catalog; skipping prune", id)
 	}
 
 	var errs []error
 
 	radarStore := storage.GetRadarStore()
-	saved, insertErr := radarStore.InsertOrUpdateModels(id, names)
+	saved, added, insertErr := radarStore.InsertOrUpdateModels(id, names)
 	if insertErr != nil {
 		log.Printf("[GoRoute] WARNING: failed to save synced models for provider %s: %v", id, insertErr)
 		errs = append(errs, fmt.Errorf("save models for provider %q: %w", id, insertErr))
@@ -3988,7 +3992,7 @@ func (s *Server) syncProviderModels(id string, timeout time.Duration) (saved int
 	if pruneErr != nil {
 		log.Printf("[GoRoute] WARNING: failed to prune stale models for provider %s: %v; combo pruning skipped", id, pruneErr)
 		errs = append(errs, fmt.Errorf("prune stale models for provider %q: %w", id, pruneErr))
-		return saved, nil, 0, 0, errors.Join(errs...)
+		return saved, added, nil, 0, 0, errors.Join(errs...)
 	}
 	for _, m := range removed {
 		log.Printf("[GoRoute] Pruned stale model %q/%q: provider no longer advertises it, removed from radar catalog", id, m)
@@ -4002,7 +4006,7 @@ func (s *Server) syncProviderModels(id string, timeout time.Duration) (saved int
 		if err != nil {
 			log.Printf("[GoRoute] WARNING: failed to prune combo targets referencing removed models for provider %s: %v", id, err)
 			errs = append(errs, fmt.Errorf("prune combo targets for provider %q: %w", id, err))
-			return saved, removed, combosModified, combosDeleted, errors.Join(errs...)
+			return saved, added, removed, combosModified, combosDeleted, errors.Join(errs...)
 		}
 		for _, d := range detail.DroppedTargets {
 			log.Printf("[GoRoute] Removed target %q/%q from combo %q: model no longer advertised by provider", d.ProviderID, d.Model, d.ComboName)
@@ -4011,7 +4015,7 @@ func (s *Server) syncProviderModels(id string, timeout time.Duration) (saved int
 			log.Printf("[GoRoute] WARNING: deleted combo %q: lost its last target after pruning models no longer advertised by provider %q", name, id)
 		}
 	}
-	return saved, removed, combosModified, combosDeleted, errors.Join(errs...)
+	return saved, added, removed, combosModified, combosDeleted, errors.Join(errs...)
 }
 
 func (s *Server) handleSyncModels(w http.ResponseWriter, r *http.Request) {
@@ -4021,7 +4025,7 @@ func (s *Server) handleSyncModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	savedCount, removed, combosModified, combosDeleted, err := s.syncProviderModels(id, 15*time.Second)
+	savedCount, addedCount, removed, combosModified, combosDeleted, err := s.syncProviderModels(id, 15*time.Second)
 	if removed == nil {
 		removed = []string{}
 	}
@@ -4032,6 +4036,7 @@ func (s *Server) handleSyncModels(w http.ResponseWriter, r *http.Request) {
 			"error":           fmt.Sprintf("failed to sync models: %s", err.Error()),
 			"provider":        id,
 			"saved_count":     savedCount,
+			"added_count":     addedCount,
 			"pruned_count":    len(removed),
 			"removed":         removed,
 			"combos_modified": combosModified,
@@ -4045,12 +4050,13 @@ func (s *Server) handleSyncModels(w http.ResponseWriter, r *http.Request) {
 		"status":          "ok",
 		"provider":        id,
 		"saved_count":     savedCount,
+		"added_count":     addedCount,
 		"pruned_count":    len(removed),
 		"removed":         removed,
 		"combos_modified": combosModified,
 		"combos_deleted":  combosDeleted,
 		"synced_at":       time.Now().UTC().Format(time.RFC3339),
-		"message":         fmt.Sprintf("Synced %d models for %s (%d removed, %d combos modified, %d combos deleted)", savedCount, id, len(removed), combosModified, combosDeleted),
+		"message":         fmt.Sprintf("Synced %s: %d added, %d removed (%d models total, %d combos modified, %d combos deleted)", id, addedCount, len(removed), savedCount, combosModified, combosDeleted),
 	})
 }
 
@@ -4070,13 +4076,14 @@ func (s *Server) handleSyncAllProviderModels(w http.ResponseWriter, r *http.Requ
 			semaphore <- struct{}{}
 			defer func() { <-semaphore }()
 
-			savedCount, removed, combosModified, combosDeleted, err := s.syncProviderModels(providerID, 15*time.Second)
+			savedCount, addedCount, removed, combosModified, combosDeleted, err := s.syncProviderModels(providerID, 15*time.Second)
 			if removed == nil {
 				removed = []string{}
 			}
 			result := map[string]interface{}{
 				"provider":        providerID,
 				"saved_count":     savedCount,
+				"added_count":     addedCount,
 				"pruned_count":    len(removed),
 				"removed":         removed,
 				"combos_modified": combosModified,
@@ -4097,6 +4104,7 @@ func (s *Server) handleSyncAllProviderModels(w http.ResponseWriter, r *http.Requ
 	syncedProviders := 0
 	failedProviders := 0
 	totalSaved := 0
+	totalAdded := 0
 	totalPruned := 0
 	totalCombosModified := 0
 	totalCombosDeleted := 0
@@ -4108,6 +4116,9 @@ func (s *Server) handleSyncAllProviderModels(w http.ResponseWriter, r *http.Requ
 		}
 		if v, ok := result["saved_count"].(int); ok {
 			totalSaved += v
+		}
+		if v, ok := result["added_count"].(int); ok {
+			totalAdded += v
 		}
 		if v, ok := result["pruned_count"].(int); ok {
 			totalPruned += v
@@ -4134,12 +4145,13 @@ func (s *Server) handleSyncAllProviderModels(w http.ResponseWriter, r *http.Requ
 		"synced_providers": syncedProviders,
 		"failed_count":     failedProviders,
 		"saved_count":      totalSaved,
+		"added_count":      totalAdded,
 		"pruned_count":     totalPruned,
 		"combos_modified":  totalCombosModified,
 		"combos_deleted":   totalCombosDeleted,
 		"results":          results,
 		"synced_at":        time.Now().UTC().Format(time.RFC3339),
-		"message":          fmt.Sprintf("Synced %d/%d providers (%d models saved, %d removed, %d failed)", syncedProviders, len(providerList), totalSaved, totalPruned, failedProviders),
+		"message":          fmt.Sprintf("Synced %d/%d providers (%d added, %d removed, %d models total, %d failed)", syncedProviders, len(providerList), totalAdded, totalPruned, totalSaved, failedProviders),
 	})
 }
 

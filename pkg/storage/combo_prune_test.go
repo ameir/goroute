@@ -19,7 +19,7 @@ func TestPruneComboModelsDetailed(t *testing.T) {
 	store.ensureTable()
 
 	provider := "pruneprov"
-	if _, err := store.InsertOrUpdateModels(provider, []string{"keep-model", "stale-model", "stale-2"}); err != nil {
+	if _, _, err := store.InsertOrUpdateModels(provider, []string{"keep-model", "stale-model", "stale-2"}); err != nil {
 		t.Fatalf("InsertOrUpdateModels failed: %v", err)
 	}
 

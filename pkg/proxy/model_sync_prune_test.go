@@ -89,7 +89,7 @@ func newSyncPruneServer(t *testing.T, prov providers.Provider) *Server {
 
 func seedSyncPruneState(t *testing.T, provider string, radarModels []string, combos map[string]string) {
 	t.Helper()
-	if _, err := storage.GetRadarStore().InsertOrUpdateModels(provider, radarModels); err != nil {
+	if _, _, err := storage.GetRadarStore().InsertOrUpdateModels(provider, radarModels); err != nil {
 		t.Fatalf("seed radar models for %s: %v", provider, err)
 	}
 	for name, targets := range combos {
@@ -168,12 +168,16 @@ func TestSyncProviderModelsLogsPrunedModelsAndCombos(t *testing.T) {
 		},
 	)
 
-	saved, removed, combosModified, combosDeleted, err := srv.syncProviderModels(providerID, 5*time.Second)
+	saved, added, removed, combosModified, combosDeleted, err := srv.syncProviderModels(providerID, 5*time.Second)
 	if err != nil {
 		t.Fatalf("syncProviderModels failed: %v", err)
 	}
 	if saved != 2 {
 		t.Errorf("saved = %d, want 2", saved)
+	}
+	// keep-model already existed; only new-model is added.
+	if added != 1 {
+		t.Errorf("added = %d, want 1", added)
 	}
 	if len(removed) != 1 || removed[0] != "stale-model" {
 		t.Errorf("removed = %v, want [stale-model]", removed)
@@ -215,10 +219,11 @@ func TestSyncProviderModelsLogsPrunedModelsAndCombos(t *testing.T) {
 		t.Errorf("sync-log-untouched targets = %v (present=%v), want unchanged", targets, ok)
 	}
 
-	// A repeat sync with nothing stale prunes nothing and logs no prune lines.
+	// A repeat sync with nothing stale prunes nothing, adds nothing, and
+	// logs no prune lines.
 	logBuf.Reset()
-	if _, removed2, _, _, err := srv.syncProviderModels(providerID, 5*time.Second); err != nil || len(removed2) != 0 {
-		t.Fatalf("repeat sync removed=%v err=%v, want none/nil", removed2, err)
+	if saved2, added2, removed2, _, _, err := srv.syncProviderModels(providerID, 5*time.Second); err != nil || len(removed2) != 0 || added2 != 0 || saved2 != 2 {
+		t.Fatalf("repeat sync saved=%d added=%d removed=%v err=%v, want 2/0/none/nil", saved2, added2, removed2, err)
 	}
 	if logs2 := logBuf.String(); strings.Contains(logs2, "Pruned stale model") || strings.Contains(logs2, "Removed target") || strings.Contains(logs2, "deleted combo") {
 		t.Errorf("repeat sync with nothing removed must not log prune lines\nlogs:\n%s", logs2)
@@ -238,12 +243,12 @@ func TestSyncProviderModelsSafetyModelsErrorPrunesNothing(t *testing.T) {
 		},
 	)
 
-	_, removed, combosModified, combosDeleted, err := srv.syncProviderModels(providerID, 5*time.Second)
+	saved, added, removed, combosModified, combosDeleted, err := srv.syncProviderModels(providerID, 5*time.Second)
 	if err == nil {
 		t.Fatalf("expected Models() error to be returned, got nil")
 	}
-	if len(removed) != 0 || combosModified != 0 || combosDeleted != 0 {
-		t.Errorf("removed=%v modified=%d deleted=%d, want all zero on Models() error", removed, combosModified, combosDeleted)
+	if saved != 0 || added != 0 || len(removed) != 0 || combosModified != 0 || combosDeleted != 0 {
+		t.Errorf("saved=%d added=%d removed=%v modified=%d deleted=%d, want all zero on Models() error", saved, added, removed, combosModified, combosDeleted)
 	}
 	if got := syncPruneRadarModels(t, providerID); !got["stale-model"] || !got["keep-model"] {
 		t.Errorf("radar models after failed sync = %v, want both seeded models intact", got)
@@ -269,12 +274,12 @@ func TestSyncProviderModelsEmptyCatalogPrunesNothing(t *testing.T) {
 		},
 	)
 
-	_, removed, combosModified, combosDeleted, err := srv.syncProviderModels(providerID, 5*time.Second)
+	saved, added, removed, combosModified, combosDeleted, err := srv.syncProviderModels(providerID, 5*time.Second)
 	if err == nil || !strings.Contains(err.Error(), "empty model catalog") {
 		t.Fatalf("empty catalog sync err = %v, want empty-catalog error", err)
 	}
-	if len(removed) != 0 || combosModified != 0 || combosDeleted != 0 {
-		t.Errorf("removed=%v modified=%d deleted=%d, want all zero on empty catalog", removed, combosModified, combosDeleted)
+	if saved != 0 || added != 0 || len(removed) != 0 || combosModified != 0 || combosDeleted != 0 {
+		t.Errorf("saved=%d added=%d removed=%v modified=%d deleted=%d, want all zero on empty catalog", saved, added, removed, combosModified, combosDeleted)
 	}
 	if got := syncPruneRadarModels(t, providerID); !got["stale-model"] || !got["keep-model"] {
 		t.Errorf("radar models after empty-catalog sync = %v, want both seeded models intact", got)
@@ -284,6 +289,121 @@ func TestSyncProviderModelsEmptyCatalogPrunesNothing(t *testing.T) {
 	}
 	if logs := logBuf.String(); !strings.Contains(logs, "empty model catalog") {
 		t.Errorf("expected empty-catalog warning log line\nlogs:\n%s", logs)
+	}
+}
+
+func syncJSONCount(t *testing.T, m map[string]interface{}, key string) float64 {
+	t.Helper()
+	v, ok := m[key]
+	if !ok {
+		t.Fatalf("response missing %q field: %v", key, m)
+	}
+	f, ok := v.(float64)
+	if !ok {
+		t.Fatalf("response field %q = %T %v, want number", key, v, v)
+	}
+	return f
+}
+
+func TestSyncModelsHandlerReportsAddedAndRemovedCounts(t *testing.T) {
+	providerID := "syncprov-added-single"
+	fake := &syncPruneFakeProvider{
+		id: providerID,
+		models: []providers.ModelInfo{
+			{ID: "keep-model"},
+			{ID: "new-model"},
+		},
+	}
+	srv := newSyncPruneServer(t, fake)
+	// Seed: 1 existing (keep-model) + 1 stale (stale-model). Upstream
+	// advertises keep-model + new-model, so added=1, removed=1, saved=2.
+	seedSyncPruneState(t, providerID, []string{"keep-model", "stale-model"}, nil)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/providers/"+providerID+"/sync-models", nil)
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	var resp map[string]interface{}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("sync-models response not JSON: %v (%s)", err, w.Body.String())
+	}
+	if resp["status"] != "ok" {
+		t.Fatalf("sync-models status = %v, want ok (body: %s)", resp["status"], w.Body.String())
+	}
+	if got := syncJSONCount(t, resp, "saved_count"); got != 2 {
+		t.Errorf("saved_count = %v, want 2 (body: %s)", got, w.Body.String())
+	}
+	if got := syncJSONCount(t, resp, "added_count"); got != 1 {
+		t.Errorf("added_count = %v, want 1 (body: %s)", got, w.Body.String())
+	}
+	if got := syncJSONCount(t, resp, "pruned_count"); got != 1 {
+		t.Errorf("pruned_count = %v, want 1 (body: %s)", got, w.Body.String())
+	}
+	removedRaw, _ := resp["removed"].([]interface{})
+	if len(removedRaw) != 1 || removedRaw[0] != "stale-model" {
+		t.Errorf("removed = %v, want [stale-model] (body: %s)", resp["removed"], w.Body.String())
+	}
+}
+
+func TestSyncAllModelsHandlerReportsAddedAndRemovedCounts(t *testing.T) {
+	providerID := "syncprov-added-all"
+	fake := &syncPruneFakeProvider{
+		id: providerID,
+		models: []providers.ModelInfo{
+			{ID: "keep-model"},
+			{ID: "new-model"},
+		},
+	}
+	srv := newSyncPruneServer(t, fake)
+	seedSyncPruneState(t, providerID, []string{"keep-model", "stale-model"}, nil)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/providers/sync-all-models", nil)
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	var resp map[string]interface{}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("sync-all response not JSON: %v (%s)", err, w.Body.String())
+	}
+	if resp["status"] != "ok" {
+		t.Fatalf("sync-all status = %v, want ok (body: %s)", resp["status"], w.Body.String())
+	}
+	if got := syncJSONCount(t, resp, "added_count"); got != 1 {
+		t.Errorf("top-level added_count = %v, want 1 (body: %s)", got, w.Body.String())
+	}
+	if got := syncJSONCount(t, resp, "pruned_count"); got != 1 {
+		t.Errorf("top-level pruned_count = %v, want 1 (body: %s)", got, w.Body.String())
+	}
+	if got := syncJSONCount(t, resp, "saved_count"); got != 2 {
+		t.Errorf("top-level saved_count = %v, want 2 (body: %s)", got, w.Body.String())
+	}
+
+	results, _ := resp["results"].([]interface{})
+	if len(results) != 1 {
+		t.Fatalf("sync-all results = %v, want exactly 1 provider (body: %s)", resp["results"], w.Body.String())
+	}
+	res, _ := results[0].(map[string]interface{})
+	if res["provider"] != providerID {
+		t.Fatalf("sync-all result provider = %v, want %s (body: %s)", res["provider"], providerID, w.Body.String())
+	}
+	if got := syncJSONCount(t, res, "added_count"); got != 1 {
+		t.Errorf("per-provider added_count = %v, want 1 (body: %s)", got, w.Body.String())
+	}
+	if got := syncJSONCount(t, res, "pruned_count"); got != 1 {
+		t.Errorf("per-provider pruned_count = %v, want 1 (body: %s)", got, w.Body.String())
+	}
+	if got := syncJSONCount(t, res, "saved_count"); got != 2 {
+		t.Errorf("per-provider saved_count = %v, want 2 (body: %s)", got, w.Body.String())
+	}
+
+	// Top-level added_count must equal the sum over ok providers.
+	sumOK := 0.0
+	for _, raw := range results {
+		r, _ := raw.(map[string]interface{})
+		if r["status"] == "ok" {
+			sumOK += syncJSONCount(t, r, "added_count")
+		}
+	}
+	if top := syncJSONCount(t, resp, "added_count"); top != sumOK {
+		t.Errorf("top-level added_count = %v, want sum over ok providers = %v", top, sumOK)
 	}
 }
 
@@ -318,7 +438,7 @@ func TestSyncProviderModelsPruneFailureIsSurfaced(t *testing.T) {
 	}
 
 	// Direct sync: error surfaced, no combo pruning on a bogus removed list.
-	_, removed, combosModified, combosDeleted, err := srv.syncProviderModels(providerID, 5*time.Second)
+	_, _, removed, combosModified, combosDeleted, err := srv.syncProviderModels(providerID, 5*time.Second)
 	if err == nil {
 		t.Errorf("expected prune failure to be returned as error, got nil (removed=%v)", removed)
 	} else if !strings.Contains(err.Error(), "prune") {
@@ -348,6 +468,12 @@ func TestSyncProviderModelsPruneFailureIsSurfaced(t *testing.T) {
 	if _, ok := single["saved_count"]; !ok {
 		t.Errorf("single sync error response must still carry saved_count (body: %s)", w.Body.String())
 	}
+	if _, ok := single["added_count"]; !ok {
+		t.Errorf("single sync error response must still carry added_count (body: %s)", w.Body.String())
+	}
+	if _, ok := single["pruned_count"]; !ok {
+		t.Errorf("single sync error response must still carry pruned_count (body: %s)", w.Body.String())
+	}
 	if _, ok := single["combos_deleted"]; !ok {
 		t.Errorf("single sync error response must still carry combos_deleted (body: %s)", w.Body.String())
 	}
@@ -368,6 +494,9 @@ func TestSyncProviderModelsPruneFailureIsSurfaced(t *testing.T) {
 			found = true
 			if res["status"] != "error" {
 				t.Errorf("sync-all result for %s status = %v, want error (body: %s)", providerID, res["status"], wAll.Body.String())
+			}
+			if _, ok := res["added_count"]; !ok {
+				t.Errorf("sync-all result for %s must carry added_count (body: %s)", providerID, wAll.Body.String())
 			}
 		}
 	}
