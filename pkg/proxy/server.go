@@ -240,6 +240,7 @@ func (s *Server) setupRoutes() {
 	s.mux.Post("/api/providers/{id}/sync-models", s.handleSyncModels)
 	s.mux.Post("/api/providers/{id}/test", s.handleTestProvider)
 	s.mux.Post("/api/providers/{id}/accounts/{accId}/test", s.handleTestAccount)
+	s.mux.Put("/api/providers/{id}", s.handleUpdateProvider)
 	s.mux.Put("/api/providers/{id}/accounts/{accId}", s.handleUpdateAccount)
 	s.mux.Delete("/api/providers/{id}", s.handleDeleteProvider)
 	s.mux.Delete("/api/providers/{id}/accounts/{accId}", s.handleDeleteAccount)
@@ -2364,6 +2365,7 @@ func (s *Server) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	type ProviderSummary struct {
 		ID       string           `json:"id"`
+		Name     string           `json:"name,omitempty"`
 		Type     string           `json:"type"`
 		BaseURL  string           `json:"base_url,omitempty"`
 		HasKey   bool             `json:"has_key"`
@@ -2380,6 +2382,7 @@ func (s *Server) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		ps := ProviderSummary{
 			ID:       p.ID,
+			Name:     p.Name,
 			Type:     p.Type,
 			BaseURL:  p.BaseURL,
 			HasKey:   p.APIKey != "" || p.RefreshToken != "" || len(p.Accounts) > 0,
@@ -2628,6 +2631,124 @@ func (s *Server) handleAddProvider(w http.ResponseWriter, r *http.Request) {
 		resp["sync_error"] = syncErr.Error()
 	}
 	json.NewEncoder(w).Encode(resp)
+}
+
+// handleUpdateProvider edits a provider's mutable presentation fields: its
+// display Name and upstream BaseURL. The provider ID is immutable because
+// combos, virtual-key allowed_models, model aliases and topology links all
+// reference it; renaming would silently break them.
+//
+// Request body fields are optional pointers so omitted fields stay untouched:
+//   - "name": trimmed; an explicit empty string clears the display name (the
+//     dashboard then falls back to the provider ID). Max 100 characters.
+//   - "base_url": must be an http/https URL that passes ValidateBaseURL. An
+//     explicit empty string is rejected; omit the field to leave it unchanged.
+func (s *Server) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	if id == "" {
+		writeUpdateProviderError(w, http.StatusBadRequest, "provider id required")
+		return
+	}
+
+	var req struct {
+		Name    *string `json:"name"`
+		BaseURL *string `json:"base_url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeUpdateProviderError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		return
+	}
+
+	var newName string
+	if req.Name != nil {
+		newName = strings.TrimSpace(*req.Name)
+		if len([]rune(newName)) > 100 {
+			writeUpdateProviderError(w, http.StatusBadRequest, "name must be at most 100 characters")
+			return
+		}
+	}
+	if req.BaseURL != nil {
+		raw := strings.TrimSpace(*req.BaseURL)
+		if raw == "" {
+			writeUpdateProviderError(w, http.StatusBadRequest, "base_url must not be empty; omit the field to leave it unchanged")
+			return
+		}
+		u, err := url.Parse(raw)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			writeUpdateProviderError(w, http.StatusBadRequest, "base_url must be a valid http or https URL")
+			return
+		}
+		if err := openai.ValidateBaseURL(raw); err != nil {
+			writeUpdateProviderError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		req.BaseURL = &raw
+	}
+
+	cfgPath := s.configPath()
+	if cfgPath == "" {
+		home, _ := os.UserHomeDir()
+		cfgPath = filepath.Join(home, ".goroute", "config.yaml")
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		writeUpdateProviderError(w, http.StatusInternalServerError, "failed to load config: "+err.Error())
+		return
+	}
+
+	found := false
+	for i, p := range cfg.Providers {
+		if p.ID == id {
+			if req.Name != nil {
+				cfg.Providers[i].Name = newName
+			}
+			if req.BaseURL != nil {
+				cfg.Providers[i].BaseURL = *req.BaseURL
+			}
+			found = true
+			break
+		}
+	}
+	if !found {
+		writeUpdateProviderError(w, http.StatusNotFound, "provider not found")
+		return
+	}
+
+	if err := cfg.Save(cfgPath); err != nil {
+		writeUpdateProviderError(w, http.StatusInternalServerError, "failed to save config: "+err.Error())
+		return
+	}
+	_ = s.Reload()
+
+	// Respond from the saved config so the client sees the persisted values.
+	saved, err := config.Load(cfgPath)
+	if err != nil {
+		saved = cfg
+	}
+	respName, respBaseURL := "", ""
+	for _, p := range saved.Providers {
+		if p.ID == id {
+			respName, respBaseURL = p.Name, p.BaseURL
+			break
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"status":   "ok",
+		"provider": id,
+		"name":     respName,
+		"base_url": respBaseURL,
+	})
+}
+
+func writeUpdateProviderError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"status": "error",
+		"error":  msg,
+	})
 }
 
 func (s *Server) handleKiroDeviceAuthorize(w http.ResponseWriter, r *http.Request) {
@@ -6264,12 +6385,17 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 				"key_preview": maskAPIKey(p.APIKey),
 			})
 		}
+		label := p.ID
+		if p.Name != "" {
+			label = p.Name
+		}
 		nodes = append(nodes, Node{
 			ID:     p.ID,
-			Label:  p.ID,
+			Label:  label,
 			Type:   "provider",
 			Status: status,
 			Details: map[string]interface{}{
+				"name":           p.Name,
 				"type":           p.Type,
 				"strategy":       p.Strategy,
 				"accounts_count": len(p.Accounts),
