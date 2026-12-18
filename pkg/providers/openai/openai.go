@@ -315,6 +315,27 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 			httpReq.Header.Set(k, v)
 		}
 
+		// Command Code's documented provider API requires a session id on
+		// /provider/v1/chat/completions (GOAT/Pro/Max reject requests without
+		// one with 400 session_id_required). CommandCode-Session-Id is Command
+		// Code's own header and is checked first (see
+		// https://commandcode.ai/docs/provider#headers-accepted); x-session-id
+		// is only the OpenCode fallback a real CLI sends. For Command Code,
+		// forward the inbound OpenCode session id when present, else derive a
+		// stable one; never overwrite an explicitly configured p.headers value.
+		// Non-Command Code providers keep forwarding x-session-id as before.
+		if isCommandCodeProvider(p.id) {
+			if httpReq.Header.Get("CommandCode-Session-Id") == "" {
+				if sid := commandCodeChatSessionID(key, req); sid != "" {
+					httpReq.Header.Set("CommandCode-Session-Id", sid)
+				}
+			}
+		} else if httpReq.Header.Get("x-session-id") == "" {
+			if sid := strings.TrimSpace(req.SessionID); sid != "" {
+				httpReq.Header.Set("x-session-id", sid)
+			}
+		}
+
 		resp, err := p.client.Do(httpReq)
 		if err != nil {
 			lastErr = fmt.Errorf("upstream call failed: %w", err)
@@ -347,6 +368,34 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 
 func (p *Provider) SupportsAnthropic() bool {
 	return p.id == "agentrouter" || strings.Contains(p.baseURL, "agentrouter.org")
+}
+
+// commandCodeChatSessionID resolves the CommandCode-Session-Id value for
+// Command Code's documented /provider/v1/chat/completions path. A genuine
+// OpenCode CLI request carries its own session id inbound (captured on
+// ChatRequest.SessionID by CaptureInboundHeaders); forward it unchanged so
+// Command Code sees the same conversation identity the CLI has. When no
+// inbound id exists, fall back to the same conversation-stable hash the
+// /alpha/generate path uses (tenant key + system text + messages), so the
+// header is always present and stable per conversation. This does not
+// redesign the alpha path's hash semantics.
+func commandCodeChatSessionID(apiKey string, req *providers.ChatRequest) string {
+	if sid := strings.TrimSpace(req.SessionID); sid != "" {
+		return sid
+	}
+	var systemParts []string
+	msgs := make([]interface{}, 0, len(req.Messages))
+	for _, m := range chatMessagesAsMaps(req.Messages) {
+		switch m["role"] {
+		case "system", "developer":
+			if t := ccContentText(m["content"]); t != "" {
+				systemParts = append(systemParts, t)
+			}
+		default:
+			msgs = append(msgs, m)
+		}
+	}
+	return ccSessionID(apiKey, strings.Join(systemParts, "\n\n"), msgs)
 }
 
 // isCommandCodeProvider reports whether the provider id is Command Code, whose

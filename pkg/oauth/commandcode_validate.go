@@ -25,6 +25,9 @@ const CommandCodeZDRHeader = "x-cmd-zdr"
 // CommandCodeCLIHeaders returns the CLI-mimic headers the /alpha/generate
 // fallback and the API-key probe send. The documented chat endpoint
 // (/provider/v1/chat/completions) sends none of these.
+// CommandCode-Session-Id is Command Code's own session header and is checked
+// first (see https://commandcode.ai/docs/provider#headers-accepted). x-session-id
+// is only the OpenCode fallback; do not use it for Command Code requests.
 func CommandCodeCLIHeaders(apiKey, sessionID string) map[string]string {
 	return map[string]string{
 		"Content-Type":           "application/json",
@@ -36,12 +39,12 @@ func CommandCodeCLIHeaders(apiKey, sessionID string) map[string]string {
 		"x-project-slug":         "pi-cc",
 		"x-taste-learning":       "false",
 		"x-co-flag":              "false",
-		"x-session-id":           sessionID,
+		"CommandCode-Session-Id": sessionID,
 	}
 }
 
 // CommandCodeSessionID derives the conversation-stable id sent as both
-// x-session-id and the envelope threadId on the CLI path. Same conversation and
+// CommandCode-Session-Id and the envelope threadId on the CLI path. Same conversation and
 // same tenant key ⇒ same id. When there is nothing to key on, a random UUID is
 // minted by the caller.
 func CommandCodeSessionID(tenantKey, system string, messages []interface{}) string {

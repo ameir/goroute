@@ -24,7 +24,7 @@ func TestCommandCodeAlphaFallback(t *testing.T) {
 			w.WriteHeader(http.StatusForbidden)
 		case "/alpha/generate":
 			alphaPath = r.URL.Path
-			sessionID = r.Header.Get("x-session-id")
+			sessionID = r.Header.Get("CommandCode-Session-Id")
 			alphaVer = r.Header.Get("x-command-code-version")
 			alphaUA = r.Header.Get("User-Agent")
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -59,7 +59,7 @@ func TestCommandCodeAlphaFallback(t *testing.T) {
 		t.Errorf("did not fall back to /alpha/generate (path=%q)", alphaPath)
 	}
 	if sessionID == "" {
-		t.Errorf("alpha request missing x-session-id")
+		t.Errorf("alpha request missing CommandCode-Session-Id")
 	}
 	// Regression pin: /alpha/generate returns 403 unless BOTH the CLI version
 	// is >= 1.96.0 AND User-Agent is exactly "cli" (Go's default

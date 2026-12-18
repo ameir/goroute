@@ -53,7 +53,7 @@ func TestCommandCodeValidateAlphaFallback(t *testing.T) {
 		case "/alpha/generate":
 			alphaPath = r.URL.Path
 			alphaAuth = r.Header.Get("Authorization")
-			alphaSession = r.Header.Get("x-session-id")
+			alphaSession = r.Header.Get("CommandCode-Session-Id")
 			alphaVer = r.Header.Get("x-command-code-version")
 			alphaUA = r.Header.Get("User-Agent")
 			json.NewDecoder(r.Body).Decode(&alphaBody)
@@ -82,7 +82,7 @@ func TestCommandCodeValidateAlphaFallback(t *testing.T) {
 		t.Errorf("alpha User-Agent=%q, want %q", alphaUA, "cli")
 	}
 	if tid, _ := alphaBody["threadId"].(string); tid != alphaSession {
-		t.Errorf("envelope threadId %q != x-session-id %q", tid, alphaSession)
+		t.Errorf("envelope threadId %q != CommandCode-Session-Id %q", tid, alphaSession)
 	}
 }
 

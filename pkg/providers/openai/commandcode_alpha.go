@@ -55,8 +55,9 @@ func ccRandomUUID() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
-// ccSessionID derives the conversation-stable id sent as both x-session-id and
-// the envelope threadId. Same conversation + tenant ⇒ same id.
+// ccSessionID derives the conversation-stable id sent as both the
+// CommandCode-Session-Id header and the envelope threadId. Same conversation +
+// tenant ⇒ same id.
 func ccSessionID(tenantKey, system string, messages []interface{}) string {
 	firstUser := ""
 	for _, m := range messages {
@@ -78,6 +79,9 @@ func ccSessionID(tenantKey, system string, messages []interface{}) string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
+// CommandCode-Session-Id is Command Code's own session header and is checked
+// first (see https://commandcode.ai/docs/provider#headers-accepted). x-session-id
+// is only the OpenCode fallback; do not use it for Command Code requests.
 func ccCLIHeaders(apiKey, sessionID string) map[string]string {
 	return map[string]string{
 		"Content-Type":           "application/json",
@@ -89,7 +93,7 @@ func ccCLIHeaders(apiKey, sessionID string) map[string]string {
 		"x-project-slug":         "pi-cc",
 		"x-taste-learning":       "false",
 		"x-co-flag":              "false",
-		"x-session-id":           sessionID,
+		"CommandCode-Session-Id": sessionID,
 	}
 }
 
