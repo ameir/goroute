@@ -109,6 +109,30 @@ func TestCommandCodeAlphaFallback(t *testing.T) {
 	}
 }
 
+// TestCCSessionIDGolden is the openai half of the cross-package golden vector
+// shared with oauth.TestCommandCodeSessionIDGolden. It pins the ccSessionID
+// wrapper to the exact derived UUID and to oauth.CommandCodeSessionID, so the
+// chat/alpha hash cannot drift from the single oauth implementation. The
+// literal was computed from the pre-dedupe openai.ccSessionID and is unchanged
+// by delegating to oauth.
+func TestCCSessionIDGolden(t *testing.T) {
+	tenant, system := "tenant", "sys"
+	msgs := []interface{}{map[string]interface{}{"role": "user", "content": "hello"}}
+	const want = "a19e69f8-007e-4259-9834-a7dba0179125"
+
+	got := ccSessionID(tenant, system, msgs)
+	if got != want {
+		t.Errorf("ccSessionID golden drift: got %q, want %q", got, want)
+	}
+	oa := oauth.CommandCodeSessionID(tenant, system, msgs)
+	if oa != want {
+		t.Errorf("oauth.CommandCodeSessionID golden drift: got %q, want %q", oa, want)
+	}
+	if got != oa {
+		t.Errorf("ccSessionID %q != oauth.CommandCodeSessionID %q", got, oa)
+	}
+}
+
 // TestCommandCodeAlphaEnvelopeNoTools verifies a tool-less request serializes
 // params.tools as [] (not null), which the gateway rejects.
 func TestCommandCodeAlphaEnvelopeNoTools(t *testing.T) {

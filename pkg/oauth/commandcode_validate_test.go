@@ -179,3 +179,18 @@ func TestCommandCodeSessionIDStable(t *testing.T) {
 		t.Errorf("session id not UUID-shaped: %q", a)
 	}
 }
+
+// TestCommandCodeSessionIDGolden pins the exact derived UUID for a fixed
+// input. This is the oauth half of the cross-package golden vector shared with
+// pkg/providers/openai (see TestCCSessionIDGolden there): the openai
+// ccSessionID wrapper delegates to this function, so both packages must
+// produce this literal and cannot drift. The value was computed from the
+// pre-dedupe openai.ccSessionID implementation and is unchanged by making it
+// delegate here.
+func TestCommandCodeSessionIDGolden(t *testing.T) {
+	msgs := []interface{}{map[string]interface{}{"role": "user", "content": "hello"}}
+	const want = "a19e69f8-007e-4259-9834-a7dba0179125"
+	if got := CommandCodeSessionID("tenant", "sys", msgs); got != want {
+		t.Fatalf("session id golden drift: got %q, want %q", got, want)
+	}
+}

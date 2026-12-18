@@ -14,7 +14,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -54,25 +53,14 @@ func ccRandomUUID() string {
 // envelope threadId. Same conversation + tenant ⇒ same id. The real CLI uses a
 // random sess_<16hex> shape instead; keeping our stable hash is deliberate so
 // retries on one conversation keep the same identity.
+//
+// Thin wrapper over oauth.CommandCodeSessionID: the chat, alpha and key
+// validation paths must derive the same id for the same conversation, so the
+// SHA-256 hash plus RFC4122 v4 shaping live in exactly one place. The
+// cross-package golden tests (oauth.TestCommandCodeSessionIDGolden and
+// TestCCSessionIDGolden) pin the exact id so the two packages cannot drift.
 func ccSessionID(tenantKey, system string, messages []interface{}) string {
-	firstUser := ""
-	for _, m := range messages {
-		if mm, ok := m.(map[string]interface{}); ok {
-			if r, _ := mm["role"].(string); r == "user" {
-				b, _ := json.Marshal(mm["content"])
-				firstUser = string(b)
-				break
-			}
-		}
-	}
-	prefix := system + "\x00" + firstUser
-	sum := sha256.Sum256([]byte("omniroute:commandcode:prefix\x00" + tenantKey + "\x00" + prefix))
-	d := sum[:16]
-	b := make([]byte, 16)
-	copy(b, d)
-	b[6] = (b[6] & 0x0f) | 0x40
-	b[8] = (b[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+	return oauth.CommandCodeSessionID(tenantKey, system, messages)
 }
 
 // x-session-id carries the session value: it is the literal SESSION_ID constant
