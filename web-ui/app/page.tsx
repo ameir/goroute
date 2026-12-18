@@ -7,6 +7,11 @@ import AccountSettingsPanel from './AccountSettingsPanel';
 import ConfigTransferPanel from './ConfigTransferPanel';
 import ApiKeysPanel from './ApiKeysPanel';
 import {
+  buildDashboardLocation,
+  parseDashboardLocation,
+  type DashboardTab,
+} from './dashboard-url';
+import {
   Activity,
   Globe,
   Cpu,
@@ -181,7 +186,8 @@ export default function GoRouteDashboard() {
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const csrfTokenRef = useRef<string>('');
 
-  const [activeTab, setActiveTab] = useState<'overview' | 'providers' | 'connect-wizard' | 'combos' | 'catalog' | 'quota' | 'traffic' | 'fleet' | 'settings' | 'apikeys' | 'playground'>('overview');
+  const [activeTab, setActiveTab] = useState<DashboardTab>('overview');
+  const [initialDataLoaded, setInitialDataLoaded] = useState(false);
   
   // Data state
   const [topology, setTopology] = useState<any>(null);
@@ -344,6 +350,9 @@ export default function GoRouteDashboard() {
     setCurrentUser(session.username);
     setAuthRequired(false);
     setAuthNotice(null);
+    // Reload data with the new session before applying any permalink state.
+    setInitialDataLoaded(false);
+    fetchAllData();
   };
 
   // A credential change revokes every session server-side, including this
@@ -862,6 +871,110 @@ wire_api = "responses"`;
       console.error('Error fetching GoRoute data:', e);
     } finally {
       setLoading(false);
+      setInitialDataLoaded(true);
+    }
+  };
+
+  // Permalink state: wait until the first authenticated data fetch settles,
+  // then apply the query-string view state once (providers/combos are needed
+  // to validate the provider/combo parameters).
+  const initialUrlAppliedRef = useRef(false);
+  const [urlReady, setUrlReady] = useState(false);
+
+  const applyDashboardLocation = (search: string, provList: Provider[], comboList: any[]) => {
+    const parsed = parseDashboardLocation(search);
+    let resolvedProvider: string | null = null;
+    let resolvedCombo: string | null = null;
+
+    if (parsed.tab === 'providers' && parsed.provider) {
+      if (provList.some(p => p.id === parsed.provider)) {
+        resolvedProvider = parsed.provider;
+      }
+      setSelectedProviderStudio(resolvedProvider);
+    } else {
+      setSelectedProviderStudio(null);
+    }
+
+    if (parsed.tab === 'combos' && parsed.combo) {
+      const match = comboList.find(c => c.name === parsed.combo);
+      if (match) {
+        resolvedCombo = match.name;
+        setEditingComboName(match.name);
+        setNewComboName(match.name);
+        setNewComboStrategy(match.strategy || 'failover');
+        setComboSteps((match.targets || []).map((t: any) => ({ provider: t.provider_id, model: t.model })));
+        setShowNewComboModal(true);
+      } else {
+        setShowNewComboModal(false);
+        setEditingComboName('');
+      }
+    } else {
+      setShowNewComboModal(false);
+      setEditingComboName('');
+    }
+
+    setActiveTab(parsed.tab);
+
+    // Canonicalize the address bar (drop unknown/default params) without
+    // adding a history entry; URL changes from user navigation use pushState.
+    const canonical = buildDashboardLocation(window.location.pathname, parsed.tab, resolvedProvider, resolvedCombo);
+    if (canonical !== window.location.pathname + window.location.search) {
+      window.history.replaceState({ tab: parsed.tab }, '', canonical);
+    }
+  };
+
+  useEffect(() => {
+    if (!authChecked || authRequired || !initialDataLoaded) return;
+    if (initialUrlAppliedRef.current) return;
+    initialUrlAppliedRef.current = true;
+    applyDashboardLocation(window.location.search, providers, combos);
+    setUrlReady(true);
+  }, [authChecked, authRequired, initialDataLoaded, providers, combos]);
+
+  // Keep the query string in sync with view state via pushState so Back and
+  // Forward navigate between tabs and provider/combo views.
+  useEffect(() => {
+    if (!urlReady) return;
+    const comboParam = showNewComboModal ? editingComboName : '';
+    const next = buildDashboardLocation(window.location.pathname, activeTab, selectedProviderStudio, comboParam);
+    const current = window.location.pathname + window.location.search;
+    if (next !== current) {
+      window.history.pushState({ tab: activeTab }, '', next);
+    }
+  }, [urlReady, activeTab, selectedProviderStudio, showNewComboModal, editingComboName]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      if (!urlReady) return;
+      applyDashboardLocation(window.location.search, providers, combos);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [urlReady, providers, combos]);
+
+  const handleCopyLink = async () => {
+    const url = window.location.href;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(url);
+      } else {
+        throw new Error('clipboard unavailable');
+      }
+      showToast('Link copied');
+    } catch {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = url;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+        showToast('Link copied');
+      } catch {
+        showToast('Could not copy link');
+      }
     }
   };
 
@@ -2282,6 +2395,16 @@ wire_api = "responses"`;
                 <span>•</span>
                 <span><strong>{gatewayMem}</strong> RSS</span>
               </div>
+
+              <button
+                type="button"
+                onClick={handleCopyLink}
+                className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-700 transition hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                title="Copy link to this view"
+                aria-label="Copy link to this view"
+              >
+                <Copy className="h-3.5 w-3.5" />
+              </button>
 
               <button
                 onClick={toggleDarkMode}
