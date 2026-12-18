@@ -87,9 +87,11 @@ interface Account {
 interface Provider {
   id: string;
   label: string;
+  name?: string;
   type: string;
   status: string;
   details?: {
+    name?: string;
     type: string;
     strategy?: string;
     accounts_count?: number;
@@ -493,6 +495,13 @@ export default function GoRouteDashboard() {
       }
     }
     return out;
+  };
+
+  // Display name for a provider ID: human-friendly configured name, then the
+  // topology label (which already falls back to the ID), then the raw ID.
+  const providerLabel = (id: string): string => {
+    const p = providers.find(pr => pr.id === id);
+    return p?.details?.name || p?.label || p?.name || id;
   };
 
   const openAgentConfigModal = (agent: any) => {
@@ -2544,7 +2553,7 @@ wire_api = "responses"`;
                         {c.targets?.map((t: any, idx: number) => (
                           <React.Fragment key={idx}>
                             <span className="rounded border border-slate-200 bg-white px-2 py-0.5 text-slate-800 shadow-2xs dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">
-                              {t.provider_id}/{t.model}
+                              {providerLabel(t.provider_id)}/{t.model}
                             </span>
                             {idx < c.targets.length - 1 && <span className="text-slate-400">→</span>}
                           </React.Fragment>
@@ -3874,7 +3883,7 @@ wire_api = "responses"`;
                                   COMBO
                                 </span>
                               ) : (
-                                <span className="font-semibold text-slate-900 dark:text-white">{t.provider_id}</span>
+                                <span className="font-semibold text-slate-900 dark:text-white">{providerLabel(t.provider_id)}</span>
                               )}
                               <span className="text-slate-400 dark:text-slate-500">/</span>
                               <span className={isNestedCombo ? "font-bold text-purple-700 dark:text-purple-300" : ""}>{t.model}</span>
@@ -5076,7 +5085,7 @@ wire_api = "responses"`;
                         </optgroup>
                         <optgroup label="Providers">
                           {providers.map(p => (
-                            <option key={p.id} value={p.id}>{p.id}</option>
+                            <option key={p.id} value={p.id}>{p.details?.name || p.label || p.name || p.id}</option>
                           ))}
                         </optgroup>
                       </select>

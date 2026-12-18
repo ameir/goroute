@@ -21,6 +21,7 @@ import (
 	stdsync "sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -2240,7 +2241,7 @@ func (s *Server) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 	runtime.ReadMemStats(&m)
 
 	home, _ := os.UserHomeDir()
-	cfgPath := filepath.Join(home, ".goroute", "config.yaml")
+	cfgPath := s.configPathOrDefault()
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
 		cfg = &config.Config{}
@@ -2528,10 +2529,17 @@ func (s *Server) handleAddProvider(w http.ResponseWriter, r *http.Request) {
 		req.Type = "openai"
 	}
 	if req.BaseURL != "" {
-		if err := openai.ValidateBaseURL(req.BaseURL); err != nil {
+		raw := strings.TrimSpace(req.BaseURL)
+		u, err := url.Parse(raw)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			http.Error(w, "base_url must be a valid http or https URL", http.StatusBadRequest)
+			return
+		}
+		if err := openai.ValidateBaseURL(raw); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		req.BaseURL = raw
 	}
 
 	home, _ := os.UserHomeDir()
@@ -2641,14 +2649,11 @@ func (s *Server) handleAddProvider(w http.ResponseWriter, r *http.Request) {
 // Request body fields are optional pointers so omitted fields stay untouched:
 //   - "name": trimmed; an explicit empty string clears the display name (the
 //     dashboard then falls back to the provider ID). Max 100 characters.
+//     Control characters are rejected with 400.
 //   - "base_url": must be an http/https URL that passes ValidateBaseURL. An
 //     explicit empty string is rejected; omit the field to leave it unchanged.
 func (s *Server) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	if id == "" {
-		writeUpdateProviderError(w, http.StatusBadRequest, "provider id required")
-		return
-	}
 
 	var req struct {
 		Name    *string `json:"name"`
@@ -2664,6 +2669,10 @@ func (s *Server) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
 		newName = strings.TrimSpace(*req.Name)
 		if len([]rune(newName)) > 100 {
 			writeUpdateProviderError(w, http.StatusBadRequest, "name must be at most 100 characters")
+			return
+		}
+		if strings.IndexFunc(newName, unicode.IsControl) != -1 {
+			writeUpdateProviderError(w, http.StatusBadRequest, "name must not contain control characters")
 			return
 		}
 	}
