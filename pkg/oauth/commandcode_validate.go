@@ -12,10 +12,12 @@ import (
 	"time"
 )
 
-// CommandCodeVersion is the CLI version stamped on /alpha/generate and probe
-// requests, matching the current official CLI (1.100.0, from cli.mjs; the
-// 1.96.0 floor below is the gateway's rule, not the current stamp). Keep in
-// sync with commandCodeVersion in pkg/providers/openai/commandcode_alpha.go.
+// CommandCodeVersion is the single source of truth for the Command Code CLI
+// version stamped as x-command-code-version on every Command Code API request
+// (documented provider path, /alpha/generate fallback and CLI probes). Keep in
+// sync with the current CLI release (1.100.0, verified from cli.mjs in
+// command-code 1.100.0); the gateway rejects versions below 1.96.0 with 403
+// upgrade_required.
 const CommandCodeVersion = "1.100.0"
 
 // CommandCodeZDRHeader enables per-connection zero data retention when set to "1".

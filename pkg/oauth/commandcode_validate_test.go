@@ -84,8 +84,8 @@ func TestCommandCodeValidateAlphaFallback(t *testing.T) {
 	if v := alphaHeaders.Get("CommandCode-Session-Id"); v != "" {
 		t.Errorf("alpha CommandCode-Session-Id=%q, want absent (official CLI never sends it)", v)
 	}
-	if alphaVer != "1.100.0" {
-		t.Errorf("alpha x-command-code-version=%q, want 1.100.0", alphaVer)
+	if alphaVer != CommandCodeVersion {
+		t.Errorf("alpha x-command-code-version=%q, want %q", alphaVer, CommandCodeVersion)
 	}
 	if v := alphaHeaders.Get("User-Agent"); v != "cli" {
 		t.Errorf("alpha User-Agent=%q, want %q", v, "cli")
@@ -144,6 +144,22 @@ func TestCommandCodeValidateAlpha401(t *testing.T) {
 	defer srv.Close()
 	if err := CommandCodeValidate(context.Background(), srv.URL, "bad", nil); err == nil {
 		t.Fatal("expected invalid key error from alpha 401")
+	}
+}
+
+// TestCommandCodeProviderHeadersVersion: the documented provider API path
+// stamps the same CLI version as the alpha/probe paths (single source of
+// truth), and no longer uses the old 1.54.2 surface version.
+func TestCommandCodeProviderHeadersVersion(t *testing.T) {
+	h := CommandCodeProviderHeaders()
+	if v := h["x-command-code-version"]; v != CommandCodeVersion {
+		t.Errorf("provider x-command-code-version=%q, want %q", v, CommandCodeVersion)
+	}
+	if v := h["x-cli-environment"]; v != "production" {
+		t.Errorf("provider x-cli-environment=%q, want %q", v, "production")
+	}
+	if v := h["User-Agent"]; v != "cli" {
+		t.Errorf("provider User-Agent=%q, want %q", v, "cli")
 	}
 }
 

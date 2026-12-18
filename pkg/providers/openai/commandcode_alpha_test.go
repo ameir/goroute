@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/ziuus/goroute/pkg/oauth"
 	"github.com/ziuus/goroute/pkg/providers"
 )
 
@@ -73,8 +74,8 @@ func TestCommandCodeAlphaFallback(t *testing.T) {
 	if tid, _ := alphaBody["threadId"].(string); tid == "" || tid != ocSid {
 		t.Errorf("alpha envelope threadId=%q != x-session-id=%q", tid, ocSid)
 	}
-	if v := alphaHeaders.Get("x-command-code-version"); v != "1.100.0" {
-		t.Errorf("alpha x-command-code-version=%q, want 1.100.0", v)
+	if v := alphaHeaders.Get("x-command-code-version"); v != oauth.CommandCodeVersion {
+		t.Errorf("alpha x-command-code-version=%q, want %q", v, oauth.CommandCodeVersion)
 	}
 	if v := alphaHeaders.Get("User-Agent"); v != "cli" {
 		t.Errorf("alpha User-Agent=%q, want %q", v, "cli")

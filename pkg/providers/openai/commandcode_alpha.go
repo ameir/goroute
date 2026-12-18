@@ -26,16 +26,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ziuus/goroute/pkg/oauth"
 	"github.com/ziuus/goroute/pkg/providers"
 )
-
-// commandCodeVersion is the CLI version stamped on /alpha/generate requests.
-// It is the current Command Code CLI version (1.100.0), kept in sync with
-// oauth.CommandCodeVersion in pkg/oauth/commandcode_validate.go. The gateway
-// rejects versions below 1.96.0 with 403 upgrade_required (a floor rule, not
-// the current stamp), and additionally requires User-Agent: cli (see
-// ccCLIHeaders).
-const commandCodeVersion = "1.100.0"
 
 // ccAlphaDebug enables per-event alpha stream logging (non-delta events:
 // start/tool-call/finish/error/unknown types with raw finishReason). Off by
@@ -95,7 +88,7 @@ func ccCLIHeaders(apiKey, sessionID string) map[string]string {
 		"Content-Type":           "application/json",
 		"User-Agent":             "cli",
 		"Authorization":          "Bearer " + apiKey,
-		"x-command-code-version": commandCodeVersion,
+		"x-command-code-version": oauth.CommandCodeVersion,
 		"x-cli-environment":      "production",
 		"x-cli-surface":          "cli",
 		"x-project-slug":         "pi-cc",

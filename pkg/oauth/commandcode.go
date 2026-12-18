@@ -29,13 +29,13 @@ const (
 const CommandCodeOAuthTimeout = commandCodeOAuthTimeout
 
 // CommandCodeProviderHeaders returns the client-identity headers the official
-// Command Code CLI sends on documented provider requests. The 1.54.2 provider
-// API surface version here is intentionally independent of the current CLI
-// stamp (CommandCodeVersion = 1.100.0 in commandcode_validate.go, used on
-// /alpha/generate and CLI probe paths); do not unify or bump the wrong one.
+// Command Code CLI sends on every API request, including the documented
+// provider API path. The x-command-code-version value is the single CLI stamp
+// (CommandCodeVersion, 1.100.0) from buildCommandApiHeaders in cli.mjs of
+// command-code 1.100.0 — there is no separate provider surface version.
 func CommandCodeProviderHeaders() map[string]string {
 	return map[string]string{
-		"x-command-code-version": "1.54.2",
+		"x-command-code-version": CommandCodeVersion,
 		"x-cli-environment":      "production",
 		"User-Agent":             "cli",
 	}
