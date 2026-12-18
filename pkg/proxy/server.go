@@ -80,9 +80,13 @@ type Server struct {
 	// under concurrent requests. The storage-level insert-if-absent remains
 	// the final guard against writers outside this handler (e.g. SaveCombo).
 	duplicateComboMu stdsync.Mutex
-	cfgPath          atomic.Pointer[string]
-	storePath        atomic.Pointer[string]
-	startTime        time.Time
+	// providerCloneMu serializes provider cloning so default-ID selection and
+	// the config read-modify-save for the clone stay consistent under
+	// concurrent clone requests.
+	providerCloneMu stdsync.Mutex
+	cfgPath         atomic.Pointer[string]
+	storePath       atomic.Pointer[string]
+	startTime       time.Time
 }
 
 func (s *Server) SetConfigPaths(cfgPath, storePath string) {
@@ -239,6 +243,7 @@ func (s *Server) setupRoutes() {
 	s.mux.Post("/api/providers/test-connection", s.handleTestConnection)
 	s.mux.Post("/api/providers/sync-all-models", s.handleSyncAllProviderModels)
 	s.mux.Post("/api/providers/{id}/sync-models", s.handleSyncModels)
+	s.mux.Post("/api/providers/{id}/clone", s.handleCloneProvider)
 	s.mux.Post("/api/providers/{id}/test", s.handleTestProvider)
 	s.mux.Post("/api/providers/{id}/accounts/{accId}/test", s.handleTestAccount)
 	s.mux.Put("/api/providers/{id}", s.handleUpdateProvider)
@@ -2758,6 +2763,292 @@ func writeUpdateProviderError(w http.ResponseWriter, status int, msg string) {
 		"status": "error",
 		"error":  msg,
 	})
+}
+
+// maxCloneProviderAttempts bounds how many derived clone IDs are tried
+// ("<base>-copy", "<base>-copy-2", ...) before giving up with 409.
+const maxCloneProviderAttempts = 100
+
+// cloneIDSuffixBase strips one trailing "-copy" / "-copy-<digits>" suffix
+// (when a non-empty base remains), mirroring the combo duplication rule so
+// cloning a clone keeps incrementing on the original base:
+//
+//	"openai"        -> "openai"          -> "openai-copy", "openai-copy-2", ...
+//	"openai-copy"   -> "openai"          -> next free "openai-copy-N"
+//	"openai-copy-2" -> "openai"          -> next free "openai-copy-N"
+//
+// Names that merely contain "-copy" elsewhere are left untouched and simply
+// gain a "-copy" suffix of their own.
+func cloneIDSuffixBase(name string) string {
+	if i := strings.LastIndex(name, "-copy-"); i > 0 {
+		suffix := name[i+len("-copy-"):]
+		allDigits := suffix != ""
+		for _, c := range suffix {
+			if c < '0' || c > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			return name[:i]
+		}
+	}
+	if strings.HasSuffix(name, "-copy") {
+		if base := strings.TrimSuffix(name, "-copy"); base != "" {
+			return base
+		}
+	}
+	return name
+}
+
+// validateCloneProviderID documents and enforces the new_id rule for clones.
+// Provider IDs are case-sensitive identifiers used in URL paths and pool
+// maps, so they must be non-empty, at most 100 runes, and must not contain
+// control characters, whitespace, or URL path/reserved characters.
+func validateCloneProviderID(id string) error {
+	if id == "" {
+		return fmt.Errorf("new_id must not be empty")
+	}
+	if len([]rune(id)) > 100 {
+		return fmt.Errorf("new_id must be at most 100 characters")
+	}
+	if strings.IndexFunc(id, unicode.IsControl) != -1 {
+		return fmt.Errorf("new_id must not contain control characters")
+	}
+	if id == "." || id == ".." {
+		return fmt.Errorf("new_id is not a valid provider id")
+	}
+	if strings.IndexFunc(id, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune("/\\?#%", r)
+	}) != -1 {
+		return fmt.Errorf("new_id must not contain whitespace or URL path characters")
+	}
+	return nil
+}
+
+// nextCloneProviderID picks the first free "<base>-copy" / "<base>-copy-N"
+// (N starting at 2) that is not in existing. IDs are matched exactly and are
+// case-sensitive, consistent with handleAddProvider and chi route params.
+func nextCloneProviderID(source string, existing map[string]bool, maxAttempts int) (string, error) {
+	if source == "" {
+		return "", fmt.Errorf("provider id required")
+	}
+	if maxAttempts <= 0 {
+		return "", fmt.Errorf("invalid clone attempt limit %d", maxAttempts)
+	}
+	base := cloneIDSuffixBase(source)
+	for i := 1; i <= maxAttempts; i++ {
+		candidate := base + "-copy"
+		if i > 1 {
+			candidate = fmt.Sprintf("%s-copy-%d", base, i)
+		}
+		if !existing[candidate] && validateCloneProviderID(candidate) == nil {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("no available clone id for provider %q within %d attempts", source, maxAttempts)
+}
+
+// defaultCloneProviderName derives the default display name for a clone:
+// "<source name> (copy)", truncated so the result fits the 100-rune limit.
+// An empty source name yields an empty clone name (the dashboard falls back
+// to the provider ID).
+func defaultCloneProviderName(sourceName string) string {
+	const suffix = " (copy)"
+	base := strings.TrimSpace(sourceName)
+	if base == "" {
+		return ""
+	}
+	maxBase := 100 - len([]rune(suffix))
+	runes := []rune(base)
+	if len(runes) > maxBase {
+		base = strings.TrimRight(string(runes[:maxBase]), " ")
+	}
+	return base + suffix
+}
+
+// handleCloneProvider creates a standalone copy of an existing provider.
+//
+// Semantics:
+//   - new_id: optional; trimmed. When omitted, derives "<id>-copy", then
+//     "<base>-copy-2", ... using cloneIDSuffixBase (so cloning a copy
+//     increments on the original base). IDs are case-sensitive and must be
+//     unique against every configured provider (400 on explicit conflict or
+//     invalid id, 409 when default derivation is exhausted).
+//   - name: optional; trimmed. When omitted, "<old Name> (copy)" (or empty
+//     when the source has no display name). Explicit names follow the update
+//     handler rules: max 100 runes, no control characters.
+//   - Copies Type, BaseURL, APIKey, RefreshToken, ProfileARN, Strategy,
+//     Headers (deep copy) and Accounts (deep copy). Account IDs are
+//     regenerated as "<new_id>-acc-<N>" (1-based) so pool registration and
+//     account routes stay unique per provider; all other account fields
+//     (including Disabled) mirror the source. Vault-stored refresh tokens are
+//     duplicated under the new account IDs on a best-effort basis.
+//   - Does NOT copy combos, model aliases, or virtual-key allowed_models:
+//     the clone is standalone.
+//   - Saves config, reloads the router, then runs best-effort model sync
+//     (12s timeout). A sync failure does not fail the clone; it is reported
+//     as sync_error in the response.
+func (s *Server) handleCloneProvider(w http.ResponseWriter, r *http.Request) {
+	s.providerCloneMu.Lock()
+	defer s.providerCloneMu.Unlock()
+
+	sourceID := chi.URLParam(r, "id")
+
+	var req struct {
+		NewID *string `json:"new_id"`
+		Name  *string `json:"name"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeUpdateProviderError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+			return
+		}
+	}
+
+	var providedName string
+	if req.Name != nil {
+		providedName = strings.TrimSpace(*req.Name)
+		if len([]rune(providedName)) > 100 {
+			writeUpdateProviderError(w, http.StatusBadRequest, "name must be at most 100 characters")
+			return
+		}
+		if strings.IndexFunc(providedName, unicode.IsControl) != -1 {
+			writeUpdateProviderError(w, http.StatusBadRequest, "name must not contain control characters")
+			return
+		}
+	}
+
+	var explicitNewID string
+	if req.NewID != nil {
+		explicitNewID = strings.TrimSpace(*req.NewID)
+		if err := validateCloneProviderID(explicitNewID); err != nil {
+			writeUpdateProviderError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
+	cfgPath := s.configPath()
+	if cfgPath == "" {
+		home, _ := os.UserHomeDir()
+		cfgPath = filepath.Join(home, ".goroute", "config.yaml")
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		writeUpdateProviderError(w, http.StatusNotFound, "provider not found: "+sourceID)
+		return
+	}
+
+	existing := make(map[string]bool, len(cfg.Providers))
+	var src config.ProviderConfig
+	found := false
+	for _, p := range cfg.Providers {
+		existing[p.ID] = true
+		if p.ID == sourceID && !found {
+			src = p
+			found = true
+		}
+	}
+	if sourceID == "" || !found {
+		writeUpdateProviderError(w, http.StatusNotFound, "provider not found: "+sourceID)
+		return
+	}
+
+	newID := explicitNewID
+	if req.NewID == nil {
+		derived, dErr := nextCloneProviderID(sourceID, existing, maxCloneProviderAttempts)
+		if dErr != nil {
+			writeUpdateProviderError(w, http.StatusConflict, dErr.Error())
+			return
+		}
+		newID = derived
+	} else if existing[newID] {
+		writeUpdateProviderError(w, http.StatusBadRequest, "provider id already exists: "+newID)
+		return
+	}
+
+	cloneName := ""
+	if req.Name != nil {
+		cloneName = providedName
+	} else {
+		cloneName = defaultCloneProviderName(src.Name)
+	}
+
+	// Deep-copy headers and accounts; regenerate account IDs so pool and
+	// account-route keys are unique to the clone. Disabled and all other
+	// account fields mirror the source.
+	var clonedHeaders map[string]string
+	if src.Headers != nil {
+		clonedHeaders = make(map[string]string, len(src.Headers))
+		for k, v := range src.Headers {
+			clonedHeaders[k] = v
+		}
+	}
+	var clonedAccounts []config.AccountConfig
+	if len(src.Accounts) > 0 {
+		clonedAccounts = make([]config.AccountConfig, len(src.Accounts))
+		for i, acc := range src.Accounts {
+			cp := acc
+			cp.ID = fmt.Sprintf("%s-acc-%d", newID, i+1)
+			clonedAccounts[i] = cp
+		}
+	}
+
+	// Best-effort: duplicate vault-stored secrets (used by OAuth providers
+	// when RefreshToken is not stored inline in config.yaml) under the new
+	// account IDs.
+	if len(clonedAccounts) > 0 {
+		if st, stErr := store.NewStore(s.storePathOrDefault(), "goroute-default-key"); stErr == nil {
+			for i, oldAcc := range src.Accounts {
+				if sec, gErr := st.GetSecret(oldAcc.ID); gErr == nil && sec != "" {
+					_ = st.SetSecret(clonedAccounts[i].ID, sec)
+				}
+			}
+		}
+	}
+
+	cloned := config.ProviderConfig{
+		ID:           newID,
+		Name:         cloneName,
+		Type:         src.Type,
+		BaseURL:      src.BaseURL,
+		APIKey:       src.APIKey,
+		RefreshToken: src.RefreshToken,
+		ProfileARN:   src.ProfileARN,
+		Strategy:     src.Strategy,
+		Headers:      clonedHeaders,
+		Accounts:     clonedAccounts,
+	}
+	cfg.Providers = append(cfg.Providers, cloned)
+
+	if err := cfg.Save(cfgPath); err != nil {
+		writeUpdateProviderError(w, http.StatusInternalServerError, "failed to save config: "+err.Error())
+		return
+	}
+	_ = s.Reload()
+
+	// Best-effort model catalog sync for the clone (mirrors handleAddProvider):
+	// an unreachable upstream must not fail the clone.
+	syncedCount, addedCount, removed, combosModified, combosDeleted, syncErr := s.syncProviderModels(newID, 12*time.Second)
+
+	w.Header().Set("Content-Type", "application/json")
+	resp := map[string]interface{}{
+		"status":          "ok",
+		"provider":        newID,
+		"cloned_from":     sourceID,
+		"name":            cloneName,
+		"synced_count":    syncedCount,
+		"added_count":     addedCount,
+		"pruned_count":    len(removed),
+		"combos_modified": combosModified,
+		"combos_deleted":  combosDeleted,
+		"message":         fmt.Sprintf("Provider %s cloned as %s", sourceID, newID),
+		"note":            "The clone is a standalone provider: combos and virtual-key model permissions are not copied.",
+	}
+	if syncErr != nil {
+		resp["sync_error"] = syncErr.Error()
+	}
+	json.NewEncoder(w).Encode(resp)
 }
 
 func (s *Server) handleKiroDeviceAuthorize(w http.ResponseWriter, r *http.Request) {

@@ -437,6 +437,10 @@ export default function GoRouteDashboard() {
   const [editingProvider, setEditingProvider] = useState<{ id: string; name: string; baseUrl: string } | null>(null);
   const [editProviderSaving, setEditProviderSaving] = useState<boolean>(false);
 
+  // Provider Clone Modal State
+  const [cloningProvider, setCloningProvider] = useState<{ id: string; newId: string; name: string } | null>(null);
+  const [cloneProviderSaving, setCloneProviderSaving] = useState<boolean>(false);
+
   // Agent Fleet Tab Filters & Sorting
   const [fleetStatusFilter, setFleetStatusFilter] = useState<'all' | 'connected' | 'detected' | 'not_installed'>('all');
   const [fleetCategoryFilter, setFleetCategoryFilter] = useState<string>('all');
@@ -703,6 +707,45 @@ export default function GoRouteDashboard() {
       showToast(e.message || 'Error updating provider');
     } finally {
       setEditProviderSaving(false);
+    }
+  };
+
+  const openCloneProviderModal = (prov: any) => {
+    const displayName = prov.details?.name || prov.label || prov.id;
+    setCloningProvider({
+      id: prov.id,
+      newId: `${prov.id}-copy`,
+      name: `${displayName} (copy)`,
+    });
+  };
+
+  const handleCloneProvider = async () => {
+    if (!cloningProvider) return;
+    setCloneProviderSaving(true);
+    try {
+      const res = await apiFetch(`/api/providers/${encodeURIComponent(cloningProvider.id)}/clone`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          new_id: cloningProvider.newId.trim(),
+          name: cloningProvider.name.trim(),
+        }),
+      });
+      const text = await res.text();
+      let data: any = {};
+      try { data = text ? JSON.parse(text) : {}; } catch {}
+      if (!res.ok) {
+        throw new Error(data.error || text || `HTTP ${res.status}`);
+      }
+      const createdId = data.provider || cloningProvider.newId.trim();
+      showToast(data.sync_error ? `Provider ${createdId} cloned (model sync failed: ${data.sync_error})` : `Provider ${createdId} cloned`);
+      setCloningProvider(null);
+      await fetchAllData();
+      setSelectedProviderStudio(createdId);
+    } catch (e: any) {
+      showToast(e.message || 'Error cloning provider');
+    } finally {
+      setCloneProviderSaving(false);
     }
   };
 
@@ -3337,6 +3380,15 @@ wire_api = "responses"`;
                           className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
                         >
                           <Edit3 className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openCloneProviderModal(studioProv)}
+                          title="Clone this provider"
+                          className="flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-[11px] font-semibold text-slate-500 transition hover:bg-slate-100 hover:text-slate-700 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                        >
+                          <Copy className="h-3.5 w-3.5" />
+                          <span>Clone</span>
                         </button>
                         <a
                           href={studioProv.details?.base_url || '#'}
@@ -6157,6 +6209,90 @@ wire_api = "responses"`;
                 >
                   <Save className="h-4 w-4" />
                   <span>{editProviderSaving ? 'Saving...' : 'Save Changes'}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Clone Provider Modal */}
+      {cloningProvider && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in duration-150">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 px-6 py-4 bg-slate-50/50 dark:bg-slate-900/50">
+              <div className="flex items-center gap-2">
+                <div className="p-2 rounded-xl bg-rose-500/10 text-rose-600 dark:text-rose-400">
+                  <Copy className="h-4 w-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                    Clone Provider
+                  </h3>
+                  <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                    from {cloningProvider.id}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCloningProvider(null)}
+                className="rounded-lg p-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-4">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  New provider ID
+                </label>
+                <input
+                  type="text"
+                  value={cloningProvider.newId}
+                  onChange={(e) => setCloningProvider({ ...cloningProvider, newId: e.target.value })}
+                  placeholder={`${cloningProvider.id}-copy`}
+                  maxLength={100}
+                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 font-mono text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-rose-500/20"
+                />
+                <p className="mt-1 text-[10px] text-slate-400">Must be unique. Leave as suggested or pick another ID.</p>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Display name
+                </label>
+                <input
+                  type="text"
+                  value={cloningProvider.name}
+                  onChange={(e) => setCloningProvider({ ...cloningProvider, name: e.target.value })}
+                  placeholder={`${cloningProvider.id} (copy)`}
+                  maxLength={100}
+                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-rose-500/20"
+                />
+              </div>
+
+              <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-500 dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-400">
+                Copies accounts, headers and base URL. Combos and virtual-key model permissions are not copied; the clone starts as a standalone provider.
+              </p>
+
+              <div className="flex items-center justify-end gap-2 border-t border-slate-200 dark:border-slate-800 pt-4">
+                <button
+                  type="button"
+                  onClick={() => setCloningProvider(null)}
+                  className="rounded-xl px-4 py-2 text-xs font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 transition"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={cloneProviderSaving || !cloningProvider.newId.trim()}
+                  onClick={handleCloneProvider}
+                  className="flex items-center gap-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 px-4 py-2 text-xs font-semibold text-white shadow-md shadow-rose-500/20 transition disabled:opacity-50"
+                >
+                  <Copy className="h-4 w-4" />
+                  <span>{cloneProviderSaving ? 'Cloning...' : 'Clone Provider'}</span>
                 </button>
               </div>
             </div>
