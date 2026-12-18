@@ -92,11 +92,9 @@ interface Account {
 interface Provider {
   id: string;
   label: string;
-  name?: string;
   type: string;
   status: string;
   details?: {
-    name?: string;
     type: string;
     strategy?: string;
     accounts_count?: number;
@@ -433,12 +431,12 @@ export default function GoRouteDashboard() {
   const [editAccountRefreshToken, setEditAccountRefreshToken] = useState<string>('');
   const [editAccountSaving, setEditAccountSaving] = useState<boolean>(false);
 
-  // Provider Edit Modal State (base URL only; display names are managed via the API)
+  // Provider Edit Modal State (base URL only)
   const [editingProvider, setEditingProvider] = useState<{ id: string; baseUrl: string } | null>(null);
   const [editProviderSaving, setEditProviderSaving] = useState<boolean>(false);
 
   // Provider Clone Modal State
-  const [cloningProvider, setCloningProvider] = useState<{ id: string; newId: string; name: string } | null>(null);
+  const [cloningProvider, setCloningProvider] = useState<{ id: string; newId: string; baseUrl: string } | null>(null);
   const [cloneProviderSaving, setCloneProviderSaving] = useState<boolean>(false);
 
   // Agent Fleet Tab Filters & Sorting
@@ -510,11 +508,11 @@ export default function GoRouteDashboard() {
     return out;
   };
 
-  // Display name for a provider ID: human-friendly configured name, then the
-  // topology label (which already falls back to the ID), then the raw ID.
+  // Label for a provider ID: the topology label (which falls back to the ID),
+  // then the raw ID.
   const providerLabel = (id: string): string => {
     const p = providers.find(pr => pr.id === id);
-    return p?.details?.name || p?.label || p?.name || id;
+    return p?.label || id;
   };
 
   const openAgentConfigModal = (agent: any) => {
@@ -709,11 +707,10 @@ export default function GoRouteDashboard() {
   };
 
   const openCloneProviderModal = (prov: any) => {
-    const displayName = prov.details?.name || prov.label || prov.id;
     setCloningProvider({
       id: prov.id,
       newId: `${prov.id}-copy`,
-      name: `${displayName} (copy)`,
+      baseUrl: prov.details?.base_url || '',
     });
   };
 
@@ -726,7 +723,7 @@ export default function GoRouteDashboard() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           new_id: cloningProvider.newId.trim(),
-          name: cloningProvider.name.trim(),
+          base_url: cloningProvider.baseUrl.trim(),
         }),
       });
       const text = await res.text();
@@ -3858,7 +3855,7 @@ wire_api = "responses"`;
                   <div className="liquid-card p-12 text-center">
                     <Search className="mx-auto h-8 w-8 text-slate-400" />
                     <h3 className="mt-3 text-sm font-semibold text-slate-900 dark:text-white">No providers match filters</h3>
-                    <p className="mt-1 text-xs text-slate-500">Search by provider ID, display name, account email, or served model name.</p>
+                    <p className="mt-1 text-xs text-slate-500">Search by provider ID, label, account email, or served model name.</p>
                     <button
                       onClick={() => {
                         setProviderFilter('all');
@@ -5259,7 +5256,7 @@ wire_api = "responses"`;
                         </optgroup>
                         <optgroup label="Providers">
                           {providers.map(p => (
-                            <option key={p.id} value={p.id}>{p.details?.name || p.label || p.name || p.id}</option>
+                            <option key={p.id} value={p.id}>{p.label || p.id}</option>
                           ))}
                         </optgroup>
                       </select>
@@ -6245,16 +6242,16 @@ wire_api = "responses"`;
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Display name
+                  Base URL
                 </label>
                 <input
                   type="text"
-                  value={cloningProvider.name}
-                  onChange={(e) => setCloningProvider({ ...cloningProvider, name: e.target.value })}
-                  placeholder={`${cloningProvider.id} (copy)`}
-                  maxLength={100}
-                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-rose-500/20"
+                  value={cloningProvider.baseUrl}
+                  onChange={(e) => setCloningProvider({ ...cloningProvider, baseUrl: e.target.value })}
+                  placeholder="https://api.example.com/v1"
+                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 font-mono text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-rose-500/20"
                 />
+                <p className="mt-1 text-[10px] text-slate-400">Pre-filled from the source provider. Leave as-is to keep it, or edit for the clone.</p>
               </div>
 
               <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-500 dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-400">

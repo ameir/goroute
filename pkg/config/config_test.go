@@ -59,31 +59,60 @@ combos:
 	}
 }
 
-func TestProviderDisplayNameRoundTrip(t *testing.T) {
+func TestConfigIgnoresLegacyProviderName(t *testing.T) {
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.yaml")
 
-	// A display name must survive Load -> mutate -> Save -> Load, and an empty
-	// name must be omitted from the serialized YAML (omitempty).
-	cfg := DefaultConfig()
-	cfg.Providers = []ProviderConfig{
-		{ID: "named-prov", Type: "openai", Name: "My Production Key", BaseURL: "https://api.example.com/v1"},
-		{ID: "plain-prov", Type: "openai"},
-	}
-	if err := cfg.Save(configPath); err != nil {
-		t.Fatalf("save config: %v", err)
+	// Configs written while ProviderConfig had a display name must still load
+	// (yaml.v3 ignores unknown fields by default) and drop the stale key on the
+	// next save.
+	legacy := `
+providers:
+  - id: "legacy-prov"
+    name: "Old Display Name"
+    type: "openai"
+    base_url: "https://api.example.com/v1"
+    api_key: "sk-legacy"
+`
+	if err := os.WriteFile(configPath, []byte(legacy), 0600); err != nil {
+		t.Fatalf("write legacy config: %v", err)
 	}
 
+	loaded, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("legacy config with name: failed to load: %v", err)
+	}
+	if len(loaded.Providers) != 1 {
+		t.Fatalf("expected 1 provider, got %d", len(loaded.Providers))
+	}
+	p := loaded.Providers[0]
+	if p.ID != "legacy-prov" || p.BaseURL != "https://api.example.com/v1" || p.APIKey != "sk-legacy" {
+		t.Errorf("legacy provider fields = %+v", p)
+	}
+
+	if err := loaded.Save(configPath); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
 	raw, err := os.ReadFile(configPath)
 	if err != nil {
 		t.Fatalf("read saved config: %v", err)
 	}
 	if strings.Contains(string(raw), "name:") {
-		// The named provider keeps its name, but the unnamed one must not emit
-		// an empty name key; count occurrences instead of rejecting outright.
-		if n := strings.Count(string(raw), "name:"); n != 1 {
-			t.Errorf("expected exactly 1 name: key (empty names omitted), got %d in:\n%s", n, raw)
-		}
+		t.Errorf("saved config still emits provider name key:\n%s", raw)
+	}
+}
+
+func TestProviderBaseURLRoundTrip(t *testing.T) {
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+
+	cfg := DefaultConfig()
+	cfg.Providers = []ProviderConfig{
+		{ID: "custom-prov", Type: "openai", BaseURL: "https://api.example.com/v1"},
+		{ID: "plain-prov", Type: "openai"},
+	}
+	if err := cfg.Save(configPath); err != nil {
+		t.Fatalf("save config: %v", err)
 	}
 
 	loaded, err := Load(configPath)
@@ -93,10 +122,10 @@ func TestProviderDisplayNameRoundTrip(t *testing.T) {
 	if len(loaded.Providers) != 2 {
 		t.Fatalf("expected 2 providers, got %d", len(loaded.Providers))
 	}
-	if loaded.Providers[0].Name != "My Production Key" {
-		t.Errorf("provider name = %q, want %q", loaded.Providers[0].Name, "My Production Key")
+	if loaded.Providers[0].BaseURL != "https://api.example.com/v1" {
+		t.Errorf("provider base_url = %q, want %q", loaded.Providers[0].BaseURL, "https://api.example.com/v1")
 	}
-	if loaded.Providers[1].Name != "" {
-		t.Errorf("unnamed provider name = %q, want empty", loaded.Providers[1].Name)
+	if loaded.Providers[1].BaseURL != "" {
+		t.Errorf("plain provider base_url = %q, want empty", loaded.Providers[1].BaseURL)
 	}
 }

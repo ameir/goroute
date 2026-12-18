@@ -42,13 +42,7 @@ type AccountConfig struct {
 }
 
 type ProviderConfig struct {
-	// ID is the immutable provider identifier referenced by combos, virtual-key
-	// allowed_models, aliases, and topology links. It cannot be renamed through
-	// the dashboard; only the human-friendly display Name below can change.
-	ID string `yaml:"id" json:"id"`
-	// Name is an optional display label. When empty, the dashboard and read APIs
-	// fall back to ID everywhere.
-	Name         string            `yaml:"name,omitempty" json:"name,omitempty"`
+	ID           string            `yaml:"id" json:"id"`
 	Type         string            `yaml:"type" json:"type"` // "openai", "antigravity", "kiro"
 	BaseURL      string            `yaml:"base_url,omitempty" json:"base_url,omitempty"`
 	APIKey       string            `yaml:"api_key,omitempty" json:"api_key,omitempty"`

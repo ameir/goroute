@@ -2371,7 +2371,6 @@ func (s *Server) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	type ProviderSummary struct {
 		ID       string           `json:"id"`
-		Name     string           `json:"name,omitempty"`
 		Type     string           `json:"type"`
 		BaseURL  string           `json:"base_url,omitempty"`
 		HasKey   bool             `json:"has_key"`
@@ -2388,7 +2387,6 @@ func (s *Server) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		ps := ProviderSummary{
 			ID:       p.ID,
-			Name:     p.Name,
 			Type:     p.Type,
 			BaseURL:  p.BaseURL,
 			HasKey:   p.APIKey != "" || p.RefreshToken != "" || len(p.Accounts) > 0,
@@ -2646,22 +2644,18 @@ func (s *Server) handleAddProvider(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(resp)
 }
 
-// handleUpdateProvider edits a provider's mutable presentation fields: its
-// display Name and upstream BaseURL. The provider ID is immutable because
-// combos, virtual-key allowed_models, model aliases and topology links all
-// reference it; renaming would silently break them.
+// handleUpdateProvider edits a provider's mutable upstream BaseURL. The
+// provider ID is immutable because combos, virtual-key allowed_models, model
+// aliases and topology links all reference it; renaming would silently break
+// them.
 //
-// Request body fields are optional pointers so omitted fields stay untouched:
-//   - "name": trimmed; an explicit empty string clears the display name (the
-//     dashboard then falls back to the provider ID). Max 100 characters.
-//     Control characters are rejected with 400.
-//   - "base_url": must be an http/https URL that passes ValidateBaseURL. An
-//     explicit empty string is rejected; omit the field to leave it unchanged.
+// Request body must carry "base_url": an http/https URL that passes
+// ValidateBaseURL. An explicit empty string or missing field is rejected with
+// 400.
 func (s *Server) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 
 	var req struct {
-		Name    *string `json:"name"`
 		BaseURL *string `json:"base_url"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -2669,35 +2663,25 @@ func (s *Server) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var newName string
-	if req.Name != nil {
-		newName = strings.TrimSpace(*req.Name)
-		if len([]rune(newName)) > 100 {
-			writeUpdateProviderError(w, http.StatusBadRequest, "name must be at most 100 characters")
-			return
-		}
-		if strings.IndexFunc(newName, unicode.IsControl) != -1 {
-			writeUpdateProviderError(w, http.StatusBadRequest, "name must not contain control characters")
-			return
-		}
+	if req.BaseURL == nil {
+		writeUpdateProviderError(w, http.StatusBadRequest, "base_url is required")
+		return
 	}
-	if req.BaseURL != nil {
-		raw := strings.TrimSpace(*req.BaseURL)
-		if raw == "" {
-			writeUpdateProviderError(w, http.StatusBadRequest, "base_url must not be empty; omit the field to leave it unchanged")
-			return
-		}
-		u, err := url.Parse(raw)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			writeUpdateProviderError(w, http.StatusBadRequest, "base_url must be a valid http or https URL")
-			return
-		}
-		if err := openai.ValidateBaseURL(raw); err != nil {
-			writeUpdateProviderError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		req.BaseURL = &raw
+	raw := strings.TrimSpace(*req.BaseURL)
+	if raw == "" {
+		writeUpdateProviderError(w, http.StatusBadRequest, "base_url must not be empty")
+		return
 	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		writeUpdateProviderError(w, http.StatusBadRequest, "base_url must be a valid http or https URL")
+		return
+	}
+	if err := openai.ValidateBaseURL(raw); err != nil {
+		writeUpdateProviderError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.BaseURL = &raw
 
 	cfgPath := s.configPath()
 	if cfgPath == "" {
@@ -2713,12 +2697,7 @@ func (s *Server) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
 	found := false
 	for i, p := range cfg.Providers {
 		if p.ID == id {
-			if req.Name != nil {
-				cfg.Providers[i].Name = newName
-			}
-			if req.BaseURL != nil {
-				cfg.Providers[i].BaseURL = *req.BaseURL
-			}
+			cfg.Providers[i].BaseURL = *req.BaseURL
 			found = true
 			break
 		}
@@ -2739,10 +2718,10 @@ func (s *Server) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		saved = cfg
 	}
-	respName, respBaseURL := "", ""
+	respBaseURL := ""
 	for _, p := range saved.Providers {
 		if p.ID == id {
-			respName, respBaseURL = p.Name, p.BaseURL
+			respBaseURL = p.BaseURL
 			break
 		}
 	}
@@ -2751,7 +2730,6 @@ func (s *Server) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"status":   "ok",
 		"provider": id,
-		"name":     respName,
 		"base_url": respBaseURL,
 	})
 }
@@ -2849,24 +2827,6 @@ func nextCloneProviderID(source string, existing map[string]bool, maxAttempts in
 	return "", fmt.Errorf("no available clone id for provider %q within %d attempts", source, maxAttempts)
 }
 
-// defaultCloneProviderName derives the default display name for a clone:
-// "<source name> (copy)", truncated so the result fits the 100-rune limit.
-// An empty source name yields an empty clone name (the dashboard falls back
-// to the provider ID).
-func defaultCloneProviderName(sourceName string) string {
-	const suffix = " (copy)"
-	base := strings.TrimSpace(sourceName)
-	if base == "" {
-		return ""
-	}
-	maxBase := 100 - len([]rune(suffix))
-	runes := []rune(base)
-	if len(runes) > maxBase {
-		base = strings.TrimRight(string(runes[:maxBase]), " ")
-	}
-	return base + suffix
-}
-
 // handleCloneProvider creates a standalone copy of an existing provider.
 //
 // Semantics:
@@ -2875,10 +2835,11 @@ func defaultCloneProviderName(sourceName string) string {
 //     increments on the original base). IDs are case-sensitive and must be
 //     unique against every configured provider (400 on explicit conflict or
 //     invalid id, 409 when default derivation is exhausted).
-//   - name: optional; trimmed. When omitted, "<old Name> (copy)" (or empty
-//     when the source has no display name). Explicit names follow the update
-//     handler rules: max 100 runes, no control characters.
-//   - Copies Type, BaseURL, APIKey, RefreshToken, ProfileARN, Strategy,
+//   - base_url: optional; trimmed. When provided and non-empty it must be an
+//     http/https URL that passes ValidateBaseURL (400 on invalid) and replaces
+//     the source BaseURL on the clone. When omitted or empty the source
+//     BaseURL is inherited.
+//   - Copies Type, APIKey, RefreshToken, ProfileARN, Strategy,
 //     Headers (deep copy) and Accounts (deep copy). Account IDs are
 //     regenerated as "<new_id>-acc-<N>" (1-based) so pool registration and
 //     account routes stay unique per provider; all other account fields
@@ -2896,8 +2857,8 @@ func (s *Server) handleCloneProvider(w http.ResponseWriter, r *http.Request) {
 	sourceID := chi.URLParam(r, "id")
 
 	var req struct {
-		NewID *string `json:"new_id"`
-		Name  *string `json:"name"`
+		NewID   *string `json:"new_id"`
+		BaseURL *string `json:"base_url"`
 	}
 	if r.Body != nil {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
@@ -2906,16 +2867,20 @@ func (s *Server) handleCloneProvider(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	var providedName string
-	if req.Name != nil {
-		providedName = strings.TrimSpace(*req.Name)
-		if len([]rune(providedName)) > 100 {
-			writeUpdateProviderError(w, http.StatusBadRequest, "name must be at most 100 characters")
-			return
-		}
-		if strings.IndexFunc(providedName, unicode.IsControl) != -1 {
-			writeUpdateProviderError(w, http.StatusBadRequest, "name must not contain control characters")
-			return
+	var explicitBaseURL string
+	if req.BaseURL != nil {
+		raw := strings.TrimSpace(*req.BaseURL)
+		if raw != "" {
+			u, err := url.Parse(raw)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				writeUpdateProviderError(w, http.StatusBadRequest, "base_url must be a valid http or https URL")
+				return
+			}
+			if err := openai.ValidateBaseURL(raw); err != nil {
+				writeUpdateProviderError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			explicitBaseURL = raw
 		}
 	}
 
@@ -2967,11 +2932,9 @@ func (s *Server) handleCloneProvider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cloneName := ""
-	if req.Name != nil {
-		cloneName = providedName
-	} else {
-		cloneName = defaultCloneProviderName(src.Name)
+	cloneBaseURL := src.BaseURL
+	if explicitBaseURL != "" {
+		cloneBaseURL = explicitBaseURL
 	}
 
 	// Deep-copy headers and accounts; regenerate account IDs so pool and
@@ -3009,9 +2972,8 @@ func (s *Server) handleCloneProvider(w http.ResponseWriter, r *http.Request) {
 
 	cloned := config.ProviderConfig{
 		ID:           newID,
-		Name:         cloneName,
 		Type:         src.Type,
-		BaseURL:      src.BaseURL,
+		BaseURL:      cloneBaseURL,
 		APIKey:       src.APIKey,
 		RefreshToken: src.RefreshToken,
 		ProfileARN:   src.ProfileARN,
@@ -3036,7 +2998,7 @@ func (s *Server) handleCloneProvider(w http.ResponseWriter, r *http.Request) {
 		"status":          "ok",
 		"provider":        newID,
 		"cloned_from":     sourceID,
-		"name":            cloneName,
+		"base_url":        cloneBaseURL,
 		"synced_count":    syncedCount,
 		"added_count":     addedCount,
 		"pruned_count":    len(removed),
@@ -6685,17 +6647,12 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 				"key_preview": maskAPIKey(p.APIKey),
 			})
 		}
-		label := p.ID
-		if p.Name != "" {
-			label = p.Name
-		}
 		nodes = append(nodes, Node{
 			ID:     p.ID,
-			Label:  label,
+			Label:  p.ID,
 			Type:   "provider",
 			Status: status,
 			Details: map[string]interface{}{
-				"name":           p.Name,
 				"type":           p.Type,
 				"strategy":       p.Strategy,
 				"accounts_count": len(p.Accounts),

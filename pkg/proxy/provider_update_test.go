@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/ziuus/goroute/pkg/config"
@@ -58,12 +57,11 @@ func loadProviderFromPath(t *testing.T, cfgPath, id string) *config.ProviderConf
 	return nil
 }
 
-func TestUpdateProviderHandlerFullUpdate(t *testing.T) {
+func TestUpdateProviderHandlerBaseURL(t *testing.T) {
 	srv, cfgPath := newUpdateProviderServer(t)
 
 	w := putProviderJSON(srv, "upd-prov", map[string]string{
-		"name":     "My Production Key",
-		"base_url": "https://new.example.com/v1",
+		"base_url": "  https://new.example.com/v1  ",
 	})
 	if w.Code != http.StatusOK {
 		t.Fatalf("PUT provider failed: %d %s", w.Code, w.Body.String())
@@ -72,7 +70,6 @@ func TestUpdateProviderHandlerFullUpdate(t *testing.T) {
 	var resp struct {
 		Status   string `json:"status"`
 		Provider string `json:"provider"`
-		Name     string `json:"name"`
 		BaseURL  string `json:"base_url"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
@@ -80,9 +77,6 @@ func TestUpdateProviderHandlerFullUpdate(t *testing.T) {
 	}
 	if resp.Status != "ok" || resp.Provider != "upd-prov" {
 		t.Errorf("response = %+v, want status=ok provider=upd-prov", resp)
-	}
-	if resp.Name != "My Production Key" {
-		t.Errorf("response name = %q, want %q", resp.Name, "My Production Key")
 	}
 	if resp.BaseURL != "https://new.example.com/v1" {
 		t.Errorf("response base_url = %q", resp.BaseURL)
@@ -93,57 +87,55 @@ func TestUpdateProviderHandlerFullUpdate(t *testing.T) {
 	if prov == nil {
 		t.Fatal("provider missing from config.yaml after update")
 	}
-	if prov.Name != "My Production Key" {
-		t.Errorf("saved name = %q, want %q", prov.Name, "My Production Key")
-	}
 	if prov.BaseURL != "https://new.example.com/v1" {
 		t.Errorf("saved base_url = %q, want %q", prov.BaseURL, "https://new.example.com/v1")
 	}
 	if prov.ID != "upd-prov" || prov.APIKey != "sk-test" {
 		t.Errorf("update clobbered immutable/other fields: %+v", prov)
 	}
-}
 
-func TestUpdateProviderHandlerPartialNameOnly(t *testing.T) {
-	srv, cfgPath := newUpdateProviderServer(t)
-
-	// Only name is provided: base_url must remain untouched.
-	w := putProviderJSON(srv, "upd-prov", map[string]string{"name": "  Trimmed Name  "})
-	if w.Code != http.StatusOK {
-		t.Fatalf("PUT provider (name only) failed: %d %s", w.Code, w.Body.String())
+	// The response must not carry a retired display-name field.
+	var rawResp map[string]interface{}
+	if err := json.Unmarshal(w.Body.Bytes(), &rawResp); err != nil {
+		t.Fatalf("decode raw response: %v", err)
 	}
-	var resp struct {
-		Name    string `json:"name"`
-		BaseURL string `json:"base_url"`
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("decode response: %v", err)
-	}
-	if resp.Name != "Trimmed Name" {
-		t.Errorf("response name = %q, want trimmed %q", resp.Name, "Trimmed Name")
-	}
-	if resp.BaseURL != "https://old.example.com/v1" {
-		t.Errorf("response base_url = %q, want unchanged %q", resp.BaseURL, "https://old.example.com/v1")
-	}
-
-	prov := loadProviderFromPath(t, cfgPath, "upd-prov")
-	if prov == nil {
-		t.Fatal("provider missing from config.yaml")
-	}
-	if prov.Name != "Trimmed Name" {
-		t.Errorf("saved name = %q, want trimmed %q", prov.Name, "Trimmed Name")
-	}
-	if prov.BaseURL != "https://old.example.com/v1" {
-		t.Errorf("saved base_url changed to %q", prov.BaseURL)
+	if _, ok := rawResp["name"]; ok {
+		t.Errorf("update response unexpectedly includes name: %s", w.Body.String())
 	}
 }
 
 func TestUpdateProviderHandlerUnknownProvider(t *testing.T) {
 	srv, _ := newUpdateProviderServer(t)
 
-	w := putProviderJSON(srv, "no-such-prov", map[string]string{"name": "x"})
+	w := putProviderJSON(srv, "no-such-prov", map[string]string{"base_url": "https://new.example.com/v1"})
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("unknown provider: got %d, want 404 (body: %s)", w.Code, w.Body.String())
+	}
+}
+
+func TestUpdateProviderHandlerRejectsMissingOrEmptyBaseURL(t *testing.T) {
+	srv, cfgPath := newUpdateProviderServer(t)
+
+	for _, body := range []map[string]interface{}{
+		{},
+		{"base_url": ""},
+		{"base_url": "   "},
+	} {
+		w := putProviderJSON(srv, "upd-prov", body)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("body %v: got %d, want 400 (body: %s)", body, w.Code, w.Body.String())
+		}
+		var resp map[string]interface{}
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode error body: %v", err)
+		}
+		if resp["status"] != "error" {
+			t.Errorf("error body = %+v, want status=error", resp)
+		}
+	}
+	prov := loadProviderFromPath(t, cfgPath, "upd-prov")
+	if prov == nil || prov.BaseURL != "https://old.example.com/v1" {
+		t.Errorf("config mutated by rejected updates: %+v", prov)
 	}
 }
 
@@ -180,126 +172,8 @@ func TestUpdateProviderHandlerInvalidBaseURL(t *testing.T) {
 	}
 }
 
-func TestUpdateProviderHandlerNameLengthAndClear(t *testing.T) {
-	srv, cfgPath := newUpdateProviderServer(t)
-
-	// Overlong name rejected with 400.
-	long := strings.Repeat("a", 101)
-	w := putProviderJSON(srv, "upd-prov", map[string]string{"name": long})
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("overlong name: got %d, want 400", w.Code)
-	}
-
-	// Explicit empty string clears the display name.
-	w = putProviderJSON(srv, "upd-prov", map[string]string{"name": "Temp Name"})
-	if w.Code != http.StatusOK {
-		t.Fatalf("set name failed: %d %s", w.Code, w.Body.String())
-	}
-	w = putProviderJSON(srv, "upd-prov", map[string]interface{}{"name": ""})
-	if w.Code != http.StatusOK {
-		t.Fatalf("clear name failed: %d %s", w.Code, w.Body.String())
-	}
-	prov := loadProviderFromPath(t, cfgPath, "upd-prov")
-	if prov == nil || prov.Name != "" {
-		t.Errorf("name not cleared: %+v", prov)
-	}
-}
-
-func TestUpdateProviderTopologyLabelUsesName(t *testing.T) {
+func TestTopologyLabelUsesProviderID(t *testing.T) {
 	srv, _ := newUpdateProviderServer(t)
-
-	w := putProviderJSON(srv, "upd-prov", map[string]string{"name": "Shown Label"})
-	if w.Code != http.StatusOK {
-		t.Fatalf("PUT provider failed: %d %s", w.Code, w.Body.String())
-	}
-
-	req := httptest.NewRequest(http.MethodGet, "/api/topology", nil)
-	rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /api/topology failed: %d %s", rec.Code, rec.Body.String())
-	}
-	var topo struct {
-		Nodes []struct {
-			ID      string                 `json:"id"`
-			Label   string                 `json:"label"`
-			Type    string                 `json:"type"`
-			Details map[string]interface{} `json:"details"`
-		} `json:"nodes"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &topo); err != nil {
-		t.Fatalf("decode topology: %v", err)
-	}
-	for _, n := range topo.Nodes {
-		if n.ID == "upd-prov" && n.Type == "provider" {
-			if n.Label != "Shown Label" {
-				t.Errorf("topology label = %q, want %q", n.Label, "Shown Label")
-			}
-			if n.Details["name"] != "Shown Label" {
-				t.Errorf("topology details.name = %v, want %q", n.Details["name"], "Shown Label")
-			}
-			return
-		}
-	}
-	t.Fatal("provider node upd-prov missing from topology")
-}
-
-func TestUpdateProviderHandlerEmptyBodyIsNoop(t *testing.T) {
-	srv, cfgPath := newUpdateProviderServer(t)
-
-	w := putProviderJSON(srv, "upd-prov", map[string]string{})
-	if w.Code != http.StatusOK {
-		t.Fatalf("noop PUT failed: %d %s", w.Code, w.Body.String())
-	}
-	prov := loadProviderFromPath(t, cfgPath, "upd-prov")
-	if prov == nil || prov.Name != "" || prov.BaseURL != "https://old.example.com/v1" {
-		t.Errorf("noop PUT changed config: %+v", prov)
-	}
-}
-
-func TestUpdateProviderHandlerRejectsControlCharsInName(t *testing.T) {
-	srv, cfgPath := newUpdateProviderServer(t)
-
-	for _, name := range []string{"bad\x00name", "line\nbreak", "tab\there", "del\x7f"} {
-		w := putProviderJSON(srv, "upd-prov", map[string]string{"name": name})
-		if w.Code != http.StatusBadRequest {
-			t.Fatalf("name %q: got %d, want 400 (body: %s)", name, w.Code, w.Body.String())
-		}
-	}
-	prov := loadProviderFromPath(t, cfgPath, "upd-prov")
-	if prov == nil || prov.Name != "" {
-		t.Errorf("config mutated by rejected names: %+v", prov)
-	}
-}
-
-func TestUpdateProviderHandlerMultibyteNameLengthBoundary(t *testing.T) {
-	srv, cfgPath := newUpdateProviderServer(t)
-
-	// 101 CJK runes (>100 bytes too) rejected.
-	over := strings.Repeat("名", 101)
-	if w := putProviderJSON(srv, "upd-prov", map[string]string{"name": over}); w.Code != http.StatusBadRequest {
-		t.Fatalf("101 runes: got %d, want 400 (body: %s)", w.Code, w.Body.String())
-	}
-	// Exactly 100 CJK runes accepted (303 bytes, rune-counted not byte-counted).
-	exact := strings.Repeat("名", 100)
-	if w := putProviderJSON(srv, "upd-prov", map[string]string{"name": exact}); w.Code != http.StatusOK {
-		t.Fatalf("100 runes: got %d, want 200 (body: %s)", w.Code, w.Body.String())
-	}
-	prov := loadProviderFromPath(t, cfgPath, "upd-prov")
-	if prov == nil || prov.Name != exact {
-		t.Errorf("saved name len(runes)=%d, want 100", len([]rune(prov.Name)))
-	}
-}
-
-func TestUpdateProviderTopologyLabelFallsBackAfterClear(t *testing.T) {
-	srv, _ := newUpdateProviderServer(t)
-
-	if w := putProviderJSON(srv, "upd-prov", map[string]string{"name": "Temp"}); w.Code != http.StatusOK {
-		t.Fatalf("set name failed: %d %s", w.Code, w.Body.String())
-	}
-	if w := putProviderJSON(srv, "upd-prov", map[string]string{"name": ""}); w.Code != http.StatusOK {
-		t.Fatalf("clear name failed: %d %s", w.Code, w.Body.String())
-	}
 
 	req := httptest.NewRequest(http.MethodGet, "/api/topology", nil)
 	rec := httptest.NewRecorder()
@@ -321,15 +195,38 @@ func TestUpdateProviderTopologyLabelFallsBackAfterClear(t *testing.T) {
 	for _, n := range topo.Nodes {
 		if n.ID == "upd-prov" && n.Type == "provider" {
 			if n.Label != "upd-prov" {
-				t.Errorf("topology label after clear = %q, want fallback %q", n.Label, "upd-prov")
+				t.Errorf("topology label = %q, want provider id %q", n.Label, "upd-prov")
 			}
-			if n.Details["name"] != "" {
-				t.Errorf("topology details.name after clear = %v, want empty", n.Details["name"])
+			if _, ok := n.Details["name"]; ok {
+				t.Errorf("topology details unexpectedly includes name: %v", n.Details)
 			}
 			return
 		}
 	}
 	t.Fatal("provider node upd-prov missing from topology")
+}
+
+func TestAPIStatusProvidersOmitName(t *testing.T) {
+	srv, _ := newUpdateProviderServer(t)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/status failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		Providers []map[string]interface{} `json:"providers"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode status: %v", err)
+	}
+	if len(payload.Providers) != 1 || payload.Providers[0]["id"] != "upd-prov" {
+		t.Fatalf("unexpected providers payload: %s", rec.Body.String())
+	}
+	if _, ok := payload.Providers[0]["name"]; ok {
+		t.Errorf("status providers[].name should be removed: %s", rec.Body.String())
+	}
 }
 
 func TestUpdateProviderHandlerUserinfoSSRFHost(t *testing.T) {

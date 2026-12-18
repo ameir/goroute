@@ -75,7 +75,7 @@ type cloneResponse struct {
 	Status      string `json:"status"`
 	Provider    string `json:"provider"`
 	ClonedFrom  string `json:"cloned_from"`
-	Name        string `json:"name"`
+	BaseURL     string `json:"base_url"`
 	SyncedCount int    `json:"synced_count"`
 	AddedCount  int    `json:"added_count"`
 	PrunedCount int    `json:"pruned_count"`
@@ -101,7 +101,6 @@ func TestCloneProviderCopiesFieldsAccountsAndHeaders(t *testing.T) {
 	})
 	src := config.ProviderConfig{
 		ID:           "src",
-		Name:         "Source Provider",
 		Type:         "openai",
 		BaseURL:      up.URL,
 		APIKey:       "sk-provider-key",
@@ -124,8 +123,8 @@ func TestCloneProviderCopiesFieldsAccountsAndHeaders(t *testing.T) {
 	if resp.Status != "ok" || resp.Provider != "src-copy" || resp.ClonedFrom != "src" {
 		t.Fatalf("unexpected response: %+v", resp)
 	}
-	if resp.Name != "Source Provider (copy)" {
-		t.Errorf("clone name = %q, want %q", resp.Name, "Source Provider (copy)")
+	if resp.BaseURL != src.BaseURL {
+		t.Errorf("clone base_url = %q, want inherited %q", resp.BaseURL, src.BaseURL)
 	}
 	if resp.Message == "" || resp.Note == "" {
 		t.Errorf("expected message and standalone note in response: %+v", resp)
@@ -141,7 +140,7 @@ func TestCloneProviderCopiesFieldsAccountsAndHeaders(t *testing.T) {
 	if clone == nil {
 		t.Fatal("clone missing from config.yaml")
 	}
-	if clone.Name != "Source Provider (copy)" || clone.Type != src.Type || clone.BaseURL != src.BaseURL ||
+	if clone.Type != src.Type || clone.BaseURL != src.BaseURL ||
 		clone.APIKey != src.APIKey || clone.RefreshToken != src.RefreshToken || clone.ProfileARN != src.ProfileARN ||
 		clone.Strategy != src.Strategy {
 		t.Errorf("clone fields not copied: %+v", clone)
@@ -206,39 +205,74 @@ func TestCloneProviderDefaultIDDerivation(t *testing.T) {
 	}
 }
 
-func TestCloneProviderExplicitIDAndName(t *testing.T) {
-	up := modelsUpstream(t, "m1")
-	src := config.ProviderConfig{ID: "explicit-src", Name: "Old", Type: "openai", BaseURL: up.URL, APIKey: "k"}
+func TestCloneProviderExplicitIDAndBaseURLOverride(t *testing.T) {
+	srcUp := modelsUpstream(t, "m1")
+	overrideUp := modelsUpstream(t, "m1")
+	src := config.ProviderConfig{ID: "explicit-src", Type: "openai", BaseURL: srcUp.URL, APIKey: "k"}
 	srv, cfgPath := newCloneProviderServer(t, src)
 	t.Cleanup(func() { cleanupClonedProviderArtifacts(t, "my-clone") })
 
-	w := postCloneProvider(srv, "explicit-src", map[string]string{"new_id": "  my-clone  ", "name": "  Custom Name  "})
+	w := postCloneProvider(srv, "explicit-src", map[string]string{
+		"new_id":   "  my-clone  ",
+		"base_url": "  " + overrideUp.URL + "  ",
+	})
 	if w.Code != http.StatusOK {
 		t.Fatalf("explicit clone failed: %d %s", w.Code, w.Body.String())
 	}
 	resp := decodeCloneResponse(t, w)
-	if resp.Provider != "my-clone" || resp.ClonedFrom != "explicit-src" || resp.Name != "Custom Name" {
+	if resp.Provider != "my-clone" || resp.ClonedFrom != "explicit-src" {
 		t.Fatalf("unexpected response: %+v", resp)
 	}
+	if resp.BaseURL != overrideUp.URL {
+		t.Errorf("response base_url = %q, want override %q", resp.BaseURL, overrideUp.URL)
+	}
 	clone := loadProviderFromPath(t, cfgPath, "my-clone")
-	if clone == nil || clone.Name != "Custom Name" {
-		t.Fatalf("explicit clone not saved with trimmed name: %+v", clone)
+	if clone == nil {
+		t.Fatal("explicit clone missing from config")
+	}
+	if clone.BaseURL != overrideUp.URL {
+		t.Errorf("saved clone base_url = %q, want override %q", clone.BaseURL, overrideUp.URL)
+	}
+	if clone.BaseURL == src.BaseURL {
+		t.Errorf("clone base_url = %q, still equals source %q", clone.BaseURL, src.BaseURL)
+	}
+	// Source keeps its original URL.
+	orig := loadProviderFromPath(t, cfgPath, "explicit-src")
+	if orig == nil || orig.BaseURL != srcUp.URL {
+		t.Errorf("source base_url changed: %+v", orig)
+	}
+}
+
+func TestCloneProviderOmittedOrEmptyBaseURLInheritsSource(t *testing.T) {
+	up := modelsUpstream(t, "m1")
+	src := config.ProviderConfig{ID: "inherit-src", Type: "openai", BaseURL: up.URL, APIKey: "k"}
+	srv, cfgPath := newCloneProviderServer(t, src)
+	t.Cleanup(func() {
+		cleanupClonedProviderArtifacts(t, "inherit-src-copy")
+		cleanupClonedProviderArtifacts(t, "inherit-src-copy-2")
+	})
+
+	// Omitted base_url: inherits source.
+	w := postCloneProvider(srv, "inherit-src", map[string]string{"new_id": "inherit-src-copy"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("clone without base_url failed: %d %s", w.Code, w.Body.String())
+	}
+	if r := decodeCloneResponse(t, w); r.BaseURL != up.URL {
+		t.Errorf("omitted base_url response = %q, want source %q", r.BaseURL, up.URL)
+	}
+	clone := loadProviderFromPath(t, cfgPath, "inherit-src-copy")
+	if clone == nil || clone.BaseURL != up.URL {
+		t.Fatalf("omitted base_url clone = %+v, want inherited %q", clone, up.URL)
 	}
 
-	// Source without a display name gets an empty clone name by default.
-	up2 := modelsUpstream(t, "m1")
-	unnamed := config.ProviderConfig{ID: "unnamed-src", Type: "openai", BaseURL: up2.URL, APIKey: "k"}
-	srv2, cfgPath2 := newCloneProviderServer(t, unnamed)
-	t.Cleanup(func() { cleanupClonedProviderArtifacts(t, "unnamed-src-copy") })
-	w = postCloneProvider(srv2, "unnamed-src", nil)
+	// Explicit empty base_url: inherits source.
+	w = postCloneProvider(srv, "inherit-src", map[string]string{"new_id": "inherit-src-copy-2", "base_url": "   "})
 	if w.Code != http.StatusOK {
-		t.Fatalf("unnamed clone failed: %d %s", w.Code, w.Body.String())
+		t.Fatalf("clone with blank base_url failed: %d %s", w.Code, w.Body.String())
 	}
-	if r := decodeCloneResponse(t, w); r.Name != "" {
-		t.Errorf("unnamed clone default name = %q, want empty", r.Name)
-	}
-	if clone := loadProviderFromPath(t, cfgPath2, "unnamed-src-copy"); clone == nil {
-		t.Fatal("unnamed clone missing from config")
+	clone2 := loadProviderFromPath(t, cfgPath, "inherit-src-copy-2")
+	if clone2 == nil || clone2.BaseURL != up.URL {
+		t.Fatalf("blank base_url clone = %+v, want inherited %q", clone2, up.URL)
 	}
 }
 
@@ -274,14 +308,21 @@ func TestCloneProviderErrors(t *testing.T) {
 		}
 	}
 
-	// Invalid name -> 400.
-	w = postCloneProvider(srv, "err-src", map[string]string{"new_id": "err-copy", "name": "bad\nname"})
-	if w.Code != http.StatusBadRequest {
-		t.Errorf("control-char name: got %d, want 400 (body: %s)", w.Code, w.Body.String())
+	// Invalid base_url -> 400 and no clone created.
+	invalidURLs := []struct {
+		name string
+		raw  string
+	}{
+		{"not a url", "not-a-url"},
+		{"wrong scheme", "ftp://example.com/v1"},
+		{"empty host", "https://"},
+		{"ssrf metadata", "http://169.254.169.254/latest"},
 	}
-	w = postCloneProvider(srv, "err-src", map[string]string{"new_id": "err-copy", "name": strings.Repeat("n", 101)})
-	if w.Code != http.StatusBadRequest {
-		t.Errorf("overlong name: got %d, want 400 (body: %s)", w.Code, w.Body.String())
+	for _, tc := range invalidURLs {
+		w := postCloneProvider(srv, "err-src", map[string]string{"new_id": "err-copy", "base_url": tc.raw})
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("base_url %q: got %d, want 400 (body: %s)", tc.raw, w.Code, w.Body.String())
+		}
 	}
 
 	// Invalid JSON -> 400.
