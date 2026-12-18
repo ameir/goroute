@@ -317,18 +317,25 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 
 		// Command Code's documented provider API requires a session id on
 		// /provider/v1/chat/completions (GOAT/Pro/Max reject requests without
-		// one with 400 session_id_required). CommandCode-Session-Id is Command
-		// Code's own header and is checked first (see
-		// https://commandcode.ai/docs/provider#headers-accepted); x-session-id
-		// is only the OpenCode fallback a real CLI sends. For Command Code,
-		// forward the inbound OpenCode session id when present, else derive a
-		// stable one; never overwrite an explicitly configured p.headers value.
-		// Non-Command Code providers keep forwarding x-session-id as before.
+		// one with 400 session_id_required). Send both CommandCode-Session-Id
+		// (Command Code's own docs-preferred header, checked first — see
+		// https://commandcode.ai/docs/provider#headers-accepted) and x-session-id
+		// (the literal SESSION_ID constant the real CLI sends) with the same
+		// value. Forward the inbound OpenCode session id when present, else
+		// derive a stable one; never overwrite an explicitly configured
+		// p.headers value. Non-Command Code providers keep forwarding
+		// x-session-id as before.
 		if isCommandCodeProvider(p.id) {
-			if httpReq.Header.Get("CommandCode-Session-Id") == "" {
-				if sid := commandCodeChatSessionID(key, req); sid != "" {
-					httpReq.Header.Set("CommandCode-Session-Id", sid)
-				}
+			sid := httpReq.Header.Get("CommandCode-Session-Id")
+			if sid == "" {
+				sid = httpReq.Header.Get("x-session-id")
+			}
+			if sid == "" {
+				sid = commandCodeChatSessionID(key, req)
+			}
+			if sid != "" {
+				httpReq.Header.Set("CommandCode-Session-Id", sid)
+				httpReq.Header.Set("x-session-id", sid)
 			}
 		} else if httpReq.Header.Get("x-session-id") == "" {
 			if sid := strings.TrimSpace(req.SessionID); sid != "" {

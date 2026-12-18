@@ -31,7 +31,7 @@ const CommandCodeOAuthTimeout = commandCodeOAuthTimeout
 // CommandCodeProviderHeaders returns the client-identity headers the official
 // Command Code CLI sends on every upstream request. The 1.54.2 provider API
 // surface version here is intentionally independent of the alpha CLI floor
-// (CommandCodeVersion = 1.96.2 in commandcode_validate.go, used on
+// (CommandCodeVersion = 1.100.0 in commandcode_validate.go, used on
 // /alpha/generate); do not unify or bump the wrong one.
 func CommandCodeProviderHeaders() map[string]string {
 	return map[string]string{

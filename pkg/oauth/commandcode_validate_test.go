@@ -44,7 +44,8 @@ func TestCommandCodeValidateChat401(t *testing.T) {
 // TestCommandCodeValidateAlphaFallback: a 403 on chat (Go plan) falls back to
 // /alpha/generate with CLI headers + session id; 200 there passes.
 func TestCommandCodeValidateAlphaFallback(t *testing.T) {
-	var alphaAuth, alphaSession, alphaVer, alphaPath, alphaUA string
+	var alphaPath string
+	var alphaHeaders http.Header
 	var alphaBody map[string]interface{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -52,10 +53,7 @@ func TestCommandCodeValidateAlphaFallback(t *testing.T) {
 			w.WriteHeader(http.StatusForbidden) // Go plan: no provider API access
 		case "/alpha/generate":
 			alphaPath = r.URL.Path
-			alphaAuth = r.Header.Get("Authorization")
-			alphaSession = r.Header.Get("CommandCode-Session-Id")
-			alphaVer = r.Header.Get("x-command-code-version")
-			alphaUA = r.Header.Get("User-Agent")
+			alphaHeaders = r.Header.Clone()
 			json.NewDecoder(r.Body).Decode(&alphaBody)
 			w.WriteHeader(http.StatusOK)
 		default:
@@ -70,19 +68,27 @@ func TestCommandCodeValidateAlphaFallback(t *testing.T) {
 	if alphaPath != "/alpha/generate" {
 		t.Errorf("did not fall back to /alpha/generate")
 	}
-	if alphaVer == "" || alphaSession == "" || !strings.HasPrefix(alphaAuth, "Bearer ") {
-		t.Errorf("missing CLI headers: auth=%q session=%q ver=%q", alphaAuth, alphaSession, alphaVer)
+	alphaAuth := alphaHeaders.Get("Authorization")
+	alphaVer := alphaHeaders.Get("x-command-code-version")
+	if alphaVer == "" || !strings.HasPrefix(alphaAuth, "Bearer ") {
+		t.Errorf("missing CLI headers: auth=%q ver=%q", alphaAuth, alphaVer)
 	}
-	// Regression pin: /alpha/generate returns 403 unless BOTH the CLI version
-	// is >= 1.96.0 AND User-Agent is exactly "cli".
-	if alphaVer != "1.96.2" {
-		t.Errorf("alpha x-command-code-version=%q, want 1.96.2", alphaVer)
+	// CLI 1.100.0 fingerprint: both session headers present, same value.
+	ccSid, ocSid := alphaHeaders.Get("CommandCode-Session-Id"), alphaHeaders.Get("x-session-id")
+	if ccSid == "" || ocSid == "" || ccSid != ocSid {
+		t.Errorf("session headers must both be present and equal: CommandCode-Session-Id=%q x-session-id=%q", ccSid, ocSid)
 	}
-	if alphaUA != "cli" {
-		t.Errorf("alpha User-Agent=%q, want %q", alphaUA, "cli")
+	if alphaVer != "1.100.0" {
+		t.Errorf("alpha x-command-code-version=%q, want 1.100.0", alphaVer)
 	}
-	if tid, _ := alphaBody["threadId"].(string); tid != alphaSession {
-		t.Errorf("envelope threadId %q != CommandCode-Session-Id %q", tid, alphaSession)
+	if v := alphaHeaders.Get("User-Agent"); v != "cli" {
+		t.Errorf("alpha User-Agent=%q, want %q", v, "cli")
+	}
+	if v := alphaHeaders.Get("x-co-flag"); v != "" {
+		t.Errorf("alpha x-co-flag=%q, want absent", v)
+	}
+	if tid, _ := alphaBody["threadId"].(string); tid != ccSid {
+		t.Errorf("envelope threadId %q != CommandCode-Session-Id %q", tid, ccSid)
 	}
 }
 

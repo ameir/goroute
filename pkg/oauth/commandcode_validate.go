@@ -13,21 +13,21 @@ import (
 )
 
 // CommandCodeVersion is the CLI version stamped on /alpha/generate and probe
-// requests, matching the official CLI (see OmniRoute buildCommandCodeCliHeaders).
-// The gateway rejects versions below 1.96.0 with 403 upgrade_required, and
-// additionally requires User-Agent: cli (see CommandCodeCLIHeaders). Keep in
+// requests, matching the current official CLI (1.100.0, from cli.mjs; the
+// 1.96.0 floor below is the gateway's rule, not the current stamp). Keep in
 // sync with commandCodeVersion in pkg/providers/openai/commandcode_alpha.go.
-const CommandCodeVersion = "1.96.2"
+const CommandCodeVersion = "1.100.0"
 
 // CommandCodeZDRHeader enables per-connection zero data retention when set to "1".
 const CommandCodeZDRHeader = "x-cmd-zdr"
 
-// CommandCodeCLIHeaders returns the CLI-mimic headers the /alpha/generate
-// fallback and the API-key probe send. The documented chat endpoint
-// (/provider/v1/chat/completions) sends none of these.
-// CommandCode-Session-Id is Command Code's own session header and is checked
-// first (see https://commandcode.ai/docs/provider#headers-accepted). x-session-id
-// is only the OpenCode fallback; do not use it for Command Code requests.
+// CommandCode-Session-Id and x-session-id both carry the same session value:
+// CommandCode-Session-Id is Command Code's own docs-preferred header (checked
+// first, see https://commandcode.ai/docs/provider#headers-accepted), while
+// x-session-id is the literal SESSION_ID constant sent by the real CLI (Xw in
+// ~/.local/lib/node_modules/command-code/dist/cli.mjs). No x-co-flag in 1.100.0.
+// x-project-slug is a fixed "pi-cc" identity here; the real CLI uses the cwd
+// name, which we deliberately do not mimic to avoid per-machine churn.
 func CommandCodeCLIHeaders(apiKey, sessionID string) map[string]string {
 	return map[string]string{
 		"Content-Type":           "application/json",
@@ -38,15 +38,15 @@ func CommandCodeCLIHeaders(apiKey, sessionID string) map[string]string {
 		"x-cli-surface":          "cli",
 		"x-project-slug":         "pi-cc",
 		"x-taste-learning":       "false",
-		"x-co-flag":              "false",
+		"x-session-id":           sessionID,
 		"CommandCode-Session-Id": sessionID,
 	}
 }
 
 // CommandCodeSessionID derives the conversation-stable id sent as both
-// CommandCode-Session-Id and the envelope threadId on the CLI path. Same conversation and
-// same tenant key ⇒ same id. When there is nothing to key on, a random UUID is
-// minted by the caller.
+// x-session-id and CommandCode-Session-Id, and as the envelope threadId on the
+// CLI path. Same conversation and same tenant key ⇒ same id. When there is
+// nothing to key on, a random UUID is minted by the caller.
 func CommandCodeSessionID(tenantKey, system string, messages []interface{}) string {
 	firstUser := ""
 	for _, m := range messages {

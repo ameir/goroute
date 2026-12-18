@@ -16,7 +16,8 @@ import (
 // TestCommandCodeAlphaFallback exercises the 403-on-chat → /alpha/generate
 // fallback: the alpha SSE events must be translated into OpenAI chat chunks.
 func TestCommandCodeAlphaFallback(t *testing.T) {
-	var alphaPath, sessionID, alphaVer, alphaUA string
+	var alphaPath string
+	var alphaHeaders http.Header
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/provider/v1/chat/completions":
@@ -24,9 +25,7 @@ func TestCommandCodeAlphaFallback(t *testing.T) {
 			w.WriteHeader(http.StatusForbidden)
 		case "/alpha/generate":
 			alphaPath = r.URL.Path
-			sessionID = r.Header.Get("CommandCode-Session-Id")
-			alphaVer = r.Header.Get("x-command-code-version")
-			alphaUA = r.Header.Get("User-Agent")
+			alphaHeaders = r.Header.Clone()
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
 			io.WriteString(w, "data: {\"type\":\"text-delta\",\"text\":\"Hel\"}\n\n")
@@ -58,17 +57,37 @@ func TestCommandCodeAlphaFallback(t *testing.T) {
 	if alphaPath != "/alpha/generate" {
 		t.Errorf("did not fall back to /alpha/generate (path=%q)", alphaPath)
 	}
-	if sessionID == "" {
-		t.Errorf("alpha request missing CommandCode-Session-Id")
+	// CLI 1.100.0 fingerprint: both session headers carry the same value; the
+	// CLI sends x-session-id (its SESSION_ID constant) while Command Code's
+	// docs prefer CommandCode-Session-Id (checked first).
+	ccSid := alphaHeaders.Get("CommandCode-Session-Id")
+	ocSid := alphaHeaders.Get("x-session-id")
+	if ccSid == "" || ocSid == "" || ccSid != ocSid {
+		t.Errorf("session headers must both be present and equal: CommandCode-Session-Id=%q x-session-id=%q", ccSid, ocSid)
 	}
-	// Regression pin: /alpha/generate returns 403 unless BOTH the CLI version
-	// is >= 1.96.0 AND User-Agent is exactly "cli" (Go's default
-	// Go-http-client/1.1 UA gets FORBIDDEN on Go plans).
-	if alphaVer != "1.96.2" {
-		t.Errorf("alpha x-command-code-version=%q, want 1.96.2", alphaVer)
+	if v := alphaHeaders.Get("x-command-code-version"); v != "1.100.0" {
+		t.Errorf("alpha x-command-code-version=%q, want 1.100.0", v)
 	}
-	if alphaUA != "cli" {
-		t.Errorf("alpha User-Agent=%q, want %q", alphaUA, "cli")
+	if v := alphaHeaders.Get("User-Agent"); v != "cli" {
+		t.Errorf("alpha User-Agent=%q, want %q", v, "cli")
+	}
+	if v := alphaHeaders.Get("x-cli-surface"); v != "cli" {
+		t.Errorf("alpha x-cli-surface=%q, want %q", v, "cli")
+	}
+	if v := alphaHeaders.Get("x-cli-environment"); v != "production" {
+		t.Errorf("alpha x-cli-environment=%q, want %q", v, "production")
+	}
+	if v := alphaHeaders.Get("x-project-slug"); v != "pi-cc" {
+		t.Errorf("alpha x-project-slug=%q, want %q", v, "pi-cc")
+	}
+	if v := alphaHeaders.Get("x-taste-learning"); v != "false" {
+		t.Errorf("alpha x-taste-learning=%q, want %q", v, "false")
+	}
+	if v := alphaHeaders.Get("x-co-flag"); v != "" {
+		t.Errorf("alpha x-co-flag=%q, want absent (CLI 1.100.0 sends no x-co-flag)", v)
+	}
+	if v := alphaHeaders.Get("x-cli-surface-version"); v != "" {
+		t.Errorf("alpha x-cli-surface-version=%q, want absent for surface cli", v)
 	}
 	if !strings.Contains(got, `"content":"Hel"`) || !strings.Contains(got, `"content":"lo"`) {
 		t.Errorf("alpha text-deltas not translated to content chunks: %s", got)

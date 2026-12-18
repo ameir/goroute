@@ -30,10 +30,12 @@ import (
 )
 
 // commandCodeVersion is the CLI version stamped on /alpha/generate requests.
-// The gateway rejects versions below 1.96.0 with 403 upgrade_required, and
-// additionally requires User-Agent: cli (see ccCLIHeaders). Keep in sync with
-// oauth.CommandCodeVersion in pkg/oauth/commandcode_validate.go.
-const commandCodeVersion = "1.96.2"
+// It is the current Command Code CLI version (1.100.0), kept in sync with
+// oauth.CommandCodeVersion in pkg/oauth/commandcode_validate.go. The gateway
+// rejects versions below 1.96.0 with 403 upgrade_required (a floor rule, not
+// the current stamp), and additionally requires User-Agent: cli (see
+// ccCLIHeaders).
+const commandCodeVersion = "1.100.0"
 
 // ccAlphaDebug enables per-event alpha stream logging (non-delta events:
 // start/tool-call/finish/error/unknown types with raw finishReason). Off by
@@ -55,8 +57,8 @@ func ccRandomUUID() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
-// ccSessionID derives the conversation-stable id sent as both the
-// CommandCode-Session-Id header and the envelope threadId. Same conversation +
+// ccSessionID derives the conversation-stable id sent as both x-session-id and
+// CommandCode-Session-Id, and as the envelope threadId. Same conversation +
 // tenant ⇒ same id.
 func ccSessionID(tenantKey, system string, messages []interface{}) string {
 	firstUser := ""
@@ -79,9 +81,13 @@ func ccSessionID(tenantKey, system string, messages []interface{}) string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
-// CommandCode-Session-Id is Command Code's own session header and is checked
-// first (see https://commandcode.ai/docs/provider#headers-accepted). x-session-id
-// is only the OpenCode fallback; do not use it for Command Code requests.
+// CommandCode-Session-Id and x-session-id both carry the same session value:
+// CommandCode-Session-Id is Command Code's own docs-preferred header (checked
+// first, see https://commandcode.ai/docs/provider#headers-accepted), while
+// x-session-id is the literal SESSION_ID constant sent by the real CLI (Xw in
+// ~/.local/lib/node_modules/command-code/dist/cli.mjs). No x-co-flag in 1.100.0.
+// x-project-slug is a fixed "pi-cc" identity here; the real CLI uses the cwd
+// name, which we deliberately do not mimic to avoid per-machine churn.
 func ccCLIHeaders(apiKey, sessionID string) map[string]string {
 	return map[string]string{
 		"Content-Type":           "application/json",
@@ -92,7 +98,7 @@ func ccCLIHeaders(apiKey, sessionID string) map[string]string {
 		"x-cli-surface":          "cli",
 		"x-project-slug":         "pi-cc",
 		"x-taste-learning":       "false",
-		"x-co-flag":              "false",
+		"x-session-id":           sessionID,
 		"CommandCode-Session-Id": sessionID,
 	}
 }
