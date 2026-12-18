@@ -56,14 +56,14 @@ func TestOpenAIProviderChatCompletion(t *testing.T) {
 }
 
 // TestCommandCodeChatSessionIDHeader pins that the documented
-// /provider/v1/chat/completions path sends both CommandCode-Session-Id and
-// x-session-id with the same value on every Command Code request (Command Code
-// rejects GOAT/Pro/Max requests without a session ID with 400
-// session_id_required). CommandCode-Session-Id is Command Code's docs-preferred
-// header, checked first; x-session-id is the literal SESSION_ID constant the
-// real 1.100.0 CLI sends (see https://commandcode.ai/docs/provider#headers-accepted).
-// Non-Command Code providers keep forwarding only x-session-id. Non-vacuity: on
-// HEAD without the header logic in ChatCompletion, every case below fails.
+// /provider/v1/chat/completions path sends only x-session-id with the right
+// value on every Command Code request (Command Code rejects GOAT/Pro/Max
+// requests without a session ID with 400 session_id_required). x-session-id is
+// the literal SESSION_ID constant the real 1.100.0 CLI sends; the official CLI
+// never sends CommandCode-Session-Id (zero matches in its cli.mjs), so every
+// case below also pins its absence. See
+// https://commandcode.ai/docs/provider#headers-accepted. Non-Command Code
+// providers keep forwarding only x-session-id.
 func TestCommandCodeChatSessionIDHeader(t *testing.T) {
 	const inbound = "opencode-session-abc"
 	const configured = "configured-session-xyz"
@@ -78,7 +78,7 @@ func TestCommandCodeChatSessionIDHeader(t *testing.T) {
 	}{
 		{"commandcode forwards inbound", "commandcode", inbound, nil, true, inbound},
 		{"commandcode derives when inbound absent", "commandcode", "", nil, true, ""},
-		{"commandcode keeps configured header", "commandcode", inbound, map[string]string{"CommandCode-Session-Id": configured}, true, configured},
+		{"commandcode keeps configured x-session-id", "commandcode", inbound, map[string]string{"x-session-id": configured}, true, configured},
 		{"command-code alias forwards inbound", "command-code", inbound, nil, true, inbound},
 		{"cmd alias forwards inbound", "cmd", inbound, nil, true, inbound},
 		{"non-commandcode keeps x-session-id", "test-provider", inbound, nil, false, inbound},
@@ -109,27 +109,28 @@ func TestCommandCodeChatSessionIDHeader(t *testing.T) {
 			}
 			body.Close()
 
-			ccSid, ocSid := gotHeaders.Get("CommandCode-Session-Id"), gotHeaders.Get("x-session-id")
+			// Regression pin: the official CLI sends only x-session-id, never
+			// CommandCode-Session-Id, on any path.
+			if v := gotHeaders.Get("CommandCode-Session-Id"); v != "" {
+				t.Fatalf("CommandCode-Session-Id=%q, want absent (official CLI never sends it)", v)
+			}
+			ocSid := gotHeaders.Get("x-session-id")
 			if tc.commandCode {
-				if ccSid == "" || ocSid == "" || ccSid != ocSid {
-					t.Fatalf("both session headers must be present and equal: CommandCode-Session-Id=%q x-session-id=%q", ccSid, ocSid)
+				if ocSid == "" {
+					t.Fatal("x-session-id must be present")
 				}
 				if v := gotHeaders.Get("x-co-flag"); v != "" {
 					t.Fatalf("x-co-flag=%q, want absent", v)
 				}
 				// For derived cases the value must be non-empty; for inbound/configured
 				// cases it must match exactly (no overwrite of explicit values).
-				if tc.want != "" && ccSid != tc.want {
-					t.Fatalf("CommandCode-Session-Id=%q, want %q", ccSid, tc.want)
+				if tc.want != "" && ocSid != tc.want {
+					t.Fatalf("x-session-id=%q, want %q", ocSid, tc.want)
 				}
 				return
 			}
-			// Non-Command Code: only x-session-id, no CommandCode-Session-Id.
 			if ocSid != tc.want {
 				t.Fatalf("x-session-id=%q, want %q", ocSid, tc.want)
-			}
-			if ccSid != "" {
-				t.Fatalf("CommandCode-Session-Id=%q, want absent for non-commandcode", ccSid)
 			}
 		})
 	}

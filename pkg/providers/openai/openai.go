@@ -317,24 +317,20 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatReques
 
 		// Command Code's documented provider API requires a session id on
 		// /provider/v1/chat/completions (GOAT/Pro/Max reject requests without
-		// one with 400 session_id_required). Send both CommandCode-Session-Id
-		// (Command Code's own docs-preferred header, checked first — see
-		// https://commandcode.ai/docs/provider#headers-accepted) and x-session-id
-		// (the literal SESSION_ID constant the real CLI sends) with the same
-		// value. Forward the inbound OpenCode session id when present, else
-		// derive a stable one; never overwrite an explicitly configured
-		// p.headers value. Non-Command Code providers keep forwarding
-		// x-session-id as before.
+		// one with 400 session_id_required). Send only x-session-id, the
+		// literal SESSION_ID constant of the real CLI 1.100.0; the official CLI
+		// does not send CommandCode-Session-Id (zero matches in cli.mjs), so we
+		// do not either. Resolve it from an explicitly configured p.headers
+		// x-session-id first (never overwrite it), else from the inbound
+		// OpenCode session id, else derive a stable one. Non-Command Code
+		// providers keep forwarding only x-session-id as before.
+		// See https://commandcode.ai/docs/provider#headers-accepted.
 		if isCommandCodeProvider(p.id) {
-			sid := httpReq.Header.Get("CommandCode-Session-Id")
-			if sid == "" {
-				sid = httpReq.Header.Get("x-session-id")
-			}
+			sid := httpReq.Header.Get("x-session-id")
 			if sid == "" {
 				sid = commandCodeChatSessionID(key, req)
 			}
 			if sid != "" {
-				httpReq.Header.Set("CommandCode-Session-Id", sid)
 				httpReq.Header.Set("x-session-id", sid)
 			}
 		} else if httpReq.Header.Get("x-session-id") == "" {
@@ -377,15 +373,17 @@ func (p *Provider) SupportsAnthropic() bool {
 	return p.id == "agentrouter" || strings.Contains(p.baseURL, "agentrouter.org")
 }
 
-// commandCodeChatSessionID resolves the CommandCode-Session-Id value for
-// Command Code's documented /provider/v1/chat/completions path. A genuine
-// OpenCode CLI request carries its own session id inbound (captured on
+// commandCodeChatSessionID resolves the x-session-id value for Command Code's
+// documented /provider/v1/chat/completions path. A genuine OpenCode CLI
+// request carries its own session id inbound (captured on
 // ChatRequest.SessionID by CaptureInboundHeaders); forward it unchanged so
 // Command Code sees the same conversation identity the CLI has. When no
-// inbound id exists, fall back to the same conversation-stable hash the
+// inbound id exists, fall back to the conversation-stable hash the
 // /alpha/generate path uses (tenant key + system text + messages), so the
-// header is always present and stable per conversation. This does not
-// redesign the alpha path's hash semantics.
+// header is always present and stable per conversation. These ids are UUID
+// hashes, not the CLI's random sess_<16hex> shape; that deviation is
+// deliberate so one conversation keeps a single identity across retries.
+// This does not redesign the alpha path's hash semantics.
 func commandCodeChatSessionID(apiKey string, req *providers.ChatRequest) string {
 	if sid := strings.TrimSpace(req.SessionID); sid != "" {
 		return sid

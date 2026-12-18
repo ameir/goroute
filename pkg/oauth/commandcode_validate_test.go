@@ -73,10 +73,16 @@ func TestCommandCodeValidateAlphaFallback(t *testing.T) {
 	if alphaVer == "" || !strings.HasPrefix(alphaAuth, "Bearer ") {
 		t.Errorf("missing CLI headers: auth=%q ver=%q", alphaAuth, alphaVer)
 	}
-	// CLI 1.100.0 fingerprint: both session headers present, same value.
-	ccSid, ocSid := alphaHeaders.Get("CommandCode-Session-Id"), alphaHeaders.Get("x-session-id")
-	if ccSid == "" || ocSid == "" || ccSid != ocSid {
-		t.Errorf("session headers must both be present and equal: CommandCode-Session-Id=%q x-session-id=%q", ccSid, ocSid)
+	// CLI 1.100.0 fingerprint: x-session-id (the CLI's literal SESSION_ID
+	// constant) is present and matches the envelope threadId.
+	// CommandCode-Session-Id is absent: the official CLI never sends it
+	// (zero matches in its cli.mjs).
+	ocSid := alphaHeaders.Get("x-session-id")
+	if ocSid == "" {
+		t.Errorf("alpha x-session-id must be present")
+	}
+	if v := alphaHeaders.Get("CommandCode-Session-Id"); v != "" {
+		t.Errorf("alpha CommandCode-Session-Id=%q, want absent (official CLI never sends it)", v)
 	}
 	if alphaVer != "1.100.0" {
 		t.Errorf("alpha x-command-code-version=%q, want 1.100.0", alphaVer)
@@ -84,11 +90,29 @@ func TestCommandCodeValidateAlphaFallback(t *testing.T) {
 	if v := alphaHeaders.Get("User-Agent"); v != "cli" {
 		t.Errorf("alpha User-Agent=%q, want %q", v, "cli")
 	}
+	// Pin the rest of the CLI header set here too, so drift between this
+	// helper and openai.ccCLIHeaders is caught (both should emit the same
+	// CLI 1.100.0 fingerprint on the alpha/probe paths).
+	if v := alphaHeaders.Get("x-cli-environment"); v != "production" {
+		t.Errorf("alpha x-cli-environment=%q, want %q", v, "production")
+	}
+	if v := alphaHeaders.Get("x-cli-surface"); v != "cli" {
+		t.Errorf("alpha x-cli-surface=%q, want %q", v, "cli")
+	}
+	if v := alphaHeaders.Get("x-project-slug"); v != "pi-cc" {
+		t.Errorf("alpha x-project-slug=%q, want %q", v, "pi-cc")
+	}
+	if v := alphaHeaders.Get("x-taste-learning"); v != "false" {
+		t.Errorf("alpha x-taste-learning=%q, want %q", v, "false")
+	}
 	if v := alphaHeaders.Get("x-co-flag"); v != "" {
 		t.Errorf("alpha x-co-flag=%q, want absent", v)
 	}
-	if tid, _ := alphaBody["threadId"].(string); tid != ccSid {
-		t.Errorf("envelope threadId %q != CommandCode-Session-Id %q", tid, ccSid)
+	if v := alphaHeaders.Get("x-cli-surface-version"); v != "" {
+		t.Errorf("alpha x-cli-surface-version=%q, want absent for surface cli", v)
+	}
+	if tid, _ := alphaBody["threadId"].(string); tid != ocSid {
+		t.Errorf("envelope threadId %q != x-session-id %q", tid, ocSid)
 	}
 }
 

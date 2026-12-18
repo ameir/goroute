@@ -21,13 +21,14 @@ const CommandCodeVersion = "1.100.0"
 // CommandCodeZDRHeader enables per-connection zero data retention when set to "1".
 const CommandCodeZDRHeader = "x-cmd-zdr"
 
-// CommandCode-Session-Id and x-session-id both carry the same session value:
-// CommandCode-Session-Id is Command Code's own docs-preferred header (checked
-// first, see https://commandcode.ai/docs/provider#headers-accepted), while
-// x-session-id is the literal SESSION_ID constant sent by the real CLI (Xw in
-// ~/.local/lib/node_modules/command-code/dist/cli.mjs). No x-co-flag in 1.100.0.
-// x-project-slug is a fixed "pi-cc" identity here; the real CLI uses the cwd
-// name, which we deliberately do not mimic to avoid per-machine churn.
+// x-session-id carries the session value: it is the literal SESSION_ID constant
+// of the real CLI (Xw in ~/.local/lib/node_modules/command-code/dist/cli.mjs,
+// version 1.100.0). CommandCode-Session-Id is NOT sent: grep of that CLI bundle
+// finds zero occurrences, so matching the CLI means omitting it entirely.
+// See https://commandcode.ai/docs/provider#headers-accepted for the provider
+// header docs. No x-co-flag in 1.100.0.
+// x-project-slug is a fixed "pi-cc" identity here; the real CLI slugifies the
+// full cwd path, which we deliberately do not mimic to avoid per-machine churn.
 func CommandCodeCLIHeaders(apiKey, sessionID string) map[string]string {
 	return map[string]string{
 		"Content-Type":           "application/json",
@@ -39,14 +40,15 @@ func CommandCodeCLIHeaders(apiKey, sessionID string) map[string]string {
 		"x-project-slug":         "pi-cc",
 		"x-taste-learning":       "false",
 		"x-session-id":           sessionID,
-		"CommandCode-Session-Id": sessionID,
 	}
 }
 
-// CommandCodeSessionID derives the conversation-stable id sent as both
-// x-session-id and CommandCode-Session-Id, and as the envelope threadId on the
-// CLI path. Same conversation and same tenant key ⇒ same id. When there is
-// nothing to key on, a random UUID is minted by the caller.
+// CommandCodeSessionID derives the conversation-stable id sent as x-session-id
+// and as the envelope threadId on the CLI path. Same conversation and same
+// tenant key ⇒ same id; when there is nothing to key on, a random UUID is
+// minted by the caller. These are UUID hashes, not the CLI's random
+// sess_<16hex> shape — that difference is deliberate so a conversation keeps
+// one identity across retries.
 func CommandCodeSessionID(tenantKey, system string, messages []interface{}) string {
 	firstUser := ""
 	for _, m := range messages {

@@ -18,6 +18,7 @@ import (
 func TestCommandCodeAlphaFallback(t *testing.T) {
 	var alphaPath string
 	var alphaHeaders http.Header
+	var alphaBody map[string]interface{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/provider/v1/chat/completions":
@@ -26,6 +27,7 @@ func TestCommandCodeAlphaFallback(t *testing.T) {
 		case "/alpha/generate":
 			alphaPath = r.URL.Path
 			alphaHeaders = r.Header.Clone()
+			json.NewDecoder(r.Body).Decode(&alphaBody)
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
 			io.WriteString(w, "data: {\"type\":\"text-delta\",\"text\":\"Hel\"}\n\n")
@@ -57,13 +59,19 @@ func TestCommandCodeAlphaFallback(t *testing.T) {
 	if alphaPath != "/alpha/generate" {
 		t.Errorf("did not fall back to /alpha/generate (path=%q)", alphaPath)
 	}
-	// CLI 1.100.0 fingerprint: both session headers carry the same value; the
-	// CLI sends x-session-id (its SESSION_ID constant) while Command Code's
-	// docs prefer CommandCode-Session-Id (checked first).
-	ccSid := alphaHeaders.Get("CommandCode-Session-Id")
+	// CLI 1.100.0 fingerprint: x-session-id (the CLI's literal SESSION_ID
+	// constant) is present, and equals the envelope threadId — both are set
+	// from the same derived sessionID. CommandCode-Session-Id is absent: the
+	// official CLI never sends it (zero matches in its cli.mjs).
 	ocSid := alphaHeaders.Get("x-session-id")
-	if ccSid == "" || ocSid == "" || ccSid != ocSid {
-		t.Errorf("session headers must both be present and equal: CommandCode-Session-Id=%q x-session-id=%q", ccSid, ocSid)
+	if ocSid == "" {
+		t.Errorf("alpha x-session-id must be present")
+	}
+	if v := alphaHeaders.Get("CommandCode-Session-Id"); v != "" {
+		t.Errorf("alpha CommandCode-Session-Id=%q, want absent (official CLI never sends it)", v)
+	}
+	if tid, _ := alphaBody["threadId"].(string); tid == "" || tid != ocSid {
+		t.Errorf("alpha envelope threadId=%q != x-session-id=%q", tid, ocSid)
 	}
 	if v := alphaHeaders.Get("x-command-code-version"); v != "1.100.0" {
 		t.Errorf("alpha x-command-code-version=%q, want 1.100.0", v)
