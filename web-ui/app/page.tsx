@@ -4161,7 +4161,7 @@ wire_api = "responses"`;
                         <td className="p-3.5 text-right">
                           <button
                             onClick={() => {
-                              setPlaygroundModel(item.model);
+                              setPlaygroundModel(item.id || (item.provider && item.model ? `${item.provider}/${item.model}` : item.model));
                               setActiveTab('playground');
                             }}
                             className="rounded-lg border border-slate-200 bg-slate-50 dark:border-slate-700 dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-2.5 py-1 font-mono text-[11px] font-medium text-rose-600 dark:text-rose-400 hover:bg-blue-100 "
