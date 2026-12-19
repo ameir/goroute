@@ -914,13 +914,13 @@ wire_api = "responses"`;
   };
 
   // Permalink state: wait until the first authenticated data fetch settles,
-  // then apply the query-string view state once (providers/combos are needed
-  // to validate the provider/combo parameters).
+  // then apply the path-based view state once (providers/combos are needed to
+  // validate the provider/combo segments).
   const initialUrlAppliedRef = useRef(false);
   const [urlReady, setUrlReady] = useState(false);
 
-  const applyDashboardLocation = (search: string, provList: Provider[], comboList: any[]) => {
-    const parsed = parseDashboardLocation(search);
+  const applyDashboardLocation = (pathname: string, search: string, provList: Provider[], comboList: any[]) => {
+    const parsed = parseDashboardLocation(pathname, search);
     let resolvedProvider: string | null = null;
     let resolvedCombo: string | null = null;
 
@@ -953,9 +953,10 @@ wire_api = "responses"`;
 
     setActiveTab(parsed.tab);
 
-    // Canonicalize the address bar (drop unknown/default params) without
-    // adding a history entry; URL changes from user navigation use pushState.
-    const canonical = buildDashboardLocation(window.location.pathname, parsed.tab, resolvedProvider, resolvedCombo);
+    // Canonicalize the address bar into the path form: drop unknown segments,
+    // strip legacy query params, and drop defaults, without adding a history
+    // entry. URL changes from user navigation use pushState instead.
+    const canonical = buildDashboardLocation(pathname, parsed.tab, resolvedProvider, resolvedCombo);
     if (canonical !== window.location.pathname + window.location.search) {
       window.history.replaceState({ tab: parsed.tab }, '', canonical);
     }
@@ -965,11 +966,11 @@ wire_api = "responses"`;
     if (!authChecked || authRequired || !initialDataLoaded) return;
     if (initialUrlAppliedRef.current) return;
     initialUrlAppliedRef.current = true;
-    applyDashboardLocation(window.location.search, providers, combos);
+    applyDashboardLocation(window.location.pathname, window.location.search, providers, combos);
     setUrlReady(true);
   }, [authChecked, authRequired, initialDataLoaded, providers, combos]);
 
-  // Keep the query string in sync with view state via pushState so Back and
+  // Keep the address bar in sync with view state via pushState so Back and
   // Forward navigate between tabs and provider/combo views.
   useEffect(() => {
     if (!urlReady) return;
@@ -984,14 +985,24 @@ wire_api = "responses"`;
   useEffect(() => {
     const onPopState = () => {
       if (!urlReady) return;
-      applyDashboardLocation(window.location.search, providers, combos);
+      applyDashboardLocation(window.location.pathname, window.location.search, providers, combos);
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, [urlReady, providers, combos]);
 
   const handleCopyLink = async () => {
-    const url = window.location.href;
+    // Copy the canonical path URL rather than the raw address bar: the state
+    // may have changed without the effect having flushed yet, and a legacy
+    // query link should still copy as a path.
+    const comboParam = showNewComboModal ? editingComboName : '';
+    const path = buildDashboardLocation(
+      window.location.pathname,
+      activeTab,
+      selectedProviderStudio,
+      comboParam
+    );
+    const url = `${window.location.origin}${path}`;
     try {
       if (navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(url);

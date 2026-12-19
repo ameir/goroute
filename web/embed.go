@@ -15,8 +15,10 @@ var content embed.FS
 
 // spaHandler serves the static export from dist and falls back to index.html
 // for extensionless GET/HEAD paths that do not map to a real file, so client
-// deep links (e.g. /?tab=providers&provider=opencode on any path) survive a
-// reload. Assets, files with extensions, and /_next/ keep the FileServer 404.
+// deep links survive a reload. Dashboard navigation is path-based, e.g.
+// /providers/opencode or /combos/salam, so those must resolve to index.html
+// and let the client router take over. Assets, files with extensions, and
+// /_next/ keep the FileServer 404.
 type spaHandler struct {
 	files     http.Handler
 	fsys      fs.FS

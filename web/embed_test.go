@@ -122,6 +122,38 @@ func TestSPAHandlerUnknownPathWithExtension404(t *testing.T) {
 	}
 }
 
+// TestSPAHandlerDashboardDeepPaths asserts the path-based dashboard routes are
+// served index.html so the client router can resolve them. These are the URLs
+// buildDashboardLocation emits, including percent-encoded ids and combo names.
+func TestSPAHandlerDashboardDeepPaths(t *testing.T) {
+	h := Handler()
+	index := readDistFile(t, "index.html")
+
+	for _, p := range []string{
+		"/providers/opencode",
+		"/providers/opencode/",
+		"/providers/nvidia",
+		"/combos/salam",
+		"/combos/salam/",
+		"/combos/my%20combo",
+		"/apikeys",
+		"/connect-wizard",
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		if rec.Code != http.StatusOK {
+			t.Errorf("GET %s status = %d, want 200", p, rec.Code)
+			continue
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/html") {
+			t.Errorf("GET %s Content-Type = %q, want text/html", p, ct)
+		}
+		if rec.Body.String() != index {
+			t.Errorf("GET %s did not serve index.html", p)
+		}
+	}
+}
+
 func TestSPAHandlerNonGetKeepsFileServerBehaviour(t *testing.T) {
 	h := Handler()
 	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete} {
