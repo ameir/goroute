@@ -2735,12 +2735,23 @@ func (s *Server) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeUpdateProviderError(w http.ResponseWriter, status int, msg string) {
+	writeJSONError(w, status, msg)
+}
+
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"status": "error",
 		"error":  msg,
 	})
+}
+
+// isSyntheticKeyAccount reports whether accID refers to the synthetic
+// "<providerID>-key" row that handleTopology adds for providers configured
+// with a provider-level API key and no real AccountConfig rows.
+func isSyntheticKeyAccount(p config.ProviderConfig, accID string) bool {
+	return len(p.Accounts) == 0 && p.APIKey != "" && accID == p.ID+"-key"
 }
 
 // maxCloneProviderAttempts bounds how many derived clone IDs are tried
@@ -3523,7 +3534,7 @@ func (s *Server) handleImportCopilot(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDeleteProvider(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	if id == "" {
-		http.Error(w, "provider id required", http.StatusBadRequest)
+		writeJSONError(w, http.StatusBadRequest, "provider id required")
 		return
 	}
 	cfgPath := s.configPath()
@@ -3533,7 +3544,7 @@ func (s *Server) handleDeleteProvider(w http.ResponseWriter, r *http.Request) {
 	}
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	var newProviders []config.ProviderConfig
@@ -3544,7 +3555,7 @@ func (s *Server) handleDeleteProvider(w http.ResponseWriter, r *http.Request) {
 	}
 	cfg.Providers = newProviders
 	if err := cfg.Save(cfgPath); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	_ = s.Reload()
@@ -3555,7 +3566,7 @@ func (s *Server) handleDeleteProvider(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAddAccount(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	if id == "" {
-		http.Error(w, "provider id required", http.StatusBadRequest)
+		writeJSONError(w, http.StatusBadRequest, "provider id required")
 		return
 	}
 	var req struct {
@@ -3574,7 +3585,7 @@ func (s *Server) handleAddAccount(w http.ResponseWriter, r *http.Request) {
 		SyncModels   bool              `json:"sync_models"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	accID := req.AccountID
@@ -3582,7 +3593,7 @@ func (s *Server) handleAddAccount(w http.ResponseWriter, r *http.Request) {
 		accID = req.ID
 	}
 	if accID == "" {
-		http.Error(w, "account_id is required", http.StatusBadRequest)
+		writeJSONError(w, http.StatusBadRequest, "account_id is required")
 		return
 	}
 	if req.Pool == "" {
@@ -3719,7 +3730,7 @@ func (s *Server) handleAddAccount(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := cfg.Save(cfgPath); err != nil {
-		http.Error(w, "save config failed: "+err.Error(), http.StatusInternalServerError)
+		writeJSONError(w, http.StatusInternalServerError, "save config failed: "+err.Error())
 		return
 	}
 
@@ -3762,7 +3773,7 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	accID := chi.URLParam(r, "accId")
 	if id == "" || accID == "" {
-		http.Error(w, "provider id and account id required", http.StatusBadRequest)
+		writeJSONError(w, http.StatusBadRequest, "provider id and account id required")
 		return
 	}
 
@@ -3776,7 +3787,7 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 		Weight       float64 `json:"weight"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -3787,13 +3798,17 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
-		http.Error(w, "failed to load config", http.StatusInternalServerError)
+		writeJSONError(w, http.StatusInternalServerError, "failed to load config")
 		return
 	}
 
 	found := false
 	for i, p := range cfg.Providers {
 		if p.ID == id {
+			if isSyntheticKeyAccount(p, accID) {
+				writeJSONError(w, http.StatusBadRequest, "provider-level key cannot be edited per account; edit the provider key instead")
+				return
+			}
 			for j, a := range p.Accounts {
 				if a.ID == accID {
 					if req.Pool != "" {
@@ -3826,12 +3841,12 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !found {
-		http.Error(w, "account not found", http.StatusNotFound)
+		writeJSONError(w, http.StatusNotFound, "account not found")
 		return
 	}
 
 	if err := cfg.Save(cfgPath); err != nil {
-		http.Error(w, fmt.Sprintf("failed to save config: %v", err), http.StatusInternalServerError)
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("failed to save config: %v", err))
 		return
 	}
 
@@ -3848,7 +3863,7 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	accId := chi.URLParam(r, "accId")
 	if id == "" || accId == "" {
-		http.Error(w, "provider id and account id required", http.StatusBadRequest)
+		writeJSONError(w, http.StatusBadRequest, "provider id and account id required")
 		return
 	}
 	cfgPath := s.configPath()
@@ -3858,23 +3873,34 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	found := false
 	for i, p := range cfg.Providers {
 		if p.ID == id {
+			if isSyntheticKeyAccount(p, accId) {
+				writeJSONError(w, http.StatusBadRequest, "provider-level key cannot be deleted per account; remove the provider instead")
+				return
+			}
 			var newAccounts []config.AccountConfig
 			for _, a := range p.Accounts {
-				if a.ID != accId {
-					newAccounts = append(newAccounts, a)
+				if a.ID == accId {
+					found = true
+					continue
 				}
+				newAccounts = append(newAccounts, a)
 			}
 			cfg.Providers[i].Accounts = newAccounts
 			break
 		}
 	}
+	if !found {
+		writeJSONError(w, http.StatusNotFound, "account not found")
+		return
+	}
 	if err := cfg.Save(cfgPath); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	pool.GlobalPool.RemoveAccount(id, accId)
@@ -3886,14 +3912,14 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleReorderAccounts(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	if id == "" {
-		http.Error(w, "provider id required", http.StatusBadRequest)
+		writeJSONError(w, http.StatusBadRequest, "provider id required")
 		return
 	}
 	var req struct {
 		AccountIDs []string `json:"account_ids"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -3904,7 +3930,7 @@ func (s *Server) handleReorderAccounts(w http.ResponseWriter, r *http.Request) {
 	}
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
@@ -3936,12 +3962,12 @@ func (s *Server) handleReorderAccounts(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !found {
-		http.Error(w, "provider not found", http.StatusNotFound)
+		writeJSONError(w, http.StatusNotFound, "provider not found")
 		return
 	}
 
 	if err := cfg.Save(cfgPath); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	_ = s.Reload()
@@ -3956,14 +3982,14 @@ func (s *Server) handleReorderAccounts(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSetProviderStrategy(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	if id == "" {
-		http.Error(w, "provider id required", http.StatusBadRequest)
+		writeJSONError(w, http.StatusBadRequest, "provider id required")
 		return
 	}
 	var req struct {
 		Strategy string `json:"strategy"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -3974,7 +4000,7 @@ func (s *Server) handleSetProviderStrategy(w http.ResponseWriter, r *http.Reques
 	}
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
@@ -3987,12 +4013,12 @@ func (s *Server) handleSetProviderStrategy(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	if !found {
-		http.Error(w, "provider not found", http.StatusNotFound)
+		writeJSONError(w, http.StatusNotFound, "provider not found")
 		return
 	}
 
 	if err := cfg.Save(cfgPath); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	_ = s.Reload()
@@ -4008,7 +4034,7 @@ func (s *Server) handleToggleAccount(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	accId := chi.URLParam(r, "accId")
 	if id == "" || accId == "" {
-		http.Error(w, "provider id and account id required", http.StatusBadRequest)
+		writeJSONError(w, http.StatusBadRequest, "provider id and account id required")
 		return
 	}
 
@@ -4024,7 +4050,7 @@ func (s *Server) handleToggleAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeJSONError(w, http.StatusInternalServerError, "failed to load config: "+err.Error())
 		return
 	}
 
@@ -4032,6 +4058,12 @@ func (s *Server) handleToggleAccount(w http.ResponseWriter, r *http.Request) {
 	found := false
 	for i, p := range cfg.Providers {
 		if p.ID == id {
+			// The synthetic "<providerID>-key" row represents a provider-level
+			// API key with no AccountConfig; it has no per-account disabled flag.
+			if isSyntheticKeyAccount(p, accId) {
+				writeJSONError(w, http.StatusBadRequest, "provider-level key cannot be toggled per account; disable the provider or edit its key")
+				return
+			}
 			for j, a := range p.Accounts {
 				if a.ID == accId {
 					found = true
@@ -4048,12 +4080,12 @@ func (s *Server) handleToggleAccount(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !found {
-		http.Error(w, "account not found", http.StatusNotFound)
+		writeJSONError(w, http.StatusNotFound, "account not found")
 		return
 	}
 
 	if err := cfg.Save(cfgPath); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeJSONError(w, http.StatusInternalServerError, "failed to save config: "+err.Error())
 		return
 	}
 	_ = s.Reload()
@@ -4069,7 +4101,7 @@ func (s *Server) handleToggleAccount(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleTestAllAccounts(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	if id == "" {
-		http.Error(w, "provider id required", http.StatusBadRequest)
+		writeJSONError(w, http.StatusBadRequest, "provider id required")
 		return
 	}
 
@@ -4080,7 +4112,7 @@ func (s *Server) handleTestAllAccounts(w http.ResponseWriter, r *http.Request) {
 	}
 	cfg, _ := config.Load(cfgPath)
 	if cfg == nil {
-		http.Error(w, "could not load config", http.StatusInternalServerError)
+		writeJSONError(w, http.StatusInternalServerError, "could not load config")
 		return
 	}
 
@@ -4168,7 +4200,7 @@ func (s *Server) handleTestAllAccounts(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleTestProvider(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	if id == "" {
-		http.Error(w, "provider id required", http.StatusBadRequest)
+		writeJSONError(w, http.StatusBadRequest, "provider id required")
 		return
 	}
 	p, ok := s.router.GetProvider(id)
@@ -4231,7 +4263,7 @@ func (s *Server) handleTestAccount(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	accId := chi.URLParam(r, "accId")
 	if id == "" || accId == "" {
-		http.Error(w, "provider id and account id required", http.StatusBadRequest)
+		writeJSONError(w, http.StatusBadRequest, "provider id and account id required")
 		return
 	}
 

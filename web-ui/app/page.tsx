@@ -87,6 +87,9 @@ interface Account {
   disabled?: boolean;
   weight?: number;
   has_token?: boolean;
+  /** Synthetic row for providers with a provider-level API key and no accounts. */
+  is_key?: boolean;
+  key_preview?: string;
 }
 
 interface Provider {
@@ -106,6 +109,19 @@ interface Provider {
 // Cap sync-failure detail in toasts: first 3 failed providers, each error truncated to 80 chars.
 const SYNC_FAILURE_DISPLAY_CAP = 3;
 const SYNC_FAILURE_ERROR_MAX = 80;
+
+// Read a response body as JSON without throwing on non-JSON error bodies
+// (e.g. a proxy's plain-text 502 or a legacy plain-text endpoint error):
+// fall back to { error: text } so callers can surface a readable message.
+async function readJsonResponse(res: Response): Promise<any> {
+  const text = await res.text();
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { error: text.trim() || `HTTP ${res.status}` };
+  }
+}
 
 function formatSyncFailures(results: any[] | undefined): string {
   const failed = (results ?? []).filter((r: any) => r?.status === 'error');
@@ -658,7 +674,7 @@ export default function GoRouteDashboard() {
           refresh_token: editAccountRefreshToken,
         }),
       });
-      const data = await res.json();
+      const data = await readJsonResponse(res);
       if (data.status === 'ok') {
         showToast(`Saved account ${editingAccount.account.id}`);
         setEditingAccount(null);
@@ -1060,7 +1076,7 @@ wire_api = "responses"`;
       const url = accountId
         ? `/api/providers/${providerId}/accounts/${accountId}/test`
         : `/api/providers/${providerId}/test`;
-      const res = await apiFetch(url, { method: 'POST' }).then(r => r.json());
+      const res = await readJsonResponse(await apiFetch(url, { method: 'POST' }));
       if (res.status === 'ok' || res.success) {
         showToast(`${providerId} latency: ${res.latency_ms || res.latencyMs || 22}ms`);
       } else {
@@ -1074,10 +1090,12 @@ wire_api = "responses"`;
 
   const handleToggleAccount = async (providerId: string, accountId: string) => {
     try {
-      const res = await apiFetch(`/api/providers/${providerId}/accounts/${accountId}/toggle`, { method: 'POST' }).then(r => r.json());
+      const res = await readJsonResponse(await apiFetch(`/api/providers/${providerId}/accounts/${accountId}/toggle`, { method: 'POST' }));
       if (res.status === 'ok') {
         showToast(`Account ${accountId} is now ${res.disabled ? 'Disabled' : 'Active'}`);
         fetchAllData();
+      } else {
+        showToast(`Toggle failed: ${res.error || 'Unknown error'}`);
       }
     } catch (e: any) {
       showToast(`Toggle failed: ${e.message}`);
@@ -1087,10 +1105,12 @@ wire_api = "responses"`;
   const handleDeleteAccount = async (providerId: string, accountId: string) => {
     if (!confirm(`Are you sure you want to delete account ${accountId}?`)) return;
     try {
-      const res = await apiFetch(`/api/providers/${providerId}/accounts/${accountId}`, { method: 'DELETE' }).then(r => r.json());
+      const res = await readJsonResponse(await apiFetch(`/api/providers/${providerId}/accounts/${accountId}`, { method: 'DELETE' }));
       if (res.status === 'ok' || res.ok) {
         showToast(`Account ${accountId} deleted`);
         fetchAllData();
+      } else {
+        showToast(`Delete failed: ${res.error || 'Unknown error'}`);
       }
     } catch (e: any) {
       showToast(`Delete failed: ${e.message}`);
@@ -1135,9 +1155,9 @@ wire_api = "responses"`;
     setTestingAllAccounts(true);
     showToast(`Testing all accounts for ${providerId}...`);
     try {
-      const res = await apiFetch(`/api/providers/${providerId}/test-all-accounts`, {
+      const res = await readJsonResponse(await apiFetch(`/api/providers/${providerId}/test-all-accounts`, {
         method: 'POST',
-      }).then(r => r.json());
+      }));
       if (res.results) {
         const latMap: Record<string, number | null> = {};
         for (const item of res.results) {
@@ -1152,6 +1172,8 @@ wire_api = "responses"`;
           total: res.total ?? res.results.length,
         });
         showToast(`Tested ${res.results.length} accounts: ${res.passed ?? res.results.length} active`);
+      } else if (res.error) {
+        showToast(`Test all failed: ${res.error}`);
       } else {
         showToast('All accounts tested');
       }
@@ -3582,6 +3604,7 @@ wire_api = "responses"`;
                         const isMasked = privacyMasks[acc.id] !== false; // default masked
                         const latency = accountLatencies[acc.id];
                         const isSelected = !!selectedAccounts[acc.id];
+                        const isKeyRow = !!acc.is_key; // synthetic provider-level key row: no per-account actions
 
                         return (
                           <div
@@ -3702,25 +3725,32 @@ wire_api = "responses"`;
                                 <span>{latency ? `${latency}ms` : 'Retest'}</span>
                               </button>
 
-                              {/* Token Short / Active Toggle */}
-                              <div className="flex items-center gap-2">
-                                <span className="font-mono text-[11px] font-semibold text-amber-600 dark:text-amber-400">
-                                  {acc.disabled ? 'Token Short' : 'Token Active'}
-                                </span>
-                                <button
-                                  type="button"
-                                  onClick={() => handleToggleAccount(studioProv.id, acc.id)}
-                                  className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-                                    acc.disabled ? 'bg-slate-300 dark:bg-slate-700' : 'bg-rose-600'
-                                  }`}
-                                >
-                                  <span
-                                    className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
-                                      acc.disabled ? 'translate-x-0' : 'translate-x-4'
+                              {/* Token Short / Active Toggle (provider-level key rows cannot be toggled per account) */}
+                              {!isKeyRow && (
+                                <div className="flex items-center gap-2">
+                                  <span className="font-mono text-[11px] font-semibold text-amber-600 dark:text-amber-400">
+                                    {acc.disabled ? 'Token Short' : 'Token Active'}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleAccount(studioProv.id, acc.id)}
+                                    className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                                      acc.disabled ? 'bg-slate-300 dark:bg-slate-700' : 'bg-rose-600'
                                     }`}
-                                  />
-                                </button>
-                              </div>
+                                  >
+                                    <span
+                                      className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                                        acc.disabled ? 'translate-x-0' : 'translate-x-4'
+                                      }`}
+                                    />
+                                  </button>
+                                </div>
+                              )}
+                              {isKeyRow && (
+                                <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[10px] text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400" title="Provider-level API key">
+                                  provider key
+                                </span>
+                              )}
 
                               <button
                                 type="button"
@@ -3731,14 +3761,16 @@ wire_api = "responses"`;
                                 <User className="h-3.5 w-3.5" />
                               </button>
 
-                              <button
-                                type="button"
-                                onClick={() => openEditAccountModal(studioProv.id, acc)}
-                                className="rounded-lg p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
-                                title="Edit account details"
-                              >
-                                <Edit3 className="h-3.5 w-3.5" />
-                              </button>
+                              {!isKeyRow && (
+                                <button
+                                  type="button"
+                                  onClick={() => openEditAccountModal(studioProv.id, acc)}
+                                  className="rounded-lg p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                                  title="Edit account details"
+                                >
+                                  <Edit3 className="h-3.5 w-3.5" />
+                                </button>
+                              )}
 
                               <button
                                 type="button"
@@ -3749,14 +3781,16 @@ wire_api = "responses"`;
                                 <Globe className="h-3.5 w-3.5" />
                               </button>
 
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteAccount(studioProv.id, acc.id)}
-                                className="rounded-lg p-1 text-slate-400 hover:text-rose-600 transition"
-                                title="Delete Connection"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
+                              {!isKeyRow && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteAccount(studioProv.id, acc.id)}
+                                  className="rounded-lg p-1 text-slate-400 hover:text-rose-600 transition"
+                                  title="Delete Connection"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              )}
                             </div>
                           </div>
                         );
