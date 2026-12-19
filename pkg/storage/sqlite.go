@@ -44,6 +44,23 @@ var (
 	initDBMu sync.Mutex
 )
 
+// sqliteDSN builds the modernc.org/sqlite DSN for dbPath with connection
+// pragmas applied to every pooled connection (including ones opened later):
+//   - busy_timeout(10000): wait up to 10s for the WAL write lock instead of
+//     returning SQLITE_BUSY immediately when another connection is writing.
+//   - journal_mode(WAL), synchronous(NORMAL), foreign_keys(ON): the same
+//     durability/integrity settings previously applied once at init.
+//   - _txlock=immediate: every transaction starts with BEGIN IMMEDIATE so
+//     read-then-write transactions take the write lock up front instead of
+//     upgrading late, which SQLite refuses to wait on.
+func sqliteDSN(dbPath string) string {
+	return dbPath + "?_pragma=busy_timeout(10000)" +
+		"&_pragma=journal_mode(WAL)" +
+		"&_pragma=synchronous(NORMAL)" +
+		"&_pragma=foreign_keys(ON)" +
+		"&_txlock=immediate"
+}
+
 // InitDB initializes SQLite storage in ~/.goroute/goroute.db
 func InitDB(dbPath string) (*DBStore, error) {
 	if dbPath == "" {
@@ -65,7 +82,16 @@ func InitDB(dbPath string) (*DBStore, error) {
 		dbPath = filepath.Join(dir, "goroute.db")
 	}
 
-	db, err := sql.Open("sqlite", dbPath)
+	// PRAGMAs are applied per connection through the DSN rather than once with
+	// a single db.Exec: database/sql pools up to 25 connections, and PRAGMAs
+	// run on one pooled connection do not affect connections opened later.
+	// Without per-connection busy_timeout, any new pooled connection that hits
+	// a concurrent writer fails immediately with SQLITE_BUSY ("database is
+	// locked"). busy_timeout(10000) makes writers wait up to 10s for the WAL
+	// write lock instead of failing; _txlock=immediate makes transactions
+	// BEGIN IMMEDIATE so a deferred read-to-write lock upgrade can never hit
+	// SQLITE_BUSY, which the busy handler cannot wait on.
+	db, err := sql.Open("sqlite", sqliteDSN(dbPath))
 	if err != nil {
 		return nil, fmt.Errorf("failed to open sqlite: %w", err)
 	}
@@ -74,15 +100,6 @@ func InitDB(dbPath string) (*DBStore, error) {
 	db.SetMaxOpenConns(25)
 	db.SetMaxIdleConns(10)
 	db.SetConnMaxLifetime(10 * time.Minute)
-
-	if _, err := db.Exec(`
-		PRAGMA journal_mode = WAL;
-		PRAGMA synchronous = NORMAL;
-		PRAGMA foreign_keys = ON;
-		PRAGMA busy_timeout = 5000;
-	`); err != nil {
-		return nil, fmt.Errorf("failed to execute pragma: %w", err)
-	}
 
 	schema := `
 	CREATE TABLE IF NOT EXISTS call_logs (
