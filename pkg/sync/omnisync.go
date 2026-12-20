@@ -239,12 +239,13 @@ func SyncFromOmniRoute(cfgPath string) (*SyncResult, error) {
 
 	// Update Antigravity pool with all discovered accounts
 	if len(agyAccounts) > 0 {
+		// Accounts carry the credentials; the provider-level fields stay empty
+		// so the config is canonical on disk.
 		addOrUpdateProvider(cfg, config.ProviderConfig{
-			ID:           "antigravity",
-			Type:         "antigravity",
-			RefreshToken: agyAccounts[0].RefreshToken,
-			Accounts:     agyAccounts,
-			Strategy:     "priority",
+			ID:       "antigravity",
+			Type:     "antigravity",
+			Accounts: agyAccounts,
+			Strategy: "priority",
 		})
 		res.ProvidersImported++
 	}
@@ -252,12 +253,10 @@ func SyncFromOmniRoute(cfgPath string) (*SyncResult, error) {
 	// Update Kiro pool
 	if len(kiroAccounts) > 0 {
 		addOrUpdateProvider(cfg, config.ProviderConfig{
-			ID:           "kiro",
-			Type:         "kiro",
-			RefreshToken: kiroAccounts[0].RefreshToken,
-			ProfileARN:   kiroAccounts[0].ProfileARN,
-			Accounts:     kiroAccounts,
-			Strategy:     "priority",
+			ID:       "kiro",
+			Type:     "kiro",
+			Accounts: kiroAccounts,
+			Strategy: "priority",
 		})
 		res.ProvidersImported++
 	}

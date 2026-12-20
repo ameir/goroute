@@ -83,11 +83,37 @@ func decodeJSONError(t *testing.T, w *httptest.ResponseRecorder, wantStatus int,
 	}
 }
 
-func TestToggleSyntheticKeyAccountReturnsJSON400(t *testing.T) {
-	srv, _ := newAccountActionServer(t)
+// TestToggleMigratedKeyAccount covers the canonical shape: a provider seeded
+// with a provider-level key normalizes to a <id>-primary account, and that
+// account toggles like any other.
+func TestToggleMigratedKeyAccount(t *testing.T) {
+	srv, cfgPath := newAccountActionServer(t)
 
-	w := accountActionRequest(srv, http.MethodPost, "/api/providers/keyonly/accounts/keyonly-key/toggle", "")
-	decodeJSONError(t, w, http.StatusBadRequest, "provider-level key cannot be toggled per account")
+	for _, wantDisabled := range []bool{true, false} {
+		w := accountActionRequest(srv, http.MethodPost, "/api/providers/keyonly/accounts/keyonly-primary/toggle", "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("toggle failed: %d %s", w.Code, w.Body.String())
+		}
+		var resp struct {
+			Status   string `json:"status"`
+			Account  string `json:"account"`
+			Disabled bool   `json:"disabled"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("toggle response not JSON: %v (body: %s)", err, w.Body.String())
+		}
+		if resp.Status != "ok" || resp.Account != "keyonly-primary" || resp.Disabled != wantDisabled {
+			t.Fatalf("toggle response = %+v, want status=ok account=keyonly-primary disabled=%v", resp, wantDisabled)
+		}
+
+		prov := loadProviderFromPath(t, cfgPath, "keyonly")
+		if prov == nil || len(prov.Accounts) != 1 {
+			t.Fatalf("keyonly missing or malformed in config: %+v", prov)
+		}
+		if prov.Accounts[0].Disabled != wantDisabled {
+			t.Errorf("persisted disabled = %v, want %v", prov.Accounts[0].Disabled, wantDisabled)
+		}
+	}
 }
 
 func TestToggleUnknownAccountReturnsJSON404(t *testing.T) {
@@ -135,8 +161,10 @@ func TestToggleRealAccountFlipsDisabled(t *testing.T) {
 func TestDeleteAccountJSONErrorsAndSuccess(t *testing.T) {
 	srv, cfgPath := newAccountActionServer(t)
 
+	// The old synthetic "<id>-key" row no longer exists, so this is simply an
+	// unknown account.
 	w := accountActionRequest(srv, http.MethodDelete, "/api/providers/keyonly/accounts/keyonly-key", "")
-	decodeJSONError(t, w, http.StatusBadRequest, "provider-level key cannot be deleted per account")
+	decodeJSONError(t, w, http.StatusNotFound, "account not found")
 
 	w = accountActionRequest(srv, http.MethodDelete, "/api/providers/acctprov/accounts/missing", "")
 	decodeJSONError(t, w, http.StatusNotFound, "account not found")
@@ -161,11 +189,18 @@ func TestDeleteAccountJSONErrorsAndSuccess(t *testing.T) {
 func TestUpdateAccountJSONErrors(t *testing.T) {
 	srv, _ := newAccountActionServer(t)
 
+	// Same as above: the synthetic row is gone, so this is an unknown account.
 	w := accountActionRequest(srv, http.MethodPut, "/api/providers/keyonly/accounts/keyonly-key", `{"email":"x@example.com"}`)
-	decodeJSONError(t, w, http.StatusBadRequest, "provider-level key cannot be edited per account")
+	decodeJSONError(t, w, http.StatusNotFound, "account not found")
 
 	w = accountActionRequest(srv, http.MethodPut, "/api/providers/acctprov/accounts/missing", `{"email":"x@example.com"}`)
 	decodeJSONError(t, w, http.StatusNotFound, "account not found")
+
+	// The migrated primary account is editable like any other.
+	w = accountActionRequest(srv, http.MethodPut, "/api/providers/keyonly/accounts/keyonly-primary", `{"email":"x@example.com"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("editing the migrated primary failed: %d %s", w.Code, w.Body.String())
+	}
 }
 
 func TestTestAccountUnknownProviderReturnsJSON(t *testing.T) {

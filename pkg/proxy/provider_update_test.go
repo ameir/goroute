@@ -90,8 +90,16 @@ func TestUpdateProviderHandlerBaseURL(t *testing.T) {
 	if prov.BaseURL != "https://new.example.com/v1" {
 		t.Errorf("saved base_url = %q, want %q", prov.BaseURL, "https://new.example.com/v1")
 	}
-	if prov.ID != "upd-prov" || prov.APIKey != "sk-test" {
-		t.Errorf("update clobbered immutable/other fields: %+v", prov)
+	if prov.ID != "upd-prov" {
+		t.Errorf("update clobbered immutable fields: %+v", prov)
+	}
+	// seed.Save normalized the provider-level key onto upd-prov-primary, and
+	// the update preserved that canonical shape.
+	if prov.APIKey != "" {
+		t.Errorf("saved provider-level api_key = %q, want empty", prov.APIKey)
+	}
+	if len(prov.Accounts) != 1 || prov.Accounts[0].ID != "upd-prov-primary" || prov.Accounts[0].APIKey != "sk-test" {
+		t.Errorf("expected sk-test on the upd-prov-primary account, got %+v", prov.Accounts)
 	}
 
 	// The response must not carry a retired display-name field.

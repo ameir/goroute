@@ -566,9 +566,6 @@ func NewAuthCmd() *cobra.Command {
 								accID, acc.Email, acc.ProjectID)
 						}
 					}
-					if len(cfg.Providers[pIdx].Accounts) > 0 && cfg.Providers[pIdx].RefreshToken == "" {
-						cfg.Providers[pIdx].RefreshToken = cfg.Providers[pIdx].Accounts[0].RefreshToken
-					}
 				} else if target == "antigravity" {
 					return fmt.Errorf("failed to import local antigravity accounts: %v", err)
 				}
@@ -614,10 +611,8 @@ func NewAuthCmd() *cobra.Command {
 							}
 							if !found {
 								cfg.Providers = append(cfg.Providers, config.ProviderConfig{
-									ID:           "kiro",
-									Type:         "kiro",
-									RefreshToken: tokData.RefreshToken,
-									ProfileARN:   tokData.ProfileArn,
+									ID:   "kiro",
+									Type: "kiro",
 									Accounts: []config.AccountConfig{
 										{
 											ID:           "kiro-cli",
@@ -671,10 +666,8 @@ func NewAuthCmd() *cobra.Command {
 									}
 									if !found {
 										cfg.Providers = append(cfg.Providers, config.ProviderConfig{
-											ID:           "kiro",
-											Type:         "kiro",
-											RefreshToken: token,
-											ProfileARN:   arn,
+											ID:   "kiro",
+											Type: "kiro",
 											Accounts: []config.AccountConfig{
 												{
 													ID:           "kiro-sso",
@@ -728,9 +721,8 @@ func NewAuthCmd() *cobra.Command {
 					}
 					if !found {
 						cfg.Providers = append(cfg.Providers, config.ProviderConfig{
-							ID:           "codex",
-							Type:         "codex",
-							RefreshToken: acc.RefreshToken,
+							ID:   "codex",
+							Type: "codex",
 							Accounts: []config.AccountConfig{
 								{
 									ID:           "codex-cli",
@@ -777,9 +769,8 @@ func NewAuthCmd() *cobra.Command {
 					}
 					if !found {
 						cfg.Providers = append(cfg.Providers, config.ProviderConfig{
-							ID:     "copilot",
-							Type:   "copilot",
-							APIKey: acc.GitHubToken,
+							ID:   "copilot",
+							Type: "copilot",
 							Accounts: []config.AccountConfig{
 								{
 									ID:     acc.ID,
@@ -957,19 +948,40 @@ func NewProviderCmd() *cobra.Command {
 			for i, p := range cfg.Providers {
 				if p.ID == id {
 					cfg.Providers[i].BaseURL = baseURL
-					cfg.Providers[i].APIKey = apiKey
 					cfg.Providers[i].Type = pType
+					if apiKey != "" {
+						primaryID := config.PrimaryAccountID(id)
+						updated := false
+						for j := range cfg.Providers[i].Accounts {
+							if cfg.Providers[i].Accounts[j].ID == primaryID {
+								cfg.Providers[i].Accounts[j].APIKey = apiKey
+								updated = true
+								break
+							}
+						}
+						if !updated {
+							cfg.Providers[i].Accounts = append(cfg.Providers[i].Accounts, config.AccountConfig{
+								ID:     primaryID,
+								Pool:   "pool1",
+								APIKey: apiKey,
+								Weight: 1.0,
+							})
+						}
+					}
 					found = true
 					break
 				}
 			}
 			if !found {
-				cfg.Providers = append(cfg.Providers, config.ProviderConfig{
+				newProv := config.ProviderConfig{
 					ID:      id,
 					Type:    pType,
 					BaseURL: baseURL,
-					APIKey:  apiKey,
-				})
+				}
+				if apiKey != "" {
+					newProv.APIKey = apiKey
+				}
+				cfg.Providers = append(cfg.Providers, newProv)
 			}
 
 			if err := cfg.Save(defaultCfg); err != nil {

@@ -99,16 +99,21 @@ func TestCloneProviderCopiesFieldsAccountsAndHeaders(t *testing.T) {
 	t.Cleanup(func() {
 		_, _ = storage.GetRadarStore().PruneModels("src-copy", nil)
 	})
+	// Canonical seed: credentials live on accounts, including the <id>-primary
+	// account that carries what used to be provider-level.
 	src := config.ProviderConfig{
-		ID:           "src",
-		Type:         "openai",
-		BaseURL:      up.URL,
-		APIKey:       "sk-provider-key",
-		RefreshToken: "rt-src",
-		ProfileARN:   "arn:aws:codewhisperer:us-east-1:123:profile/X",
-		Strategy:     "round_robin",
-		Headers:      map[string]string{"X-Test": "one", "X-Other": "two"},
+		ID:       "src",
+		Type:     "openai",
+		BaseURL:  up.URL,
+		Strategy: "round_robin",
+		Headers:  map[string]string{"X-Test": "one", "X-Other": "two"},
 		Accounts: []config.AccountConfig{
+			{
+				ID:           "src-primary",
+				APIKey:       "sk-provider-key",
+				RefreshToken: "rt-src",
+				ProfileARN:   "arn:aws:codewhisperer:us-east-1:123:profile/X",
+			},
 			{ID: "src-acc-a", APIKey: "sk-a", Pool: "pool1", Weight: 2.5, Disabled: true, Email: "a@example.com"},
 			{ID: "src-acc-b", APIKey: "sk-b", Pool: "pool2", Weight: 1.0},
 		},
@@ -140,30 +145,47 @@ func TestCloneProviderCopiesFieldsAccountsAndHeaders(t *testing.T) {
 	if clone == nil {
 		t.Fatal("clone missing from config.yaml")
 	}
-	if clone.Type != src.Type || clone.BaseURL != src.BaseURL ||
-		clone.APIKey != src.APIKey || clone.RefreshToken != src.RefreshToken || clone.ProfileARN != src.ProfileARN ||
-		clone.Strategy != src.Strategy {
+	if clone.Type != src.Type || clone.BaseURL != src.BaseURL || clone.Strategy != src.Strategy {
 		t.Errorf("clone fields not copied: %+v", clone)
+	}
+	// Provider-level credentials stay empty; the primary account carries them.
+	if clone.APIKey != "" || clone.RefreshToken != "" || clone.ProfileARN != "" {
+		t.Errorf("clone should not carry provider-level credentials: %+v", clone)
 	}
 	if len(clone.Headers) != 2 || clone.Headers["X-Test"] != "one" || clone.Headers["X-Other"] != "two" {
 		t.Errorf("clone headers = %v, want deep copy of source", clone.Headers)
 	}
-	if len(clone.Accounts) != 2 {
-		t.Fatalf("clone accounts len = %d, want 2", len(clone.Accounts))
+	// Three source accounts: the primary plus the two named ones.
+	if len(clone.Accounts) != 3 {
+		t.Fatalf("clone accounts len = %d, want 3", len(clone.Accounts))
 	}
-	if clone.Accounts[0].ID != "src-copy-acc-1" || clone.Accounts[1].ID != "src-copy-acc-2" {
-		t.Errorf("clone account ids = %q,%q, want src-copy-acc-1,src-copy-acc-2", clone.Accounts[0].ID, clone.Accounts[1].ID)
+	if clone.Accounts[0].ID != "src-copy-acc-1" || clone.Accounts[1].ID != "src-copy-acc-2" ||
+		clone.Accounts[2].ID != "src-copy-acc-3" {
+		t.Errorf("clone account ids = %q,%q,%q, want src-copy-acc-1,src-copy-acc-2,src-copy-acc-3",
+			clone.Accounts[0].ID, clone.Accounts[1].ID, clone.Accounts[2].ID)
 	}
-	if clone.Accounts[0].ID == src.Accounts[0].ID || clone.Accounts[1].ID == src.Accounts[1].ID {
-		t.Errorf("clone account ids collide with source: %+v", clone.Accounts)
+	for _, acc := range clone.Accounts {
+		if acc.ID == src.Accounts[0].ID || acc.ID == src.Accounts[1].ID || acc.ID == src.Accounts[2].ID {
+			t.Errorf("clone account id collides with source: %+v", clone.Accounts)
+		}
 	}
-	if clone.Accounts[0].APIKey != "sk-a" || clone.Accounts[0].Pool != "pool1" || clone.Accounts[0].Weight != 2.5 ||
-		!clone.Accounts[0].Disabled || clone.Accounts[0].Email != "a@example.com" {
-		t.Errorf("clone account[0] did not mirror source: %+v", clone.Accounts[0])
+	// Clone order follows source order: primary, then the two named accounts.
+	// The primary's credentials travel with it.
+	if clone.Accounts[0].RefreshToken != "rt-src" ||
+		clone.Accounts[0].ProfileARN != "arn:aws:codewhisperer:us-east-1:123:profile/X" ||
+		clone.Accounts[0].APIKey != "sk-provider-key" {
+		t.Errorf("primary account credentials not cloned: %+v", clone.Accounts[0])
+	}
+	if clone.Accounts[1].APIKey != "sk-a" || clone.Accounts[1].Pool != "pool1" || clone.Accounts[1].Weight != 2.5 ||
+		!clone.Accounts[1].Disabled || clone.Accounts[1].Email != "a@example.com" {
+		t.Errorf("clone account[1] did not mirror src-acc-a: %+v", clone.Accounts[1])
+	}
+	if clone.Accounts[2].APIKey != "sk-b" || clone.Accounts[2].Pool != "pool2" || clone.Accounts[2].Weight != 1.0 {
+		t.Errorf("clone account[2] did not mirror src-acc-b: %+v", clone.Accounts[2])
 	}
 	// Source untouched.
 	orig := loadProviderFromPath(t, cfgPath, "src")
-	if orig == nil || len(orig.Accounts) != 2 || orig.Accounts[0].ID != "src-acc-a" {
+	if orig == nil || len(orig.Accounts) != 3 || orig.Accounts[0].ID != "src-primary" {
 		t.Errorf("source provider mutated: %+v", orig)
 	}
 }

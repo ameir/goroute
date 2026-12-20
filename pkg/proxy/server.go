@@ -2561,14 +2561,9 @@ func (s *Server) handleAddProvider(w http.ResponseWriter, r *http.Request) {
 		if p.ID == req.ID {
 			found = true
 			if req.Type == "kiro" && req.RefreshToken != "" {
-				// Append account to existing kiro provider pool
-				if len(cfg.Providers[i].Accounts) == 0 && cfg.Providers[i].RefreshToken != "" {
-					cfg.Providers[i].Accounts = append(cfg.Providers[i].Accounts, config.AccountConfig{
-						ID:           cfg.Providers[i].ID + "-primary",
-						RefreshToken: cfg.Providers[i].RefreshToken,
-						ProfileARN:   cfg.Providers[i].ProfileARN,
-					})
-				}
+				// Append an account to the existing kiro provider pool. The
+				// provider-level credentials are already on an account by the
+				// time we get here, since Load normalized them.
 				accID := req.AccountID
 				if accID == "" {
 					accID = fmt.Sprintf("%s-%d", req.ID, len(cfg.Providers[i].Accounts)+1)
@@ -2580,37 +2575,67 @@ func (s *Server) handleAddProvider(w http.ResponseWriter, r *http.Request) {
 				})
 			} else {
 				cfg.Providers[i].BaseURL = req.BaseURL
-				cfg.Providers[i].APIKey = req.APIKey
 				cfg.Providers[i].Type = req.Type
-				if req.RefreshToken != "" {
-					cfg.Providers[i].RefreshToken = req.RefreshToken
+				// Accounts are canonical, so put credentials on the primary
+				// account rather than on the provider. An existing primary
+				// account is updated in place, never duplicated.
+				primaryID := config.PrimaryAccountID(req.ID)
+				idx := -1
+				for j := range cfg.Providers[i].Accounts {
+					if cfg.Providers[i].Accounts[j].ID == primaryID {
+						idx = j
+						break
+					}
 				}
-				if req.ProfileARN != "" {
-					cfg.Providers[i].ProfileARN = req.ProfileARN
+				if idx >= 0 {
+					if req.APIKey != "" {
+						cfg.Providers[i].Accounts[idx].APIKey = req.APIKey
+					}
+					if req.RefreshToken != "" {
+						cfg.Providers[i].Accounts[idx].RefreshToken = req.RefreshToken
+					}
+					if req.ProfileARN != "" {
+						cfg.Providers[i].Accounts[idx].ProfileARN = req.ProfileARN
+					}
+				} else if req.APIKey != "" || req.RefreshToken != "" || req.ProfileARN != "" {
+					cfg.Providers[i].Accounts = append(cfg.Providers[i].Accounts, config.AccountConfig{
+						ID:           primaryID,
+						Pool:         "pool1",
+						APIKey:       req.APIKey,
+						RefreshToken: req.RefreshToken,
+						ProfileARN:   req.ProfileARN,
+						Weight:       1.0,
+					})
 				}
+				// Keep the legacy fields empty so the config stays canonical.
+				cfg.Providers[i].APIKey = ""
+				cfg.Providers[i].RefreshToken = ""
+				cfg.Providers[i].ProfileARN = ""
 			}
 			break
 		}
 	}
 	if !found {
 		newProv := config.ProviderConfig{
-			ID:           req.ID,
-			Type:         req.Type,
-			BaseURL:      req.BaseURL,
-			APIKey:       req.APIKey,
-			RefreshToken: req.RefreshToken,
-			ProfileARN:   req.ProfileARN,
+			ID:      req.ID,
+			Type:    req.Type,
+			BaseURL: req.BaseURL,
 		}
-		if req.Type == "kiro" && req.RefreshToken != "" {
+		// A brand-new provider carries its credentials on an account, so it is
+		// canonical the moment it is written.
+		if req.APIKey != "" || req.RefreshToken != "" || req.ProfileARN != "" {
 			accID := req.AccountID
 			if accID == "" {
-				accID = req.ID
+				accID = config.PrimaryAccountID(req.ID)
 			}
 			newProv.Accounts = []config.AccountConfig{
 				{
 					ID:           accID,
+					Pool:         "pool1",
+					APIKey:       req.APIKey,
 					RefreshToken: req.RefreshToken,
 					ProfileARN:   req.ProfileARN,
+					Weight:       1.0,
 				},
 			}
 		}
@@ -2745,13 +2770,6 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 		"status": "error",
 		"error":  msg,
 	})
-}
-
-// isSyntheticKeyAccount reports whether accID refers to the synthetic
-// "<providerID>-key" row that handleTopology adds for providers configured
-// with a provider-level API key and no real AccountConfig rows.
-func isSyntheticKeyAccount(p config.ProviderConfig, accID string) bool {
-	return len(p.Accounts) == 0 && p.APIKey != "" && accID == p.ID+"-key"
 }
 
 // maxCloneProviderAttempts bounds how many derived clone IDs are tried
@@ -3336,10 +3354,6 @@ func (s *Server) handleImportAntigravity(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
-	if len(cfg.Providers[pIdx].Accounts) > 0 && cfg.Providers[pIdx].RefreshToken == "" {
-		cfg.Providers[pIdx].RefreshToken = cfg.Providers[pIdx].Accounts[0].RefreshToken
-	}
-
 	if err := cfg.Save(cfgPath); err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
@@ -3431,9 +3445,8 @@ func (s *Server) handleImportCodex(w http.ResponseWriter, r *http.Request) {
 	}
 	if !found {
 		cfg.Providers = append(cfg.Providers, config.ProviderConfig{
-			ID:           "codex",
-			Type:         "codex",
-			RefreshToken: acc.RefreshToken,
+			ID:   "codex",
+			Type: "codex",
 			Accounts: []config.AccountConfig{
 				{
 					ID:           "codex-cli",
@@ -3505,9 +3518,8 @@ func (s *Server) handleImportCopilot(w http.ResponseWriter, r *http.Request) {
 	}
 	if !found {
 		cfg.Providers = append(cfg.Providers, config.ProviderConfig{
-			ID:     "copilot",
-			Type:   "copilot",
-			APIKey: acc.GitHubToken,
+			ID:   "copilot",
+			Type: "copilot",
 			Accounts: []config.AccountConfig{
 				{
 					ID:     acc.ID,
@@ -3639,16 +3651,8 @@ func (s *Server) handleAddAccount(w http.ResponseWriter, r *http.Request) {
 					cfg.Providers[i].Headers[k] = v
 				}
 			}
-			if len(cfg.Providers[i].Accounts) == 0 && (cfg.Providers[i].APIKey != "" || cfg.Providers[i].RefreshToken != "") {
-				cfg.Providers[i].Accounts = append(cfg.Providers[i].Accounts, config.AccountConfig{
-					ID:           p.ID + "-primary",
-					Pool:         "pool1",
-					APIKey:       p.APIKey,
-					RefreshToken: p.RefreshToken,
-					ProfileARN:   p.ProfileARN,
-					Weight:       1.0,
-				})
-			}
+			// Provider-level credentials are migrated by config.Load, so there
+			// is nothing to promote here.
 			updated := false
 			for j, a := range cfg.Providers[i].Accounts {
 				if a.ID == accID {
@@ -3805,10 +3809,6 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 	found := false
 	for i, p := range cfg.Providers {
 		if p.ID == id {
-			if isSyntheticKeyAccount(p, accID) {
-				writeJSONError(w, http.StatusBadRequest, "provider-level key cannot be edited per account; edit the provider key instead")
-				return
-			}
 			for j, a := range p.Accounts {
 				if a.ID == accID {
 					if req.Pool != "" {
@@ -3879,10 +3879,6 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	found := false
 	for i, p := range cfg.Providers {
 		if p.ID == id {
-			if isSyntheticKeyAccount(p, accId) {
-				writeJSONError(w, http.StatusBadRequest, "provider-level key cannot be deleted per account; remove the provider instead")
-				return
-			}
 			var newAccounts []config.AccountConfig
 			for _, a := range p.Accounts {
 				if a.ID == accId {
@@ -4058,12 +4054,6 @@ func (s *Server) handleToggleAccount(w http.ResponseWriter, r *http.Request) {
 	found := false
 	for i, p := range cfg.Providers {
 		if p.ID == id {
-			// The synthetic "<providerID>-key" row represents a provider-level
-			// API key with no AccountConfig; it has no per-account disabled flag.
-			if isSyntheticKeyAccount(p, accId) {
-				writeJSONError(w, http.StatusBadRequest, "provider-level key cannot be toggled per account; disable the provider or edit its key")
-				return
-			}
 			for j, a := range p.Accounts {
 				if a.ID == accId {
 					found = true
@@ -5058,6 +5048,18 @@ func (s *Server) Reload() error {
 		return fmt.Errorf("failed to reload config from %s: %w", cfgPath, err)
 	}
 
+	// Load normalizes provider-level credentials into accounts. When that moved
+	// something, write the canonical form back so the next start reads a config
+	// with no provider-level credentials at all. This runs on startup and on
+	// SIGHUP, which both go through Reload.
+	if cfg.NeedsPersist() {
+		if err := cfg.Save(cfgPath); err != nil {
+			log.Printf("[config] warning: failed to persist migrated provider credentials to %s: %v", cfgPath, err)
+		} else {
+			log.Printf("[config] persisted migrated provider credentials to %s", cfgPath)
+		}
+	}
+
 	// Never force the dashboard OFF on reload: an explicit --dashboard flag or a
 	// runtime /api/web/enable must survive a config reload (SIGHUP). Only ever
 	// turn it ON here, and only when it was requested via flag or config.
@@ -5095,10 +5097,6 @@ func (s *Server) Reload() error {
 						pool.GlobalPool.SetAccountDisabled(a.ID, true)
 					}
 				}
-			}
-			if pCfg.APIKey != "" {
-				keys = append(keys, pCfg.APIKey)
-				pool.GlobalPool.RegisterAccount("pool1", pCfg.ID, pCfg.ID+"-primary", 1.0)
 			}
 			baseURL := pCfg.BaseURL
 			if baseURL == "" {
@@ -5156,9 +5154,6 @@ func (s *Server) Reload() error {
 				if a.APIKey != "" {
 					prov.SetAccountKey(a.ID, a.APIKey)
 				}
-			}
-			if pCfg.APIKey != "" {
-				prov.SetAccountKey(pCfg.ID+"-primary", pCfg.APIKey)
 			}
 			if pCfg.Strategy != "" {
 				prov.SetStrategy(pCfg.Strategy)
@@ -5218,10 +5213,6 @@ func (s *Server) Reload() error {
 					}
 				}
 			}
-			if pCfg.APIKey != "" {
-				keys = append(keys, pCfg.APIKey)
-				pool.GlobalPool.RegisterAccount("pool1", pCfg.ID, pCfg.ID+"-primary", 1.0)
-			}
 			baseURL := pCfg.BaseURL
 			if baseURL == "" {
 				if entry := catalog.FindEntry(pCfg.ID); entry != nil && entry.BaseURL != "" {
@@ -5233,9 +5224,6 @@ func (s *Server) Reload() error {
 				if a.APIKey != "" {
 					prov.SetAccountKey(a.ID, a.APIKey)
 				}
-			}
-			if pCfg.APIKey != "" {
-				prov.SetAccountKey(pCfg.ID+"-primary", pCfg.APIKey)
 			}
 			if pCfg.Strategy != "" {
 				prov.SetStrategy(pCfg.Strategy)
@@ -6592,13 +6580,6 @@ func isQuotaExhaustion(statusCode int, errMsg string) bool {
 	return false
 }
 
-func maskAPIKey(k string) string {
-	if len(k) <= 12 {
-		return strings.Repeat("*", len(k))
-	}
-	return k[:6] + strings.Repeat("*", 8) + k[len(k)-4:]
-}
-
 func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 	home, _ := os.UserHomeDir()
 	cfgPath := s.configPath()
@@ -6663,20 +6644,6 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 				"project_id": a.ProjectID,
 				"weight":     a.Weight,
 				"has_token":  a.RefreshToken != "" || a.APIKey != "",
-			})
-		}
-		// Providers that carry a single provider-level API key (e.g. Kilo Code,
-		// Command Code added via OAuth) have no AccountConfig rows, so surface a
-		// synthetic masked account to make the credential visible in the UI.
-		if len(accList) == 0 && p.APIKey != "" {
-			accList = append(accList, map[string]interface{}{
-				"id":          p.ID + "-key",
-				"pool":        "default",
-				"email":       "api-key",
-				"weight":      1.0,
-				"has_token":   true,
-				"is_key":      true,
-				"key_preview": maskAPIKey(p.APIKey),
 			})
 		}
 		nodes = append(nodes, Node{
