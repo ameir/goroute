@@ -1111,13 +1111,13 @@ func (r *Router) executeComboRecursive(ctx context.Context, combo *Combo, req *p
 			// Cooldown policy: classify failure using resilience engine. Transient rate limits
 			// and quota-class 429s without a Retry-After get a short 60s cooloff (a real
 			// Retry-After is honoured exactly via markFailureCooldown); 5xx outages get 20s;
-			// 400/422 are skipped.
-			if statusCode != 400 && statusCode != 422 {
-				pf := resilience.ClassifyFailure(target.ProviderID, statusCode, errReason, retryAfterSecFor(prov))
-				markFailureCooldown(target.ProviderID, target.Model, statusCode, errReason, pf)
-				if pf.Type == resilience.FailureQuotaExhausted {
-					state.exhaustedProviders[target.ProviderID] = true
-				}
+			// a 400/422 client error gets the invalid-request 3-minute base lockout from
+			// ClassifyFailure (owner decision: client errors cool the target too; a later
+			// success clears it).
+			pf := resilience.ClassifyFailure(target.ProviderID, statusCode, errReason, retryAfterSecFor(prov))
+			markFailureCooldown(target.ProviderID, target.Model, statusCode, errReason, pf)
+			if pf.Type == resilience.FailureQuotaExhausted {
+				state.exhaustedProviders[target.ProviderID] = true
 			}
 			lastStatus = statusCode
 			lastErr = fmt.Errorf("target %s/%s returned HTTP %d: %s", target.ProviderID, target.Model, statusCode, errReason)

@@ -49,6 +49,37 @@ func TestMarkCooldownExactHonoursLongTTL(t *testing.T) {
 	}
 }
 
+// Owner decision: client errors cool the provider/model target just like
+// other upstream failures (success later clears it). 400 and 422 must be
+// FailureInvalidRequest with a 3-minute base lockout — never Retryable, and
+// a 422 whose body mentions "model" must not be misclassified as a 10-minute
+// model_unavailable.
+func TestClassifyFailureBadRequestAndUnprocessableCooldown(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		status    int
+		message   string
+		wantDelay time.Duration
+	}{
+		{"400 plain", http.StatusBadRequest, "You have insufficient credits...", 3 * time.Minute},
+		{"422 plain", http.StatusUnprocessableEntity, "unprocessable entity", 3 * time.Minute},
+		{"422 mentioning model stays invalid_request", http.StatusUnprocessableEntity, `{"error":{"message":"model deepseek-v4.1-flash is not supported"}}`, 3 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pf := ClassifyFailure("p", tc.status, tc.message, 0)
+			if pf.Type != FailureInvalidRequest {
+				t.Errorf("ClassifyFailure(_, %d, %q).Type = %s, want %s", tc.status, tc.message, pf.Type, FailureInvalidRequest)
+			}
+			if pf.Retryable {
+				t.Errorf("ClassifyFailure(_, %d, ...).Retryable = true, want false (never retry a 4xx in place)", tc.status)
+			}
+			if pf.LockoutDelay != tc.wantDelay {
+				t.Errorf("ClassifyFailure(_, %d, ...).LockoutDelay = %v, want %v", tc.status, pf.LockoutDelay, tc.wantDelay)
+			}
+		})
+	}
+}
+
 // A non-positive exact TTL falls back to the regular MarkCooldown
 // default behaviour.
 func TestMarkCooldownExactZeroFallsBackToDefault(t *testing.T) {

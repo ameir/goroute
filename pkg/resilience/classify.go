@@ -99,10 +99,17 @@ func ClassifyFailure(providerID string, statusCode int, message string, retryAft
 		pf.Type = FailureProvider5xx
 		pf.Retryable = true
 		pf.LockoutDelay = 20 * time.Second
-	} else if statusCode == 400 {
+	} else if statusCode == 400 || statusCode == 422 {
+		// Owner decision: client errors cool the provider/model target
+		// like every other upstream failure (success later clears it).
+		// Never Retryable (4xx is not retried in place); 3-minute base
+		// lockout with MarkCooldown's exponential backoff on repeats.
+		// Ordered before the 404/"model" branch so a 422 whose body
+		// mentions "model" stays invalid_request, not a 10m
+		// model_unavailable.
 		pf.Type = FailureInvalidRequest
 		pf.Retryable = false
-		pf.LockoutDelay = 0
+		pf.LockoutDelay = 3 * time.Minute
 	} else if statusCode == 404 || strings.Contains(lower, "model") {
 		pf.Type = FailureModelNotFound
 		pf.Retryable = false
