@@ -11,11 +11,11 @@ const Alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ
 
 var counter uint64
 
-// NextID returns an 8-char base62 id from a monotonic counter.
+// NextID returns a 6-char base62 id from a monotonic counter.
 func NextID() string {
 	n := atomic.AddUint64(&counter, 1) - 1
-	buf := make([]byte, 8)
-	for i := 7; i >= 0; i-- {
+	buf := make([]byte, 6)
+	for i := 5; i >= 0; i-- {
 		buf[i] = Alphabet[n%62]
 		n /= 62
 	}
