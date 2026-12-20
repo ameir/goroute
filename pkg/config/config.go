@@ -72,6 +72,7 @@ type ProviderConfig struct {
 	RefreshToken string            `yaml:"refresh_token,omitempty" json:"refresh_token,omitempty"`
 	ProfileARN   string            `yaml:"profile_arn,omitempty" json:"profile_arn,omitempty"`
 	Strategy     string            `yaml:"strategy,omitempty" json:"strategy,omitempty"` // "priority", "round_robin", "balanced"
+	Disabled     bool              `yaml:"disabled,omitempty" json:"disabled,omitempty"`
 	Headers      map[string]string `yaml:"headers,omitempty" json:"headers,omitempty"`
 	Accounts     []AccountConfig   `yaml:"accounts,omitempty" json:"accounts,omitempty"`
 }

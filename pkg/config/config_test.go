@@ -475,3 +475,91 @@ func TestSaveIsAtomicNoTempLeftBehind(t *testing.T) {
 		t.Errorf("saved config mode = %o, want 0600", perm)
 	}
 }
+
+func TestProviderDisabledRoundTrip(t *testing.T) {
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+
+	cfg := DefaultConfig()
+	cfg.Providers = []ProviderConfig{
+		{ID: "off-prov", Type: "openai", Disabled: true, APIKey: "sk-off"},
+		{ID: "on-prov", Type: "openai", APIKey: "sk-on"},
+	}
+	if err := cfg.Save(configPath); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+
+	raw, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("read saved config: %v", err)
+	}
+	text := string(raw)
+	if !strings.Contains(text, "id: off-prov") || !strings.Contains(text, "disabled: true") {
+		t.Errorf("saved YAML missing provider-level disabled: true:\n%s", text)
+	}
+	if strings.Count(text, "disabled: true") != 1 {
+		t.Errorf("expected exactly one disabled: true (only the off-prov provider), got:\n%s", text)
+	}
+
+	loaded, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if len(loaded.Providers) != 2 {
+		t.Fatalf("expected 2 providers, got %d", len(loaded.Providers))
+	}
+	if !loaded.Providers[0].Disabled {
+		t.Errorf("off-prov Disabled = false, want true")
+	}
+	if loaded.Providers[1].Disabled {
+		t.Errorf("on-prov Disabled = true, want false")
+	}
+	// Normalization folds the provider-level key into the primary account and
+	// must preserve the provider-level disabled flag.
+	if loaded.Providers[0].APIKey != "" {
+		t.Errorf("provider-level api_key should be migrated, got %q", loaded.Providers[0].APIKey)
+	}
+	if acc := primaryAccount(t, loaded.Providers[0]); acc.Disabled {
+		t.Errorf("migrated primary account should stay enabled, got %+v", acc)
+	}
+}
+
+func TestNormalizePreservesAccountDisabledWhenFoldingKeys(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Providers = []ProviderConfig{{
+		ID:     "fold-disabled",
+		Type:   "openai",
+		APIKey: "sk-fold",
+		Accounts: []AccountConfig{
+			{ID: "fold-disabled-primary", APIKey: "sk-fold", Disabled: true},
+		},
+	}}
+	cfg.Normalize()
+	p := cfg.Providers[0]
+	if len(p.Accounts) != 1 {
+		t.Fatalf("expected one primary account, got %+v", p.Accounts)
+	}
+	if !p.Accounts[0].Disabled {
+		t.Errorf("Normalize lost account disabled flag: %+v", p.Accounts[0])
+	}
+}
+
+func TestExistingConfigWithoutDisabledDefaultsFalse(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	raw := `
+providers:
+  - id: "no-disabled"
+    type: "openai"
+    api_key: "sk-old"
+`
+	if err := os.WriteFile(configPath, []byte(raw), 0600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	loaded, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if len(loaded.Providers) != 1 || loaded.Providers[0].Disabled {
+		t.Fatalf("provider from legacy config = %+v, want Disabled=false", loaded.Providers)
+	}
+}

@@ -2374,6 +2374,7 @@ func (s *Server) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 		Type     string           `json:"type"`
 		BaseURL  string           `json:"base_url,omitempty"`
 		HasKey   bool             `json:"has_key"`
+		Disabled bool             `json:"disabled,omitempty"`
 		Status   string           `json:"status"`
 		Strategy string           `json:"strategy"`
 		Accounts []AccountSummary `json:"accounts,omitempty"`
@@ -2385,12 +2386,17 @@ func (s *Server) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 		if strat == "" {
 			strat = "priority"
 		}
+		provStatus := "active"
+		if p.Disabled {
+			provStatus = "disabled"
+		}
 		ps := ProviderSummary{
 			ID:       p.ID,
 			Type:     p.Type,
 			BaseURL:  p.BaseURL,
 			HasKey:   p.APIKey != "" || p.RefreshToken != "" || len(p.Accounts) > 0,
-			Status:   "active",
+			Disabled: p.Disabled,
+			Status:   provStatus,
 			Strategy: strat,
 		}
 		if len(p.Accounts) > 0 {
@@ -2669,44 +2675,48 @@ func (s *Server) handleAddProvider(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(resp)
 }
 
-// handleUpdateProvider edits a provider's mutable upstream BaseURL. The
-// provider ID is immutable because combos, virtual-key allowed_models, model
-// aliases and topology links all reference it; renaming would silently break
-// them.
+// handleUpdateProvider edits a provider's mutable upstream BaseURL and/or
+// provider-level disabled switch. The provider ID is immutable because combos,
+// virtual-key allowed_models, model aliases and topology links all reference
+// it; renaming would silently break them.
 //
-// Request body must carry "base_url": an http/https URL that passes
-// ValidateBaseURL. An explicit empty string or missing field is rejected with
+// Request body may carry "base_url": an http/https URL that passes
+// ValidateBaseURL, and/or "disabled": a bool toggling the provider off/on.
+// At least one field is required; an explicit empty base_url is rejected with
 // 400.
 func (s *Server) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 
 	var req struct {
-		BaseURL *string `json:"base_url"`
+		BaseURL  *string `json:"base_url"`
+		Disabled *bool   `json:"disabled"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeUpdateProviderError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
 		return
 	}
 
-	if req.BaseURL == nil {
+	if req.BaseURL == nil && req.Disabled == nil {
 		writeUpdateProviderError(w, http.StatusBadRequest, "base_url is required")
 		return
 	}
-	raw := strings.TrimSpace(*req.BaseURL)
-	if raw == "" {
-		writeUpdateProviderError(w, http.StatusBadRequest, "base_url must not be empty")
-		return
+	if req.BaseURL != nil {
+		raw := strings.TrimSpace(*req.BaseURL)
+		if raw == "" {
+			writeUpdateProviderError(w, http.StatusBadRequest, "base_url must not be empty")
+			return
+		}
+		u, err := url.Parse(raw)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			writeUpdateProviderError(w, http.StatusBadRequest, "base_url must be a valid http or https URL")
+			return
+		}
+		if err := openai.ValidateBaseURL(raw); err != nil {
+			writeUpdateProviderError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		req.BaseURL = &raw
 	}
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		writeUpdateProviderError(w, http.StatusBadRequest, "base_url must be a valid http or https URL")
-		return
-	}
-	if err := openai.ValidateBaseURL(raw); err != nil {
-		writeUpdateProviderError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	req.BaseURL = &raw
 
 	cfgPath := s.configPath()
 	if cfgPath == "" {
@@ -2722,7 +2732,12 @@ func (s *Server) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
 	found := false
 	for i, p := range cfg.Providers {
 		if p.ID == id {
-			cfg.Providers[i].BaseURL = *req.BaseURL
+			if req.BaseURL != nil {
+				cfg.Providers[i].BaseURL = *req.BaseURL
+			}
+			if req.Disabled != nil {
+				cfg.Providers[i].Disabled = *req.Disabled
+			}
 			found = true
 			break
 		}
@@ -2744,9 +2759,11 @@ func (s *Server) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
 		saved = cfg
 	}
 	respBaseURL := ""
+	respDisabled := false
 	for _, p := range saved.Providers {
 		if p.ID == id {
 			respBaseURL = p.BaseURL
+			respDisabled = p.Disabled
 			break
 		}
 	}
@@ -2756,6 +2773,7 @@ func (s *Server) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
 		"status":   "ok",
 		"provider": id,
 		"base_url": respBaseURL,
+		"disabled": respDisabled,
 	})
 }
 
@@ -3008,6 +3026,7 @@ func (s *Server) handleCloneProvider(w http.ResponseWriter, r *http.Request) {
 		ProfileARN:   src.ProfileARN,
 		Strategy:     src.Strategy,
 		Headers:      clonedHeaders,
+		Disabled:     src.Disabled,
 		Accounts:     clonedAccounts,
 	}
 	cfg.Providers = append(cfg.Providers, cloned)
@@ -5078,6 +5097,45 @@ func (s *Server) Reload() error {
 	resilience.GlobalCircuits.ResetAll()
 
 	for _, pCfg := range cfg.Providers {
+		// Provider-level disabled: never register it, so combos and direct
+		// requests skip it immediately without touching any provider code.
+		if pCfg.Disabled {
+			log.Printf("[GoRoute] Skipping provider %s (disabled in config)", pCfg.ID)
+			continue
+		}
+
+		// Register every configured account in the pool for visibility/quota and
+		// mark disabled ones so they are never pooling/rotation candidates.
+		for _, a := range pCfg.Accounts {
+			if a.ID == "" {
+				continue
+			}
+			poolID := a.Pool
+			if poolID == "" {
+				poolID = "pool1"
+			}
+			weight := a.Weight
+			if weight <= 0 {
+				weight = 1.0
+			}
+			pool.GlobalPool.RegisterAccount(poolID, pCfg.ID, a.ID, weight)
+			pool.GlobalPool.SetAccountDisabled(a.ID, a.Disabled)
+		}
+
+		// Build the provider from enabled accounts only. Disabled accounts stay
+		// visible in topology/pool state, but their keys never enter rotation.
+		configuredAccounts := len(pCfg.Accounts)
+		enabledAccounts := make([]config.AccountConfig, 0, configuredAccounts)
+		for _, a := range pCfg.Accounts {
+			if !a.Disabled {
+				enabledAccounts = append(enabledAccounts, a)
+			}
+		}
+		pCfg.Accounts = enabledAccounts
+		if configuredAccounts > 0 && len(pCfg.Accounts) == 0 && pCfg.APIKey == "" && pCfg.RefreshToken == "" {
+			log.Printf("[GoRoute] Skipping provider %s (all accounts disabled)", pCfg.ID)
+			continue
+		}
 		switch pCfg.Type {
 		case "openai", "mistral":
 			var keys []string
@@ -6631,7 +6689,9 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 
 	for _, p := range cfg.Providers {
 		status := "active"
-		if cooldownMap[p.ID] {
+		if p.Disabled {
+			status = "disabled"
+		} else if cooldownMap[p.ID] {
 			status = "cooldown"
 		}
 		accList := make([]map[string]interface{}, 0, len(p.Accounts))
@@ -6654,6 +6714,7 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 			Details: map[string]interface{}{
 				"type":           p.Type,
 				"strategy":       p.Strategy,
+				"disabled":       p.Disabled,
 				"accounts_count": len(p.Accounts),
 				"accounts":       accList,
 				"base_url":       p.BaseURL,

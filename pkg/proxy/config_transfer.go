@@ -379,6 +379,7 @@ func mergeProviderConfig(dst, src config.ProviderConfig) config.ProviderConfig {
 	if src.Strategy != "" {
 		dst.Strategy = src.Strategy
 	}
+	dst.Disabled = src.Disabled
 	if len(src.Headers) > 0 {
 		if dst.Headers == nil {
 			dst.Headers = map[string]string{}

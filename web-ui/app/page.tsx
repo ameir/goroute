@@ -100,6 +100,7 @@ interface Provider {
   details?: {
     type: string;
     strategy?: string;
+    disabled?: boolean;
     accounts_count?: number;
     accounts?: Account[];
     base_url?: string;
@@ -1093,6 +1094,25 @@ wire_api = "responses"`;
       const res = await readJsonResponse(await apiFetch(`/api/providers/${providerId}/accounts/${accountId}/toggle`, { method: 'POST' }));
       if (res.status === 'ok') {
         showToast(`Account ${accountId} is now ${res.disabled ? 'Disabled' : 'Active'}`);
+        fetchAllData();
+      } else {
+        showToast(`Toggle failed: ${res.error || 'Unknown error'}`);
+      }
+    } catch (e: any) {
+      showToast(`Toggle failed: ${e.message}`);
+    }
+  };
+
+  const handleToggleProviderDisabled = async (providerId: string, currentlyDisabled: boolean) => {
+    const nextDisabled = !currentlyDisabled;
+    try {
+      const res = await readJsonResponse(await apiFetch(`/api/providers/${encodeURIComponent(providerId)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ disabled: nextDisabled }),
+      }));
+      if (res.status === 'ok') {
+        showToast(`Provider ${providerId} is now ${nextDisabled ? 'Disabled' : 'Active'}`);
         fetchAllData();
       } else {
         showToast(`Toggle failed: ${res.error || 'Unknown error'}`);
@@ -3916,11 +3936,12 @@ wire_api = "responses"`;
                 {filteredProviders.map(p => {
                   const accCount = p.details?.accounts_count ?? p.details?.accounts?.length ?? 1;
                   const pType = p.details?.type || 'openai';
+                  const providerDisabled = !!p.details?.disabled || p.status === 'disabled';
 
                   return (
                     <div
                       key={p.id}
-                      className="group rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 shadow-xs overflow-hidden transition-all duration-200 hover:-translate-y-0.5 hover:border-rose-500/40 hover:shadow-md dark:hover:border-rose-500/40 dark:hover:shadow-rose-950/20"
+                      className={`group rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 shadow-xs overflow-hidden transition-all duration-200 hover:-translate-y-0.5 hover:border-rose-500/40 hover:shadow-md dark:hover:border-rose-500/40 dark:hover:shadow-rose-950/20 ${providerDisabled ? 'opacity-60' : ''}`}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-4 p-5">
                         <div
@@ -3938,6 +3959,11 @@ wire_api = "responses"`;
                               <span className="rounded border border-slate-200 bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] uppercase text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
                                 {pType}
                               </span>
+                              {providerDisabled && (
+                                <span className="rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-600 dark:text-amber-400">
+                                  disabled
+                                </span>
+                              )}
                             </div>
                             <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
                               {p.details?.base_url || 'Internal OAuth Token Provider'}
@@ -3946,6 +3972,27 @@ wire_api = "responses"`;
                         </div>
 
                         <div className="flex items-center gap-3">
+                          <div className="flex items-center gap-2" title={providerDisabled ? 'Provider disabled in routing' : 'Provider enabled in routing'}>
+                            <span className="font-mono text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                              {providerDisabled ? 'Disabled' : 'Enabled'}
+                            </span>
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={!providerDisabled}
+                              aria-label={`Toggle provider ${p.id}`}
+                              onClick={() => handleToggleProviderDisabled(p.id, providerDisabled)}
+                              className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                                providerDisabled ? 'bg-slate-300 dark:bg-slate-700' : 'bg-rose-600'
+                              }`}
+                            >
+                              <span
+                                className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                                  providerDisabled ? 'translate-x-0' : 'translate-x-4'
+                                }`}
+                              />
+                            </button>
+                          </div>
                           <span className="flex items-center gap-1.5 rounded-full border border-emerald-500/20 bg-emerald-500/10 px-2.5 py-1 font-mono text-xs font-semibold text-emerald-700 dark:text-emerald-400">
                             <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
                             {accCount} Connection{accCount !== 1 ? 's' : ''}

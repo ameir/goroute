@@ -188,7 +188,7 @@ func (p *AccountPool) SelectBestAccount(candidates []string) string {
 		if bestID != "" {
 			return bestID
 		}
-		return candidates[0]
+		return ""
 	}
 
 	if p.mode == "round_robin" {
@@ -201,7 +201,7 @@ func (p *AccountPool) SelectBestAccount(candidates []string) string {
 			}
 		}
 		if len(activeCandidates) == 0 {
-			activeCandidates = candidates
+			return ""
 		}
 		idx := p.rrCounter % uint64(len(activeCandidates))
 		p.rrCounter++
@@ -241,6 +241,26 @@ func (p *AccountPool) SelectBestAccount(candidates []string) string {
 	}
 
 	return bestID
+}
+
+// AllDisabled reports whether candidates is non-empty and every candidate is a
+// registered account currently marked disabled in the pool. Missing accounts
+// (an empty/unregistered pool) are treated as enabled so callers can keep their
+// no-registration fallback behavior.
+func (p *AccountPool) AllDisabled(candidates []string) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	if len(candidates) == 0 {
+		return false
+	}
+	for _, cid := range candidates {
+		acc, exists := p.accounts[cid]
+		if !exists || acc.Status != "disabled" {
+			return false
+		}
+	}
+	return true
 }
 
 func (p *AccountPool) RecordUsage(accountID string, tokens int64) {

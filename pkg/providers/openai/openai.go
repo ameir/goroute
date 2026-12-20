@@ -116,9 +116,49 @@ func (p *Provider) nextKey() string {
 	if bestKey != "" {
 		return bestKey
 	}
+	// When every candidate is registered as disabled, do not fall back to
+	// round-robin over a disabled key. Pools with no registrations keep the
+	// legacy fallback (AllDisabled returns false for unregistered accounts).
+	if pl.AllDisabled(p.apiKeys) {
+		return ""
+	}
 	k := p.apiKeys[p.counter%uint64(len(p.apiKeys))]
 	p.counter++
 	return k
+}
+
+// noEnabledAccounts reports whether this provider has configured keys but none
+// of them are eligible to serve because all are disabled in the pool. Keyless
+// providers and pools with no registration return false so their existing
+// round-robin/fallback behavior is preserved.
+func (p *Provider) noEnabledAccounts() bool {
+	p.mu.RLock()
+	keys := append([]string(nil), p.apiKeys...)
+	strat := p.strategy
+	p.mu.RUnlock()
+
+	if len(keys) == 0 {
+		return false
+	}
+	if strat == "" {
+		strat = "priority"
+	}
+	pl := pool.GlobalPool.GetOrCreatePool(p.id, strat)
+	return pl.AllDisabled(keys)
+}
+
+// noEnabledAccountsResponse returns a clean 503 JSON error body (isStream false,
+// err nil: the caller passes the response through as it does any upstream HTTP
+// error) without dialing upstream.
+func (p *Provider) noEnabledAccountsResponse() (io.ReadCloser, bool, int, error) {
+	body, _ := json.Marshal(map[string]interface{}{
+		"error": map[string]interface{}{
+			"message": fmt.Sprintf("no enabled accounts for provider %s", p.id),
+			"type":    "service_unavailable",
+			"code":    http.StatusServiceUnavailable,
+		},
+	})
+	return io.NopCloser(bytes.NewReader(body)), false, http.StatusServiceUnavailable, nil
 }
 
 func (p *Provider) ID() string {
@@ -281,6 +321,9 @@ func FetchModelsDirect(ctx context.Context, baseURL, apiKey string, headers map[
 }
 
 func (p *Provider) ChatCompletion(ctx context.Context, req *providers.ChatRequest) (io.ReadCloser, bool, int, error) {
+	if p.noEnabledAccounts() {
+		return p.noEnabledAccountsResponse()
+	}
 	payload, err := json.Marshal(req)
 	if err != nil {
 		return nil, false, 0, fmt.Errorf("marshal request: %w", err)
@@ -402,6 +445,9 @@ func isCommandCodeProvider(id string) bool {
 }
 
 func (p *Provider) AnthropicMessages(ctx context.Context, body []byte, incomingHeaders http.Header) (io.ReadCloser, bool, int, error) {
+	if p.noEnabledAccounts() {
+		return p.noEnabledAccountsResponse()
+	}
 	url := p.baseURL + "/messages"
 
 	p.mu.RLock()
@@ -462,6 +508,9 @@ func (p *Provider) AnthropicMessages(ctx context.Context, body []byte, incomingH
 }
 
 func (p *Provider) Models(ctx context.Context) ([]providers.ModelInfo, error) {
+	if p.noEnabledAccounts() {
+		return nil, fmt.Errorf("no enabled accounts for provider %s", p.id)
+	}
 	url := p.baseURL + "/models"
 	httpReq, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
@@ -496,6 +545,9 @@ func (p *Provider) Models(ctx context.Context) ([]providers.ModelInfo, error) {
 }
 
 func (p *Provider) Embeddings(ctx context.Context, req *providers.EmbeddingRequest) (*providers.EmbeddingResponse, error) {
+	if p.noEnabledAccounts() {
+		return nil, fmt.Errorf("no enabled accounts for provider %s", p.id)
+	}
 	payload, err := json.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("marshal embedding request: %w", err)
