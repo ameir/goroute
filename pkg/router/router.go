@@ -336,6 +336,10 @@ type Router struct {
 	mu        sync.RWMutex
 	providers map[string]providers.Provider
 	combos    map[string]*Combo
+	// disabledProviders holds configured provider IDs that are switched off in
+	// config. They are never registered, so without this set a combo target on
+	// one of them is indistinguishable from a bare combo name in provider_id.
+	disabledProviders map[string]bool
 
 	metricsMu sync.RWMutex
 	metrics   map[string]*TargetMetrics
@@ -343,9 +347,10 @@ type Router struct {
 
 func NewRouter() *Router {
 	return &Router{
-		providers: make(map[string]providers.Provider),
-		combos:    make(map[string]*Combo),
-		metrics:   make(map[string]*TargetMetrics),
+		providers:         make(map[string]providers.Provider),
+		combos:            make(map[string]*Combo),
+		disabledProviders: make(map[string]bool),
+		metrics:           make(map[string]*TargetMetrics),
 	}
 }
 
@@ -371,10 +376,50 @@ func (r *Router) RegisterCombo(name, strategy string, targets []Target) {
 	}
 }
 
+// MarkProviderDisabled records a configured provider that is switched off in
+// config (and therefore never registered). Such a provider ID is a real
+// provider reference, not a combo name, when it appears as a combo target's
+// provider_id.
+func (r *Router) MarkProviderDisabled(id string) {
+	if id == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.disabledProviders[id] = true
+}
+
+// RegisterDisabledProviders replaces the set of configured-but-disabled
+// provider IDs. Call it once per config load with every disabled provider.
+func (r *Router) RegisterDisabledProviders(ids []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.disabledProviders = make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if id != "" {
+			r.disabledProviders[id] = true
+		}
+	}
+}
+
+// IsKnownProvider reports whether id is a registered provider or a configured
+// provider that is currently disabled. Targets on such an ID are provider
+// targets, never nested combo references.
+func (r *Router) IsKnownProvider(id string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if _, ok := r.providers[id]; ok {
+		return true
+	}
+	return r.disabledProviders[id]
+}
+
+// Clear drops all providers, combos, disabled markers and target metrics.
 func (r *Router) Clear() {
 	r.mu.Lock()
 	r.providers = make(map[string]providers.Provider)
 	r.combos = make(map[string]*Combo)
+	r.disabledProviders = make(map[string]bool)
 	r.mu.Unlock()
 
 	r.metricsMu.Lock()
@@ -573,6 +618,46 @@ func (r *Router) ResolveTarget(model string) (Target, bool) {
 	return Target{}, false
 }
 
+// nestedComboFor resolves a combo target to the nested combo it references, or
+// nil when the target is a plain provider target. The caller must hold r.mu.
+// modelLookupForUnknown enables the executeComboRecursive legacy form where an
+// unknown provider_id carries the combo name in model instead; the native
+// resolveComboTarget path has never used it, so it stays off there.
+//
+// A target is a nested combo when its provider_id is "combo" or empty, when a
+// registered provider's model names a combo (the composite shorthand), or when
+// its provider_id names a combo and no provider with that ID is configured (the
+// legacy shorthand). A configured-but-disabled provider is still a provider, so
+// its target stays direct and is skipped later by the registration/health
+// check; otherwise a disabled provider sharing a combo's name would cascade
+// into that combo, or straight back into the combo being executed. A target
+// never resolves to the combo currently executing: that is a cycle.
+func (r *Router) nestedComboFor(current *Combo, target Target, modelLookupForUnknown bool) *Combo {
+	lookup := func(name string) *Combo {
+		sc, ok := r.combos[name]
+		if !ok || sc == current {
+			return nil
+		}
+		return sc
+	}
+	if target.ProviderID == "combo" || target.ProviderID == "" {
+		return lookup(target.Model)
+	}
+	if _, isProv := r.providers[target.ProviderID]; isProv {
+		return lookup(target.Model)
+	}
+	if r.disabledProviders[target.ProviderID] {
+		return nil
+	}
+	if sc := lookup(target.ProviderID); sc != nil {
+		return sc
+	}
+	if modelLookupForUnknown {
+		return lookup(target.Model)
+	}
+	return nil
+}
+
 func (r *Router) resolveComboTarget(combo *Combo, visited map[string]bool, depth int) (Target, bool) {
 	if depth > 8 || visited[combo.Name] {
 		return Target{}, false
@@ -583,13 +668,7 @@ func (r *Router) resolveComboTarget(combo *Combo, visited map[string]bool, depth
 	ordered := r.orderTargets(combo)
 	for _, t := range ordered {
 		// Check if target refers to another combo (nested / composite combo)
-		if t.ProviderID == "combo" || t.ProviderID == "" {
-			if sc, ok := r.combos[t.Model]; ok {
-				if sub, found := r.resolveComboTarget(sc, visited, depth+1); found {
-					return sub, true
-				}
-			}
-		} else if sc, ok := r.combos[t.Model]; ok {
+		if sc := r.nestedComboFor(combo, t, false); sc != nil {
 			if sub, found := r.resolveComboTarget(sc, visited, depth+1); found {
 				return sub, true
 			}
@@ -926,18 +1005,13 @@ func (r *Router) executeComboRecursive(ctx context.Context, combo *Combo, req *p
 			return nil, false, 499, ctx.Err()
 		}
 
-		// 1. Check if target refers to another combo (nested / composite combo)
+		// 1. Check if target refers to another combo (nested / composite combo).
+		// A target on a registered or configured-but-disabled provider stays a
+		// direct target: a disabled provider sharing a combo's name must not
+		// cascade into that combo (or back into this one).
 		var subCombo *Combo
 		r.mu.RLock()
-		if target.ProviderID == "combo" || target.ProviderID == "" {
-			subCombo = r.combos[target.Model]
-		} else if _, isProv := r.providers[target.ProviderID]; !isProv {
-			if sc, ok := r.combos[target.Model]; ok {
-				subCombo = sc
-			} else if sc, ok := r.combos[target.ProviderID]; ok {
-				subCombo = sc
-			}
-		}
+		subCombo = r.nestedComboFor(combo, target, true)
 		r.mu.RUnlock()
 
 		if subCombo != nil {

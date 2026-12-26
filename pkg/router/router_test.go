@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"strings"
@@ -1075,5 +1076,229 @@ func TestRouterFailoverSchemaPreservation(t *testing.T) {
 	respStr := string(resp)
 	if !strings.Contains(respStr, `"not-an-email"`) && !strings.Contains(respStr, `\"not-an-email\"`) {
 		t.Errorf("expected response to contain invalid email, got %s", respStr)
+	}
+}
+
+// A disabled provider is never registered, so a combo target pointing at it
+// must be treated as a provider target even when its model string names an
+// unrelated registered combo. Treating it as a nested combo would recurse
+// into that combo and report the wrong provider, or loop back on itself
+// when the combo is the one being resolved.
+func TestResolveComboTargetDisabledProviderWithComboNamedModel(t *testing.T) {
+	r := NewRouter()
+	r.RegisterProvider(&mockProvider{id: "fallback-provider"})
+	// "slow" is deliberately not registered: it is the disabled provider.
+	r.RegisterCombo("fallback", "failover", []Target{
+		{ProviderID: "fallback-provider", Model: "m"},
+	})
+	r.RegisterCombo("outer", "failover", []Target{
+		{ProviderID: "slow", Model: "fallback"},
+	})
+
+	got, ok := r.ResolveTarget("outer")
+	if !ok {
+		t.Fatal("expected a resolution, got none")
+	}
+	if got.ProviderID != "slow" || got.Model != "fallback" {
+		t.Fatalf("got %+v, want the disabled provider's own target {slow fallback}", got)
+	}
+}
+
+// The same model name on a registered provider is still a nested combo
+// reference, so the registration guard does not break the shorthand.
+func TestResolveComboTargetRegisteredProviderWithComboNamedModel(t *testing.T) {
+	r := NewRouter()
+	r.RegisterProvider(&mockProvider{id: "fallback-provider"})
+	r.RegisterProvider(&mockProvider{id: "active"})
+	r.RegisterCombo("fallback", "failover", []Target{
+		{ProviderID: "fallback-provider", Model: "m"},
+	})
+	r.RegisterCombo("outer", "failover", []Target{
+		{ProviderID: "active", Model: "fallback"},
+	})
+
+	got, ok := r.ResolveTarget("outer")
+	if !ok {
+		t.Fatal("expected a resolution, got none")
+	}
+	if got.ProviderID != "fallback-provider" || got.Model != "m" {
+		t.Fatalf("got %+v, want the nested combo's resolution {fallback-provider m}", got)
+	}
+}
+
+// The self-referential case the bug was named for: a combo whose only target
+// points at a disabled provider serving a model with the combo's own name
+// must not recurse into itself.
+func TestResolveComboTargetDisabledProviderSelfNamedModel(t *testing.T) {
+	r := NewRouter()
+	r.RegisterCombo("selfish", "failover", []Target{
+		{ProviderID: "slow", Model: "selfish"},
+	})
+
+	got, ok := r.ResolveTarget("selfish")
+	if !ok {
+		t.Fatal("expected a resolution, got none")
+	}
+	if got.ProviderID != "slow" || got.Model != "selfish" {
+		t.Fatalf("got %+v, want {slow selfish}", got)
+	}
+}
+
+// The legacy shorthand where the combo name sits in provider_id and the model
+// is a plain model must keep resolving an unknown provider_id to the combo.
+func TestResolveComboTargetLegacyProviderIDComboName(t *testing.T) {
+	r := NewRouter()
+	r.RegisterProvider(&mockProvider{id: "backup"})
+	r.RegisterCombo("fast-tier", "failover", []Target{
+		{ProviderID: "backup", Model: "m-legacy"},
+	})
+	r.RegisterCombo("outer-legacy", "failover", []Target{
+		{ProviderID: "fast-tier", Model: "x"},
+	})
+
+	got, ok := r.ResolveTarget("outer-legacy")
+	if !ok {
+		t.Fatal("expected a resolution, got none")
+	}
+	if got.ProviderID != "backup" || got.Model != "m-legacy" {
+		t.Fatalf("got %+v, want the legacy combo's target {backup m-legacy}", got)
+	}
+}
+
+// collectLog runs fn while capturing the standard logger's output.
+func collectLog(t *testing.T, fn func()) string {
+	t.Helper()
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+	fn()
+	return buf.String()
+}
+
+// The production bug (VPS log 2026-12-26): combo "plan" targets
+// {combo, tokenharbor}; combo "tokenharbor" targets the disabled provider
+// "tokenharbor". Because the provider is disabled it is never registered, so
+// the target was re-read as the combo named tokenharbor, recursed into itself
+// and returned 508 "cycle detected" on every request. It must be treated as a
+// plain disabled provider target: skipped, then fall through to the backup.
+func TestComboDisabledProviderTargetNotTreatedAsNestedCombo(t *testing.T) {
+	backup := &mockProvider{id: "prov-backup"}
+	r := NewRouter()
+	r.RegisterProvider(backup)
+	// Simulate Reload skipping the disabled provider: not registered, but
+	// marked as a configured provider so it is known-not-a-combo.
+	r.RegisterDisabledProviders([]string{"tokenharbor"})
+	r.RegisterCombo("tokenharbor", "failover", []Target{
+		{ProviderID: "tokenharbor", Model: "deepseek-v4.1-flash-1214"},
+		{ProviderID: "tokenharbor", Model: "deepseek-v4.1-flash:free"},
+	})
+	r.RegisterCombo("plan", "failover", []Target{
+		{ProviderID: "combo", Model: "tokenharbor"},
+		{ProviderID: "prov-backup", Model: "ok"},
+	})
+
+	req := &providers.ChatRequest{
+		Model:    "plan",
+		Messages: []providers.ChatMessage{{Role: "user", Content: "hello"}},
+	}
+	var body io.ReadCloser
+	var status int
+	var err error
+	logs := collectLog(t, func() {
+		body, _, status, err = r.Execute(context.Background(), req)
+	})
+
+	if err != nil {
+		t.Fatalf("plan execute error: %v (logs:\n%s)", err, logs)
+	}
+	defer body.Close()
+	if status != http.StatusOK {
+		t.Fatalf("plan status = %d, want 200 (logs:\n%s)", status, logs)
+	}
+	resp, _ := io.ReadAll(body)
+	if !strings.Contains(string(resp), "success from prov-backup") {
+		t.Fatalf("plan served by %q, want prov-backup", string(resp))
+	}
+	// The tokenharbor combo is a real nested combo, so cascading into it is
+	// expected exactly once (depth 1); recursing into it again is the bug.
+	if n := strings.Count(logs, `Cascading into nested combo "tokenharbor"`); n != 1 {
+		t.Errorf("cascaded into tokenharbor %d times, want 1 (logs:\n%s)", n, logs)
+	}
+	if n := strings.Count(logs, `Cascading into nested combo "tokenharbor" (depth 2)`); n != 0 {
+		t.Errorf("tokenharbor was entered as a nested combo inside itself %d times (logs:\n%s)", n, logs)
+	}
+	if strings.Contains(logs, "cycle detected") {
+		t.Errorf("cycle detected for a disabled-provider target (logs:\n%s)", logs)
+	}
+	if backup.callCount != 1 {
+		t.Errorf("backup calls = %d, want 1", backup.callCount)
+	}
+
+	// Combo tokenharbor executed directly: its only targets are disabled, so
+	// it reports "no available targets" (503), never a 508 cycle error.
+	var directBody io.ReadCloser
+	var directStatus int
+	var directErr error
+	directLogs := collectLog(t, func() {
+		directBody, _, directStatus, directErr = r.Execute(context.Background(), &providers.ChatRequest{
+			Model:    "tokenharbor",
+			Messages: []providers.ChatMessage{{Role: "user", Content: "hello"}},
+		})
+	})
+	if directBody != nil {
+		directBody.Close()
+	}
+	if directErr == nil {
+		t.Fatal("expected an error for a combo whose targets are all disabled")
+	}
+	if directStatus == http.StatusLoopDetected {
+		t.Fatalf("direct status = 508, want a no-targets error, not a cycle (logs:\n%s)", directLogs)
+	}
+	if directStatus != http.StatusServiceUnavailable {
+		t.Errorf("direct status = %d, want %d", directStatus, http.StatusServiceUnavailable)
+	}
+	if !strings.Contains(directErr.Error(), "no available targets") {
+		t.Errorf("direct error = %v, want a no-available-targets error", directErr)
+	}
+	if strings.Contains(directLogs, "Cascading into nested combo") || strings.Contains(directLogs, "cycle detected") {
+		t.Errorf("direct execution treated disabled targets as nested combos (logs:\n%s)", directLogs)
+	}
+}
+
+// A disabled provider target must stay direct even when the disabled
+// provider's name matches the combo currently executing (self-reference), so
+// it can never recurse into the combo it belongs to.
+func TestComboDisabledProviderSelfNameNotResolvedAsNestedCombo(t *testing.T) {
+	r := NewRouter()
+	// "selfish" is configured but disabled: known, never registered.
+	r.RegisterDisabledProviders([]string{"selfish"})
+	r.RegisterCombo("selfish", "failover", []Target{
+		{ProviderID: "selfish", Model: "selfish"},
+	})
+
+	var body io.ReadCloser
+	var status int
+	var err error
+	logs := collectLog(t, func() {
+		body, _, status, err = r.Execute(context.Background(), &providers.ChatRequest{
+			Model:    "selfish",
+			Messages: []providers.ChatMessage{{Role: "user", Content: "hello"}},
+		})
+	})
+	if body != nil {
+		body.Close()
+	}
+	if err == nil {
+		t.Fatal("expected an error for a combo with only a disabled target")
+	}
+	if status == http.StatusLoopDetected {
+		t.Fatalf("status = 508, want a skipped-target error (logs:\n%s)", logs)
+	}
+	if status != http.StatusServiceUnavailable {
+		t.Errorf("status = %d, want %d", status, http.StatusServiceUnavailable)
+	}
+	if strings.Contains(logs, "Cascading into nested combo") || strings.Contains(logs, "cycle detected") {
+		t.Errorf("self-named disabled target was treated as a nested combo (logs:\n%s)", logs)
 	}
 }

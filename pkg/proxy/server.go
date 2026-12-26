@@ -5096,11 +5096,13 @@ func (s *Server) Reload() error {
 	resilience.GlobalCooldown.Reset("")
 	resilience.GlobalCircuits.ResetAll()
 
+	var disabledProviders []string
 	for _, pCfg := range cfg.Providers {
 		// Provider-level disabled: never register it, so combos and direct
 		// requests skip it immediately without touching any provider code.
 		if pCfg.Disabled {
 			log.Printf("[GoRoute] Skipping provider %s (disabled in config)", pCfg.ID)
+			disabledProviders = append(disabledProviders, pCfg.ID)
 			continue
 		}
 
@@ -5134,6 +5136,7 @@ func (s *Server) Reload() error {
 		pCfg.Accounts = enabledAccounts
 		if configuredAccounts > 0 && len(pCfg.Accounts) == 0 && pCfg.APIKey == "" && pCfg.RefreshToken == "" {
 			log.Printf("[GoRoute] Skipping provider %s (all accounts disabled)", pCfg.ID)
+			disabledProviders = append(disabledProviders, pCfg.ID)
 			continue
 		}
 		switch pCfg.Type {
@@ -5459,6 +5462,11 @@ func (s *Server) Reload() error {
 		}
 		s.router.RegisterCombo(combo.Name, combo.Strategy, targets)
 	}
+
+	// Providers skipped above (disabled, or every account disabled) are still
+	// real provider IDs: a combo target on one must stay a direct target and be
+	// skipped, never be re-read as a nested combo sharing its name.
+	s.router.RegisterDisabledProviders(disabledProviders)
 
 	// Dynamic SQLite combos with ACID persistence
 	if dbCombos, err := storage.GetDB().GetCombos(); err == nil && len(dbCombos) > 0 {
