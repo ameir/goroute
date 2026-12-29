@@ -2057,7 +2057,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if routeMeta != nil && routeMeta.ElapsedMs > 0 {
 		targetMs = routeMeta.ElapsedMs
 	}
-	log.Printf("[GoRoute] trace=%s Upstream (%s/%s) returned status %d isStream=%v time=%dms retries=%d", traceFrom(ctx), providerID, actualModel, statusCode, isStream, targetMs, retries)
+	defer func() {
+		log.Printf("[GoRoute] trace=%s Upstream (%s/%s) returned status %d isStream=%v ttfb=%dms time=%dms retries=%d", traceFrom(ctx), providerID, actualModel, statusCode, isStream, targetMs, time.Since(start).Milliseconds(), retries)
+	}()
 
 	if statusCode >= 400 {
 		errBytes, _ := io.ReadAll(body)
@@ -2071,6 +2073,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			Provider:        providerID,
 			StatusCode:      statusCode,
 			DurationMs:      time.Since(start).Milliseconds(),
+			TTFBMs:          targetMs,
 			Error:           errMsg,
 			PromptPreview:   ExtractPromptPreview(chatReq.Messages),
 			ResponsePreview: errMsg,
@@ -2104,6 +2107,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			Provider:        providerID,
 			StatusCode:      statusCode,
 			DurationMs:      time.Since(start).Milliseconds(),
+			TTFBMs:          targetMs,
 			InputTokens:     inTok,
 			OutputTokens:    outTok,
 			Tokens:          inTok + outTok,
@@ -2155,6 +2159,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			Provider:        providerID,
 			StatusCode:      statusCode,
 			DurationMs:      time.Since(start).Milliseconds(),
+			TTFBMs:          targetMs,
 			InputTokens:     inTok,
 			OutputTokens:    outTok,
 			Tokens:          inTok + outTok,
@@ -2195,6 +2200,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		Model:           chatReq.Model,
 		StatusCode:      statusCode,
 		DurationMs:      time.Since(start).Milliseconds(),
+		TTFBMs:          targetMs,
 		InputTokens:     pTok,
 		OutputTokens:    cTok,
 		Tokens:          pTok + cTok,
