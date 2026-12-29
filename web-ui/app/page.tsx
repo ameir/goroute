@@ -4399,7 +4399,12 @@ wire_api = "responses"`;
                             {log.provider && <span className="ml-1.5 rounded bg-slate-100 px-1 py-0.5 text-[10px] font-medium text-slate-500 dark:bg-slate-800 dark:text-slate-400">{log.provider}</span>}
                           </td>
                           <td className="p-3.5 font-mono text-slate-500 dark:text-slate-400">{(log.tokens || ((log.input_tokens || 0) + (log.output_tokens || 0)) || log.total_tokens || 0)} tok</td>
-                          <td className="p-3.5 font-mono text-slate-500 dark:text-slate-400">{(log.latency_ms || log.duration_ms || 0)}ms</td>
+                          <td className="p-3.5 font-mono text-slate-500 dark:text-slate-400">
+                            <div>{(log.latency_ms || log.duration_ms || 0)}ms</div>
+                            {(log.ttfb_ms || 0) > 0 && (
+                              <div className="text-[10px] text-slate-400 dark:text-slate-500">TTFB {log.ttfb_ms}ms</div>
+                            )}
+                          </td>
                           <td className="p-3.5">
                             {(() => {
                               const sc = log.status_code || log.status || 200;
@@ -5596,6 +5601,10 @@ wire_api = "responses"`;
                 <div className="rounded-xl bg-slate-100/80 dark:bg-slate-800/60 p-3 dark:bg-slate-800/70">
                   <span className="text-[10px] text-slate-400 dark:text-slate-500">Latency:</span>
                   <div className="font-semibold text-slate-900 dark:text-white">{inspectingLog.latency_ms || inspectingLog.duration_ms || 230} ms</div>
+                </div>
+                <div className="rounded-xl bg-slate-100/80 dark:bg-slate-800/60 p-3 dark:bg-slate-800/70">
+                  <span className="text-[10px] text-slate-400 dark:text-slate-500">TTFB:</span>
+                  <div className="font-semibold text-slate-900 dark:text-white">{inspectingLog.ttfb_ms || 0} ms</div>
                 </div>
                 <div className="rounded-xl bg-slate-100/80 dark:bg-slate-800/60 p-3 dark:bg-slate-800/70">
                   <span className="text-[10px] text-slate-400 dark:text-slate-500">Tokens:</span>

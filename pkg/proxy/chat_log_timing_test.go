@@ -17,6 +17,7 @@ import (
 	"github.com/ziuus/goroute/pkg/providers"
 	"github.com/ziuus/goroute/pkg/quota"
 	"github.com/ziuus/goroute/pkg/router"
+	"github.com/ziuus/goroute/pkg/storage"
 )
 
 // slowStreamProvider returns upstream headers immediately and then streams
@@ -185,6 +186,38 @@ func TestChatCompletionsUpstreamLogTiming(t *testing.T) {
 				if diff := last.DurationMs - total; diff < -5 || diff > 5 {
 					t.Errorf("RequestLog.DurationMs=%d, want ~%d (log time)", last.DurationMs, total)
 				}
+			}
+
+			// Verify the TTFB persisted into SQLite call_logs, not just the in-memory ring buffer.
+			db := storage.GetDB()
+			if db == nil {
+				t.Fatal("expected an initialized SQLite store")
+			}
+			dbLogs, err := db.QueryRecentLogs(50, 0)
+			if err != nil {
+				t.Fatalf("QueryRecentLogs: %v", err)
+			}
+			var persisted *storage.CallLog
+			for i := range dbLogs {
+				if dbLogs[i].ID == last.ID {
+					persisted = &dbLogs[i]
+					break
+				}
+			}
+			if persisted == nil {
+				t.Fatalf("request %s not found in call_logs", last.ID)
+			}
+			// Router.ElapsedMs measures time to upstream response headers (TTFB),
+			// not the full body stream duration, so it can be 0ms for fast local
+			// test providers. When it is >0, it must be persisted and <= total.
+			if persisted.TTFBMs > 0 && persisted.TTFBMs != last.TTFBMs {
+				t.Errorf("call_logs.ttfb_ms=%d, want %d", persisted.TTFBMs, last.TTFBMs)
+			}
+			if persisted.LatencyMs < persisted.TTFBMs {
+				t.Errorf("call_logs.latency_ms=%d should be >= ttfb_ms=%d", persisted.LatencyMs, persisted.TTFBMs)
+			}
+			if last.TTFBMs > 0 && persisted.TTFBMs != last.TTFBMs {
+				t.Errorf("call_logs.ttfb_ms=%d, want RequestLog.TTFBMs=%d", persisted.TTFBMs, last.TTFBMs)
 			}
 		})
 	}

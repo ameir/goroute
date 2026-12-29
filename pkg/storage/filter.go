@@ -9,14 +9,14 @@ import (
 
 // CallLogFilter defines server-side search and pagination criteria for call logs.
 type CallLogFilter struct {
-	Status        string `json:"status,omitempty"`
-	Model         string `json:"model,omitempty"`
-	Provider      string `json:"provider,omitempty"`
-	Account       string `json:"account,omitempty"`
-	Search        string `json:"search,omitempty"`
-	ExcludeTests  bool   `json:"exclude_tests,omitempty"`
-	Limit         int    `json:"limit,omitempty"`
-	Offset        int    `json:"offset,omitempty"`
+	Status       string `json:"status,omitempty"`
+	Model        string `json:"model,omitempty"`
+	Provider     string `json:"provider,omitempty"`
+	Account      string `json:"account,omitempty"`
+	Search       string `json:"search,omitempty"`
+	ExcludeTests bool   `json:"exclude_tests,omitempty"`
+	Limit        int    `json:"limit,omitempty"`
+	Offset       int    `json:"offset,omitempty"`
 }
 
 // QueryFilteredLogs executes a SQL query on call_logs matching the exact OmniRoute filter semantics.
@@ -80,7 +80,7 @@ func (s *DBStore) QueryFilteredLogs(f CallLogFilter) ([]CallLog, error) {
 	}
 
 	query := fmt.Sprintf(`
-		SELECT id, timestamp, model, provider, account_id, input_tokens, output_tokens, cost_usd, latency_ms, status_code, error_message, COALESCE(endpoint, '/v1/chat/completions'), COALESCE(prompt_preview, ''), COALESCE(response_preview, ''), COALESCE(actual_model, '')
+		SELECT id, timestamp, model, provider, account_id, input_tokens, output_tokens, cost_usd, latency_ms, COALESCE(ttfb_ms, 0), status_code, error_message, COALESCE(endpoint, '/v1/chat/completions'), COALESCE(prompt_preview, ''), COALESCE(response_preview, ''), COALESCE(actual_model, '')
 		FROM call_logs
 		%s
 		ORDER BY timestamp DESC
@@ -112,6 +112,7 @@ func (s *DBStore) QueryFilteredLogs(f CallLogFilter) ([]CallLog, error) {
 			&l.OutputTokens,
 			&l.CostUSD,
 			&l.LatencyMs,
+			&l.TTFBMs,
 			&l.StatusCode,
 			&errMsg,
 			&l.Endpoint,

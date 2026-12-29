@@ -49,6 +49,78 @@ func TestSQLiteCallLogs(t *testing.T) {
 	}
 }
 
+func TestCallLogTTFBRoundTripAndMigration(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "ttfb.db")
+
+	store, err := InitDB(dbPath)
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	defer store.Close()
+
+	// Reopening an existing DB must keep the ALTER migration idempotent.
+	second, err := InitDB(dbPath)
+	if err != nil {
+		t.Fatalf("second InitDB failed: %v", err)
+	}
+	defer second.Close()
+
+	var ttfbColCount int
+	if err := second.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('call_logs') WHERE name = 'ttfb_ms'`).Scan(&ttfbColCount); err != nil {
+		t.Fatalf("check ttfb_ms column: %v", err)
+	}
+	if ttfbColCount != 1 {
+		t.Fatalf("expected ttfb_ms column in fresh DB, got count=%d", ttfbColCount)
+	}
+
+	log := CallLog{
+		ID:         "ttfb-req-1",
+		Timestamp:  time.Now().UTC(),
+		Model:      "claude-3-7-sonnet",
+		Provider:   "antigravity",
+		LatencyMs:  43179,
+		TTFBMs:     336,
+		StatusCode: 200,
+	}
+	if err := second.RecordCall(log); err != nil {
+		t.Fatalf("RecordCall failed: %v", err)
+	}
+
+	recent, err := store.QueryRecentLogs(10, 0)
+	if err != nil {
+		t.Fatalf("QueryRecentLogs failed: %v", err)
+	}
+	if len(recent) != 1 {
+		t.Fatalf("QueryRecentLogs: expected 1 log, got %d", len(recent))
+	}
+	if recent[0].TTFBMs != 336 || recent[0].LatencyMs != 43179 {
+		t.Errorf("QueryRecentLogs: ttfb=%d latency=%d, want 336/43179", recent[0].TTFBMs, recent[0].LatencyMs)
+	}
+
+	filtered, err := store.QueryFilteredLogs(CallLogFilter{Search: "ttfb-req-1"})
+	if err != nil {
+		t.Fatalf("QueryFilteredLogs failed: %v", err)
+	}
+	if len(filtered) != 1 {
+		t.Fatalf("QueryFilteredLogs: expected 1 log, got %d", len(filtered))
+	}
+	if filtered[0].TTFBMs != 336 || filtered[0].LatencyMs != 43179 {
+		t.Errorf("QueryFilteredLogs: ttfb=%d latency=%d, want 336/43179", filtered[0].TTFBMs, filtered[0].LatencyMs)
+	}
+
+	// Old rows without ttfb_ms read back as 0 via COALESCE.
+	if _, err := store.db.Exec(`INSERT INTO call_logs (id, timestamp, model, provider, latency_ms) VALUES ('legacy-req', '2025-01-01T00:00:00Z', 'old-model', 'old-provider', 900)`); err != nil {
+		t.Fatalf("insert legacy row: %v", err)
+	}
+	legacy, err := store.QueryFilteredLogs(CallLogFilter{Search: "legacy-req"})
+	if err != nil || len(legacy) != 1 {
+		t.Fatalf("query legacy row: len=%d err=%v", len(legacy), err)
+	}
+	if legacy[0].TTFBMs != 0 || legacy[0].LatencyMs != 900 {
+		t.Errorf("legacy row: ttfb=%d latency=%d, want 0/900", legacy[0].TTFBMs, legacy[0].LatencyMs)
+	}
+}
+
 func TestSaveComboIfAbsentNeverOverwrites(t *testing.T) {
 	store, err := InitDB(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
