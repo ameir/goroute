@@ -2047,9 +2047,7 @@ wire_api = "responses"`;
         item.provider?.toLowerCase().includes(cleanQuery) ||
         item.id?.toLowerCase().includes(cleanQuery);
       const matchSearch = !catalogSearchQuery ||
-        item.model?.toLowerCase().includes(catalogSearchQuery.toLowerCase()) ||
-        item.provider?.toLowerCase().includes(catalogSearchQuery.toLowerCase()) ||
-        item.id?.toLowerCase().includes(catalogSearchQuery.toLowerCase());
+        item.model?.toLowerCase().includes(catalogSearchQuery.toLowerCase());
       const matchProv = catalogFilterProvider === 'all' || item.provider === catalogFilterProvider;
       return matchQuery && matchSearch && matchProv;
     });
